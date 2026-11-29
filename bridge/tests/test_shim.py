@@ -1848,34 +1848,35 @@ def test_no_follower_without_the_shims_own_container_name(tmp_path, monkeypatch,
     assert shim._ShimApp(bound).logs is None
 
 
-def test_mandates_require_native_allocation_and_stay_out_of_workload_settings(tmp_path):
+def test_extensions_require_native_allocation_and_preserve_opaque_payloads(tmp_path):
     raw = native_service_config(tmp_path)
     raw["apps"][0]["runtime"]["driver"] = "docker"
-    raw["shim_openshell"]["mandates"] = {"listen":"127.0.0.1:8910", "authority_url":"https://backend.example/api/internal/mandates",
-        "authority_token_file":"/private/authority-token", "authority_public_key":"aa" * 32,
-        "gateway_issuer":"gateway", "gateway_audience":"authority", "gateway_public_key":"bb" * 32}
-    raw["apps"][0].update(env={"SECRET":"keep"}, mandates={"issuer":"clawup", "owner":"u1", "agent":"a1", "names":["budget"]})
+    raw["shim_openshell"]["extensions"] = {"example-v2":{"operator":"private-path"}}
+    extensions = {"example-v2":{"arbitrary":{"values":[True,42,"binding"]}}}
+    raw["apps"][0].update(env={"SECRET":"keep"}, extensions=extensions)
     cfg = reconcile.load_apps(raw)
     bound = shim.RuntimeBook(tmp_path / "book").bind(reconcile.replica_specs(cfg)["web-0"], "admitted-command")
     assert bound.app.native_access
-    assert "shim-mandates-v2" in shim.required_capabilities(bound)
+    assert "runtime-extension:example-v2" in shim.required_capabilities(bound)
     assert "shim-openshell-services-v1" in shim.required_capabilities(bound)
     assert bound.app.env == {"SECRET":"keep"}
+    assert bound.app.dump()["extensions"] == extensions
+    assert cfg.cluster.shim_openshell.dump()["extensions"] == raw["shim_openshell"]["extensions"]
     other = copy.deepcopy(raw)
-    other["apps"][0]["mandates"]["names"] = ["other"]
+    other["apps"][0]["extensions"]["example-v2"]["arbitrary"]["values"] = ["other"]
     assert shim.spec_hash(bound) != shim.spec_hash(reconcile.replica_specs(reconcile.load_apps(other))["web-0"])
-    del raw["shim_openshell"]["mandates"]
-    with pytest.raises(ValueError, match="v2 Authority"):
+    del raw["shim_openshell"]["extensions"]
+    with pytest.raises(ValueError, match="matching node configuration"):
         reconcile.load_apps(raw)
 
 
-def test_shim_mandates_capability_is_gated_on_the_shim_feature(tmp_path, monkeypatch):
+def test_extension_capabilities_are_reported_without_a_business_registry(tmp_path, monkeypatch):
     base = {"protocol": 1, "drivers": ["docker"], "features": ["data-plane-v1", "runtime-management-v1"]}
     monkeypatch.setattr(shim.subprocess, "run", lambda *a, **k: Mock(stdout=shim.json.dumps(base)))
-    assert "shim-mandates-v2" not in shim.capabilities(spec(tmp_path).cluster)
+    assert "runtime-extension:example-v2" not in shim.capabilities(spec(tmp_path).cluster)
     monkeypatch.setattr(shim.subprocess, "run",
-        lambda *a, **k: Mock(stdout=shim.json.dumps({**base, "features": base["features"] + ["runtime-mandates-v2"]})))
-    assert "shim-mandates-v2" in shim.capabilities(spec(tmp_path).cluster)
+        lambda *a, **k: Mock(stdout=shim.json.dumps({**base, "features": base["features"] + ["runtime-extension:example-v2"]})))
+    assert "runtime-extension:example-v2" in shim.capabilities(spec(tmp_path).cluster)
 
 
 def test_an_optional_volume_template_is_dropped_but_a_required_one_is_refused(tmp_path):
@@ -1935,15 +1936,25 @@ def test_a_shim_daemon_refusal_carries_its_bounded_reason(tmp_path, monkeypatch)
         srv.close()
 
 
-@pytest.mark.parametrize("change", [{"protocol":1}, {"protocol":True}, {"required_capabilities":["wallet-sign-v2"]},
-    {"names":["a"] * 2}, {"names":[str(n) for n in range(9)]}, {"owner":"user/other"}])
-def test_mandate_binding_rejects_downgrades_and_invalid_scope(change):
-    from fleet_bridge.model import MandateBinding, from_dict
+@pytest.mark.parametrize("extensions", [None, [], {"bad/key":{}}, {"example-v2":[]},
+    {"example-v2":{"big":"x" * 65536}}, {f"extension-{n}":{} for n in range(9)}])
+def test_invalid_extension_envelopes_are_rejected(tmp_path, extensions):
+    raw = config(tmp_path)
+    raw["apps"][0]["extensions"] = extensions
     with pytest.raises(ValueError):
-        from_dict(MandateBinding, {"issuer":"clawup", "owner":"owner", "agent":"agent", "names":["budget"], **change})
+        reconcile.load_apps(raw)
 
 
-def test_v1_mandate_feature_cannot_advertise_v2(tmp_path, monkeypatch):
+def test_legacy_bindings_cannot_be_silently_dropped(tmp_path):
+    raw = config(tmp_path)
+    raw["apps"][0]["mandates"] = {"issuer":"clawup", "names":["budget"]}
+    with pytest.raises(ValueError, match="legacy execution settings"):
+        reconcile.load_apps(raw)
+
+
+def test_old_feature_does_not_satisfy_a_versioned_extension(tmp_path, monkeypatch):
     monkeypatch.setattr(shim.subprocess, "run", lambda *a, **k: Mock(stdout=shim.json.dumps(
-        {"protocol":1, "drivers":["docker"], "features":["runtime-mandates-v1"]})))
-    assert "shim-mandates-v2" not in shim.capabilities(spec(tmp_path).cluster)
+        {"protocol":1, "drivers":["docker"], "features":["runtime-extension:example-v1"]})))
+    caps = shim.capabilities(spec(tmp_path).cluster)
+    assert "runtime-extension:example-v1" in caps
+    assert "runtime-extension:example-v2" not in caps

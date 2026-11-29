@@ -118,6 +118,8 @@ def from_dict(cls: type[T], data: Mapping[str, Any], *, strict: bool = False, wh
     where = where or cls.__name__
     if not isinstance(data, Mapping):
         raise ModelError(f"{where}: expected a mapping")
+    if any(data.get(key) is not None for key in getattr(cls, "REJECT_FIELDS", ())):
+        raise ModelError(f"{where}: legacy execution settings must be migrated to runtime extensions")
     hints = _hints(cls)
     names = {f.name for f in fields(cls)}  # type: ignore[arg-type]
     extra = set(data) - names
@@ -136,7 +138,8 @@ def to_dict(obj: Any) -> Any:
     """JSON-ready: records become mappings, enums their values, tuples lists."""
     if is_dataclass(obj) and not isinstance(obj, type):
         return {f.name: to_dict(getattr(obj, f.name)) for f in fields(obj)
-                if not (f.metadata.get("omit_none") and getattr(obj, f.name) is None)}
+                if not (f.metadata.get("omit_none") and getattr(obj, f.name) is None)
+                and not (f.metadata.get("omit_empty") and not getattr(obj, f.name))}
     if isinstance(obj, enum.Enum):
         return obj.value
     if isinstance(obj, (list, tuple, set, frozenset)):
@@ -527,40 +530,16 @@ class ControlPlaneConfig(Record):
                 raise ModelError("shim daemon requires a Unix socket path under 108 bytes")
 
 
-@dataclass(kw_only=True)
-class ShimMandateConfig(Record):
-    """Node-owned middleware endpoints and pinned keys; no workload secrets."""
-    STRICT_FIELDS: typing.ClassVar[bool] = True
-    listen: str
-    authority_url: str
-    authority_token_file: str
-    authority_public_key: str
-    gateway_issuer: str
-    gateway_audience: str
-    gateway_public_key: str
-    tls_cert_file: str | None = field(default=None, metadata={"omit_none": True})
-    tls_key_file: str | None = field(default=None, metadata={"omit_none": True})
-
-    def __post_init__(self) -> None:
-        import ipaddress
-        try:
-            host, port = self.listen.rsplit(":", 1)
-            address = ipaddress.ip_address(host.strip("[]"))
-            if not 1 <= int(port) <= 65535:
-                raise ValueError()
-        except ValueError:
-            raise ModelError("mandate middleware needs an IP listen address and port") from None
-        url = urlsplit(self.authority_url)
-        if (url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1"))
-                or not url.hostname or url.username or url.password or url.query or url.fragment):
-            raise ModelError("mandate Authority requires TLS or loopback HTTP")
-        if (bool(self.tls_cert_file) != bool(self.tls_key_file)
-                or not address.is_loopback and not self.tls_key_file
-                or any(not os.path.isabs(p) or "\x00" in p for p in
-                    [self.authority_token_file] + [p for p in (self.tls_cert_file, self.tls_key_file) if p])
-                or not all(re.fullmatch(r"[0-9a-f]{64}", k) for k in (self.authority_public_key, self.gateway_public_key))
-                or not self.gateway_issuer or not self.gateway_audience):
-            raise ModelError("mandate middleware needs private credential paths, pinned keys and TLS off loopback")
+def validate_extensions(extensions: dict[str, Any]) -> None:
+    """Only the outer envelope belongs to Fleet; adapters validate their payloads."""
+    try:
+        size = len(json.dumps(extensions, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
+    except (TypeError, ValueError):
+        raise ModelError("runtime extension payloads must be JSON objects") from None
+    if (len(extensions) > 8 or size > 65536
+            or any(not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", key) or not isinstance(value, dict)
+                   for key, value in extensions.items())):
+        raise ModelError("invalid runtime extensions envelope")
 
 
 @dataclass(kw_only=True)
@@ -572,9 +551,10 @@ class ShimOpenShellConfig(Record):
     ledger_endpoint: str
     ledger_ca_file: str | None = None
     supervisor_image: str | None = None
-    mandates: ShimMandateConfig | None = field(default=None, metadata={"omit_none": True})
+    extensions: dict[str, dict[str, Any]] = field(default_factory=dict, metadata={"omit_empty": True})
 
     def __post_init__(self) -> None:
+        validate_extensions(self.extensions)
         url = urlsplit(self.ledger_endpoint)
         if (url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1"))
                 or not url.hostname or url.username or url.password or url.query or url.fragment or url.path not in ("", "/")):
@@ -676,29 +656,6 @@ MIN_MEMORY_LIMIT_BYTES = 6 * 1024**2
 
 
 @dataclass(kw_only=True)
-class MandateBinding(Record):
-    """Immutable control-plane binding. Meaning is enforced by Authority; Fleet
-    validates protocol/capabilities and schedules only on a ready v2 shim."""
-    STRICT_FIELDS: typing.ClassVar[bool] = True
-    issuer: str
-    owner: str
-    agent: str
-    names: list[str]
-    protocol: int | None = field(default=None, metadata={"omit_none": True})
-    required_capabilities: list[str] | None = field(default=None, metadata={"omit_none": True})
-
-    def __post_init__(self) -> None:
-        def ok(s: str) -> bool:
-            return bool(re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", s))
-        if (self.protocol not in (None, 2)
-                or self.required_capabilities not in (None, ["http-mandates-v2"])
-                or not all(ok(s) for s in (self.issuer, self.owner, self.agent))
-                or not 1 <= len(self.names) <= 8 or not all(ok(n) for n in self.names)
-                or len(set(self.names)) != len(self.names)):
-            raise ModelError("invalid mandate v2 binding or required capabilities")
-
-
-@dataclass(kw_only=True)
 class AppSpec(Record):
     """One entry of `apps:`."""
 
@@ -706,7 +663,8 @@ class AppSpec(Record):
     runtime: RuntimeSelection | None = None
     access_policy_sha256: str | None = None
     # Carried to the shim, kept out of the sandbox; absent means none. Admin-set only.
-    mandates: MandateBinding | None = None
+    REJECT_FIELDS: typing.ClassVar[tuple[str, ...]] = ("mandates",)
+    extensions: dict[str, dict[str, Any]] = field(default_factory=dict, metadata={"omit_empty": True})
     services: list[str] = field(default_factory=list)
     service_protocol: ServiceProtocol = ServiceProtocol.HTTP1
     ingress: dict[str, HttpIngress] = field(default_factory=dict)
@@ -755,9 +713,12 @@ class AppSpec(Record):
     rust_log: str = "info"
     @property
     def native_access(self) -> bool:
-        return self.mandates is not None or self.access_policy_sha256 is not None or self.runtime.driver == "openshell"
+        return bool(self.extensions) or self.access_policy_sha256 is not None or self.runtime.driver == "openshell"
 
     def __post_init__(self) -> None:
+        validate_extensions(self.extensions)
+        if self.extensions and self.kind is not AppRuntime.APP:
+            raise ModelError("runtime extensions apply only to kind: app")
         if self.runtime is None:
             raise ModelError(f"{self.name}: an app entry selects its runtime, e.g. runtime: {{executor: shim, driver: docker}}")
         if self.access_policy_sha256 is not None:
@@ -878,8 +839,8 @@ class AppsConfig(Record):
                 raise ModelError("TEE apps require a matching node TEE mode and persistent shim")
         if app.native_access and (not cluster.shim_daemon or cluster.shim_openshell is None):
             raise ModelError("OpenShell requires the configured persistent companion")
-        if app.mandates is not None and (cluster.shim_openshell is None or cluster.shim_openshell.mandates is None):
-            raise ModelError("mandates require the configured v2 Authority middleware")
+        if app.extensions and (cluster.shim_openshell is None or not app.extensions.keys() <= cluster.shim_openshell.extensions.keys()):
+            raise ModelError("runtime extensions require matching node configuration")
         if app.cpus == 0:
             # A replica that reserves no CPU is always capped.
             if (app.native_access or app.kind is not AppRuntime.APP or app.gpus or app.cpu_limit is None

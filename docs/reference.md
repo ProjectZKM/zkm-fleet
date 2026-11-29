@@ -1693,45 +1693,42 @@ actors use a separate Ray worker environment so updated adapter code loads
 without restarting Ray or existing detached apps. Stop/delete requires the shim
 to drain live streams before releasing the port and Ray reservation.
 
-**Mandates.** An app's spec may carry
-`{issuer, owner, agent, names: [...], protocol: 2, required_capabilities: ["http-mandates-v2"]}`.
-Protocol and required capabilities may be omitted in an existing record; they
-still require v2 enforcement. Names are 1–8 unique ASCII identifiers of at most
-128 bytes (letters, digits, `.`, `_`, `:`, `-`). Fleet checks this contract and
-placement capabilities, while Authority interprets the rules and budget state.
+**Runtime extensions.** A `kind: app` spec may carry an administrator-owned
+`extensions` object, for example `{"example-v2":{"application_owned":"payload"}}`.
+Fleet validates only the envelope: up to eight keys matching `[a-z][a-z0-9-]{0,63}`,
+object values, and at most 64 KiB of compact UTF-8 JSON. Payload fields and their
+meaning belong to the runtime adapter, not Fleet.
 
-- **Administrator-owned.** The binding is an admin launch setting. Namespace
-  owners and exec callers cannot replace it. Changes drain and restart replicas.
-- **Bound to admission.** The scheduler carries the binding into the native
-  launch commitment and verifies it again when admitting gateway preparation.
-  Full allocation, lease, generation and node identity remain bound separately.
-- **Outside the sandbox.** Binding and node credentials travel through private
-  control-plane channels. They are never workload environment, files or labels.
-- **Native enforcement required.** A mandate app uses OpenShell and requires
-  `shim-mandates-v2` plus its native provisioning/service capabilities. The node
-  reports v2 only while its configured middleware server is running. A v1 feature
-  cannot satisfy v2. CPU/memory limits, native ingress and policy rules must meet
-  the existing native profile; a Docker fallback is refused.
-- **Node configuration.** `shim_openshell.mandates` contains `listen`,
-  `authority_url`, `authority_token_file`, `authority_public_key`, `gateway_issuer`,
-  `gateway_audience`, and `gateway_public_key`; optional `tls_cert_file` and
-  `tls_key_file` are required off loopback. Credential paths are node-owned, not
-  app inputs. Missing configuration prevents launch. Omitted optional fields
-  preserve the digest of existing non-mandate daemon configurations.
-- **Policy requirements.** Admit a policy with `attestx/authority-v2` as its last,
-  fail-closed middleware, covering `include: ["**"]` without exclusions. Every
-  outbound endpoint must use inspected HTTP in enforce mode. Raw protocols,
-  passthrough TLS and WebSocket upgrades are refused by this profile.
-- **Execution scope.** Shared SDK authorization and claim records provide atomic
-  multi-mandate budget use and conservative retry behavior. An unknown result is
-  reconciled, never automatically resent. HTTP responses are observations, not
-  proofs of external effects or settlement. Credential issuance/rotation is
-  operator-managed in this initial integration; Fleet is not the policy engine.
+- Every extension key requires the exact node capability `runtime-extension:<key>`.
+  The bridge forwards these advertised capabilities without a business-specific
+  registry. A different version cannot satisfy a requirement.
+- Nonempty extensions require native OpenShell provisioning. They compose with
+  existing service, ingress, attachment and attestation requirements. Missing
+  capabilities wait for a capable node; unsupported adapters fail closed at Shim.
+- The scheduler carries the entire object unchanged into the launch commitment
+  and compares it with the admitted spec at gateway preparation. Allocation,
+  lease, generation and node identity are bound separately. Payloads are never
+  interpolated or copied into workload environment, files or driver options.
+- Node-owned adapter configuration uses `shim_openshell.extensions` with the same
+  keys and opaque object values. Fleet checks matching keys; Shim validates the
+  adapter's configuration and advertises capability only when ready. A broken
+  optional adapter must not prevent unrelated workloads from running.
+- Namespace owners can read the binding but cannot create or change it. An
+  administrator's update drains and restarts replicas; `{}` removes extensions
+  through that same controlled update. Empty maps are omitted when serializing
+  node configuration and launch requests to preserve existing unbound hashes.
 
-The binding remains read-only in owner-facing app views. It applies only to
-`kind: app`. Removing it requires recreating the app; apps without it retain
-their existing behavior. None of these fields changes the Fleet wire protocol
-version (2).
+Fleet does not know Mandate owners, rules, budgets, certificate fields, or SDK
+versions. The `mandate-v2` adapter is documented in trusted-shim. Legacy top-level
+`mandates` settings are explicitly refused, including by the otherwise lenient
+Python loader, so an upgrade cannot silently remove enforcement. Before
+upgrading, drain/delete legacy bound apps and complete or cancel their pending
+prepared launches with the existing stack. Recreate those apps and rename node
+configuration to `extensions["mandate-v2"]`; do not replay old prepared launches
+against the new schema. Upgrade scheduler/fleet-node and Shim before the bridge
+and launcher. Unbound
+apps need no adapter configuration or credentials. The existing lossless JSON
+fields carry this envelope; Fleet's report protocol remains version 2.
 
 ### Shim management and ingress
 

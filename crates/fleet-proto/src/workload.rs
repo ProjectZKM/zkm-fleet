@@ -29,7 +29,9 @@ impl<'a> Entry<'a> {
     pub const REPORTED: [&'static str; 4] = ["ready", "logs", "cleaned", "namespace_ref"];
 
     pub fn native_access(self) -> bool {
-        self.0["mandates"].is_object() || self.0["access_policy_sha256"].is_string() || self.0["runtime"]["driver"] == "openshell"
+        // Retired bindings retain native cleanup routing; supports_runtime rejects relaunch.
+        !self.0["mandates"].is_null() || self.0["extensions"].as_object().is_some_and(|v| !v.is_empty())
+            || self.0["access_policy_sha256"].is_string() || self.0["runtime"]["driver"] == "openshell"
     }
 
     /// What a node must report to run the entry. A record without a selection needs nothing.
@@ -282,8 +284,14 @@ impl NodeReport {
     pub fn supports_runtime(&self, entry: Entry<'_>) -> bool {
         let has = |cap: &str| self.runtime_capabilities.iter().any(|v| v == cap);
         if !entry.runtime_capability().is_none_or(has) { return false; }
-        // A mandates-bearing app is placed only where the shim carries and enforces them.
-        if entry.0["mandates"].is_object() && !has("shim-mandates-v2") { return false; }
+        // A legacy bound record cannot silently become an unbound launch.
+        if !entry.0["mandates"].is_null() { return false; }
+        if let Some(extensions) = entry.0.get("extensions") {
+            if !crate::model::v1::RegisterAppRequest::valid_extensions(extensions)
+                || extensions.as_object().is_some_and(|e| e.keys().any(|key| !has(&format!("runtime-extension:{key}")))) {
+                return false;
+            }
+        }
         if entry.native_access() && (entry.gpus().is_some_and(|g| g > 0.0) || !entry.durable_mounts().is_empty())
             && !has("shim-openshell-attachments-v1") {
             return false;

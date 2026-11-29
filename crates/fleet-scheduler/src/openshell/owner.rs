@@ -350,8 +350,8 @@ fn launch_request(r: &Reservation, bundle: &PolicyBundle) -> Result<LaunchReques
     if spec["access_policy_sha256"].is_string() {
         launch["access_policy_sha256"] = spec["access_policy_sha256"].clone();
     }
-    if spec["mandates"].is_object() {
-        launch["mandates"] = spec["mandates"].clone();
+    if spec["extensions"].is_object() {
+        launch["extensions"] = spec["extensions"].clone();
     }
     serde_json::from_value(launch).map_err(|_| Error::InvalidInput)
 }

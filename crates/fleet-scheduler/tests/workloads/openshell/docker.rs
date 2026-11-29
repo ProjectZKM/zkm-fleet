@@ -223,7 +223,7 @@ async fn startup(mode: Mode) {
                 trusted_shim::daemon::DaemonConfig {
                     machine: Default::default(),
                     openshell: Some(trusted_shim::openshell_daemon::OpenShellConfig {
-                        mandates: None,
+                        extensions: Default::default(),
                         socket,
                         admission_policy,
                         ledger_endpoint,
