@@ -492,11 +492,14 @@ impl RegisterAppRequest {
     /// size are checked here, so the node delivers exactly what the launcher set.
     pub fn valid_mandates(v: &Value) -> bool {
         let Some(m) = v.as_object() else { return false };
-        let str_ok = |s: &Value, max: usize| s.as_str().is_some_and(|s| !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control));
-        m.keys().all(|k| ["issuer", "owner", "agent", "names"].contains(&k.as_str()))
-            && ["issuer", "owner", "agent"].iter().all(|k| m.get(*k).is_some_and(|s| str_ok(s, 256)))
-            && m.get("names").is_some_and(|n| n.as_array().is_some_and(|a| !a.is_empty() && a.len() <= 64
-                && a.iter().all(|s| str_ok(s, 256))
+        let str_ok = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)));
+        m.keys().all(|k| ["issuer", "owner", "agent", "names", "protocol", "required_capabilities"].contains(&k.as_str()))
+            && m.get("protocol").is_none_or(|v| v.as_u64() == Some(2))
+            && m.get("required_capabilities").is_none_or(|v| v == &serde_json::json!(["http-mandates-v2"]))
+            && ["issuer", "owner", "agent"].iter().all(|k| m.get(*k).is_some_and(str_ok))
+            && m.get("names").is_some_and(|n| n.as_array().is_some_and(|a| !a.is_empty() && a.len() <= 8
+                && a.iter().all(str_ok)
                 && a.iter().filter_map(Value::as_str).collect::<std::collections::HashSet<_>>().len() == a.len()))
     }
     /// At most this many GPUs or durable mounts per native replica, as in shim.
@@ -1091,17 +1094,20 @@ mod tests {
     #[test]
     fn mandates_are_validated_by_shape_only_and_are_a_container_setting() {
         let base = json!({"kind":"app","image":"agent:1","runtime":{"executor":"shim","driver":"docker"},
-            "cpus":1,"gpus":0,"port_base":0,"container_port":8080,"services":["http"],"memory_gb":0.125});
+            "cpus":1,"gpus":0,"container_port":8080,"services":["http"],"memory_gb":0.125});
         let with = |m: Value| { let mut s = base.clone(); s["mandates"] = m; s };
         let ok = json!({"issuer":"clawup","owner":"u1","agent":"a1","names":["cloud-buyer","no-withdrawals"]});
         RegisterAppRequest { name:"agent".into(), spec:with(ok.clone()).into(), ..Default::default() }.validate().unwrap();
-        // Placement: only a node advertising shim-mandates-v1 supports a mandates app, so one set
+        // Placement: only a node advertising shim-mandates-v2 supports a mandates app, so one set
         // before any shim supports it waits for a capable node instead of failing on one.
         let spec = with(ok);
         let mut report = NodeReport { runtime_capabilities: vec!["shim-docker-v1".into(), "shim-network-v1".into(),
             "shim-automatic-port-v1".into(), "shim-runtime-v2".into()], ..Default::default() };
         assert!(!report.supports_runtime(crate::workload::Entry(&spec)));
         report.runtime_capabilities.push("shim-mandates-v1".into());
+        report.runtime_capabilities.push("shim-openshell-services-v1".into());
+        assert!(!report.supports_runtime(crate::workload::Entry(&spec)));
+        report.runtime_capabilities.push("shim-mandates-v2".into());
         assert!(report.supports_runtime(crate::workload::Entry(&spec)));
         for bad in [json!({"issuer":"clawup"}), json!({"issuer":"c","owner":"u","agent":"a","names":[]}),
             json!({"issuer":"c","owner":"u","agent":"a","names":["n"],"extra":1}),
@@ -1113,10 +1119,11 @@ mod tests {
         // It applies only to kind: app. `validate_transport` refuses it on a prover for that reason
         // alone: the same prover spec validates once its mandates are removed.
         let mut prover = json!({"kind":"ziren-gpu","image":"p:1","runtime":{"executor":"shim","driver":"docker"},
-            "cpus":1,"gpus":1,"port_base":0,"container_port":8080,"memory_gb":0.125,
+            "cpus":1,"gpus":1,"container_port":8080,"memory_gb":0.125,
             "mandates":{"issuer":"c","owner":"u","agent":"a","names":["n"]}});
         assert!(RegisterAppRequest::validate_transport(prover.as_object().unwrap()).is_err());
         prover.as_object_mut().unwrap().remove("mandates");
+        prover["port_base"] = json!(0);
         RegisterAppRequest::validate_transport(prover.as_object().unwrap()).unwrap();
     }
 

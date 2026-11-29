@@ -1119,7 +1119,7 @@ async fn mandates_are_an_admin_set_field_kept_on_the_spec_and_shown_read_only() 
     let owner = user_token(&c, &ns, 1, "scope=default", None, true).await;
     let m = json!({"issuer":"clawup","owner":"u1","agent":"a1","names":["cloud-buyer","no-withdrawals"]});
     let body = |name: &str| json!({"name":name,"spec":{"kind":"app","image":"agent:1","runtime":{"executor":"shim","driver":"docker"},
-        "cpus":1,"gpus":0,"port_base":0,"container_port":8080,"services":["http"],"memory_gb":0.125,"mandates":m}});
+        "cpus":1,"gpus":0,"container_port":8080,"services":["http"],"memory_gb":0.125,"mandates":m}});
     // The launcher sets it: an owner's own token cannot (it is an admin create setting).
     assert_eq!(scale_call(c.clone(), &owner, "POST", "/apps", body("owned")).await.status(), StatusCode::FORBIDDEN);
     assert!(!c.inner.lock().apps.contains_key("owned"));

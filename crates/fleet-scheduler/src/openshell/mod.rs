@@ -559,6 +559,7 @@ impl Compute {
             )?;
             let time = now();
             r.request = Some(EvaluationRequest {
+                state: None,
                 execution: launch.execution.clone(),
                 principal: r.preparation.principal.clone(),
                 action_id: id.clone(),

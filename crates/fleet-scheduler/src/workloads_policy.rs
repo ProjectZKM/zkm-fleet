@@ -292,7 +292,9 @@ impl WorkloadController {
                 .get("command")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!([]));
-            if r.execution != *e
+            if spec.get("mandates").filter(|v| !v.is_null()).cloned()
+                != r.mandates.as_ref().map(serde_json::to_value).transpose().map_err(|_| Error::InvalidInput)?
+                || r.execution != *e
                 || spec["runtime"]["driver"] != r.driver
                 || spec.get("access_policy_sha256").and_then(serde_json::Value::as_str) != r.access_policy_sha256.as_deref()
                 || spec["image"] != r.image

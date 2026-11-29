@@ -269,6 +269,7 @@ async fn policy_setup_with_inventory(
     policy.policy.sha256 = policy_digest(&policy).unwrap();
     let time = now() as u64;
     let request = EvaluationRequest {
+        state: None,
         execution,
         principal: "alice".into(),
         action_id: "read-file".into(),

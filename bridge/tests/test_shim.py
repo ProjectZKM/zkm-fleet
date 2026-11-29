@@ -1848,39 +1848,34 @@ def test_no_follower_without_the_shims_own_container_name(tmp_path, monkeypatch,
     assert shim._ShimApp(bound).logs is None
 
 
-def test_mandates_are_delivered_to_the_shim_and_kept_out_of_the_sandbox(tmp_path):
-    raw = config(tmp_path)
-    raw["apps"][0].update(container_port=8080, env={"SECRET": "keep"},
-        mandates={"issuer": "clawup", "owner": "u1", "agent": "a1", "names": ["cloud-buyer", "no-withdrawals"]})
-    bound = shim.RuntimeBook(tmp_path / "book").bind(
-        reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], "admitted-command")
-    request = shim.launch_request(bound, [])
-    # Delivered to the shim, verbatim, as a top-level launch field.
-    assert request["mandates"] == {"issuer": "clawup", "owner": "u1", "agent": "a1", "names": ["cloud-buyer", "no-withdrawals"]}
-    # Never where the sandbox can read it: not in env, nor in the driver options the container gets.
-    assert "mandates" not in request["environment"]
-    import json as _json
-    assert "cloud-buyer" not in _json.dumps(request["environment"]) and "cloud-buyer" not in _json.dumps(request["driver_options"])
-    # A mandates-bearing app may run only where the shim supports it.
-    assert "shim-mandates-v1" in shim.required_capabilities(bound)
-    # Changing the mandates is a new binding (restart), like any settings change.
+def test_mandates_require_native_allocation_and_stay_out_of_workload_settings(tmp_path):
+    raw = native_service_config(tmp_path)
+    raw["apps"][0]["runtime"]["driver"] = "docker"
+    raw["shim_openshell"]["mandates"] = {"listen":"127.0.0.1:8910", "authority_url":"https://backend.example/api/internal/mandates",
+        "authority_token_file":"/private/authority-token", "authority_public_key":"aa" * 32,
+        "gateway_issuer":"gateway", "gateway_audience":"authority", "gateway_public_key":"bb" * 32}
+    raw["apps"][0].update(env={"SECRET":"keep"}, mandates={"issuer":"clawup", "owner":"u1", "agent":"a1", "names":["budget"]})
+    cfg = reconcile.load_apps(raw)
+    bound = shim.RuntimeBook(tmp_path / "book").bind(reconcile.replica_specs(cfg)["web-0"], "admitted-command")
+    assert bound.app.native_access
+    assert "shim-mandates-v2" in shim.required_capabilities(bound)
+    assert "shim-openshell-services-v1" in shim.required_capabilities(bound)
+    assert bound.app.env == {"SECRET":"keep"}
     other = copy.deepcopy(raw)
-    other["apps"][0]["mandates"]["names"] = ["cloud-buyer"]
+    other["apps"][0]["mandates"]["names"] = ["other"]
     assert shim.spec_hash(bound) != shim.spec_hash(reconcile.replica_specs(reconcile.load_apps(other))["web-0"])
-    # Absent means none: nothing is delivered and no capability is required.
-    plain = config(tmp_path)
-    plain["apps"][0]["container_port"] = 8080
-    bare = shim.RuntimeBook(tmp_path / "book2").bind(reconcile.replica_specs(reconcile.load_apps(plain))["web-0"], "cmd")
-    assert "mandates" not in shim.launch_request(bare, []) and "shim-mandates-v1" not in shim.required_capabilities(bare)
+    del raw["shim_openshell"]["mandates"]
+    with pytest.raises(ValueError, match="v2 Authority"):
+        reconcile.load_apps(raw)
 
 
 def test_shim_mandates_capability_is_gated_on_the_shim_feature(tmp_path, monkeypatch):
     base = {"protocol": 1, "drivers": ["docker"], "features": ["data-plane-v1", "runtime-management-v1"]}
     monkeypatch.setattr(shim.subprocess, "run", lambda *a, **k: Mock(stdout=shim.json.dumps(base)))
-    assert "shim-mandates-v1" not in shim.capabilities(spec(tmp_path).cluster)
+    assert "shim-mandates-v2" not in shim.capabilities(spec(tmp_path).cluster)
     monkeypatch.setattr(shim.subprocess, "run",
-        lambda *a, **k: Mock(stdout=shim.json.dumps({**base, "features": base["features"] + ["runtime-mandates-v1"]})))
-    assert "shim-mandates-v1" in shim.capabilities(spec(tmp_path).cluster)
+        lambda *a, **k: Mock(stdout=shim.json.dumps({**base, "features": base["features"] + ["runtime-mandates-v2"]})))
+    assert "shim-mandates-v2" in shim.capabilities(spec(tmp_path).cluster)
 
 
 def test_an_optional_volume_template_is_dropped_but_a_required_one_is_refused(tmp_path):
@@ -1938,3 +1933,17 @@ def test_a_shim_daemon_refusal_carries_its_bounded_reason(tmp_path, monkeypatch)
             shim.daemon_call(str(tmp_path), socket.gethostname(), {"operation": "launch"})
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize("change", [{"protocol":1}, {"protocol":True}, {"required_capabilities":["wallet-sign-v2"]},
+    {"names":["a"] * 2}, {"names":[str(n) for n in range(9)]}, {"owner":"user/other"}])
+def test_mandate_binding_rejects_downgrades_and_invalid_scope(change):
+    from fleet_bridge.model import MandateBinding, from_dict
+    with pytest.raises(ValueError):
+        from_dict(MandateBinding, {"issuer":"clawup", "owner":"owner", "agent":"agent", "names":["budget"], **change})
+
+
+def test_v1_mandate_feature_cannot_advertise_v2(tmp_path, monkeypatch):
+    monkeypatch.setattr(shim.subprocess, "run", lambda *a, **k: Mock(stdout=shim.json.dumps(
+        {"protocol":1, "drivers":["docker"], "features":["runtime-mandates-v1"]})))
+    assert "shim-mandates-v2" not in shim.capabilities(spec(tmp_path).cluster)

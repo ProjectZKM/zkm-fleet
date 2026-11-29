@@ -239,6 +239,7 @@ async fn decide(
         let _guard = controller.guard(&e)?;
         let (_, context, previous_state_root) = ledger.authority_snapshot(&e)?;
         let request = EvaluationRequest {
+            state: None,
             execution: e.clone(),
             principal,
             action_id: id.clone(),

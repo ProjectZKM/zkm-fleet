@@ -29,7 +29,7 @@ impl<'a> Entry<'a> {
     pub const REPORTED: [&'static str; 4] = ["ready", "logs", "cleaned", "namespace_ref"];
 
     pub fn native_access(self) -> bool {
-        self.0["access_policy_sha256"].is_string() || self.0["runtime"]["driver"] == "openshell"
+        self.0["mandates"].is_object() || self.0["access_policy_sha256"].is_string() || self.0["runtime"]["driver"] == "openshell"
     }
 
     /// What a node must report to run the entry. A record without a selection needs nothing.
@@ -283,7 +283,7 @@ impl NodeReport {
         let has = |cap: &str| self.runtime_capabilities.iter().any(|v| v == cap);
         if !entry.runtime_capability().is_none_or(has) { return false; }
         // A mandates-bearing app is placed only where the shim carries and enforces them.
-        if entry.0["mandates"].is_object() && !has("shim-mandates-v1") { return false; }
+        if entry.0["mandates"].is_object() && !has("shim-mandates-v2") { return false; }
         if entry.native_access() && (entry.gpus().is_some_and(|g| g > 0.0) || !entry.durable_mounts().is_empty())
             && !has("shim-openshell-attachments-v1") {
             return false;

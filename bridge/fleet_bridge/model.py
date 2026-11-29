@@ -528,6 +528,42 @@ class ControlPlaneConfig(Record):
 
 
 @dataclass(kw_only=True)
+class ShimMandateConfig(Record):
+    """Node-owned middleware endpoints and pinned keys; no workload secrets."""
+    STRICT_FIELDS: typing.ClassVar[bool] = True
+    listen: str
+    authority_url: str
+    authority_token_file: str
+    authority_public_key: str
+    gateway_issuer: str
+    gateway_audience: str
+    gateway_public_key: str
+    tls_cert_file: str | None = field(default=None, metadata={"omit_none": True})
+    tls_key_file: str | None = field(default=None, metadata={"omit_none": True})
+
+    def __post_init__(self) -> None:
+        import ipaddress
+        try:
+            host, port = self.listen.rsplit(":", 1)
+            address = ipaddress.ip_address(host.strip("[]"))
+            if not 1 <= int(port) <= 65535:
+                raise ValueError()
+        except ValueError:
+            raise ModelError("mandate middleware needs an IP listen address and port") from None
+        url = urlsplit(self.authority_url)
+        if (url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("127.0.0.1", "::1"))
+                or not url.hostname or url.username or url.password or url.query or url.fragment):
+            raise ModelError("mandate Authority requires TLS or loopback HTTP")
+        if (bool(self.tls_cert_file) != bool(self.tls_key_file)
+                or not address.is_loopback and not self.tls_key_file
+                or any(not os.path.isabs(p) or "\x00" in p for p in
+                    [self.authority_token_file] + [p for p in (self.tls_cert_file, self.tls_key_file) if p])
+                or not all(re.fullmatch(r"[0-9a-f]{64}", k) for k in (self.authority_public_key, self.gateway_public_key))
+                or not self.gateway_issuer or not self.gateway_audience):
+            raise ModelError("mandate middleware needs private credential paths, pinned keys and TLS off loopback")
+
+
+@dataclass(kw_only=True)
 class ShimOpenShellConfig(Record):
     """Operator endpoints only; per-allocation credentials never enter apps.yaml."""
     STRICT_FIELDS: typing.ClassVar[bool] = True
@@ -536,6 +572,7 @@ class ShimOpenShellConfig(Record):
     ledger_endpoint: str
     ledger_ca_file: str | None = None
     supervisor_image: str | None = None
+    mandates: ShimMandateConfig | None = field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self) -> None:
         url = urlsplit(self.ledger_endpoint)
@@ -640,24 +677,25 @@ MIN_MEMORY_LIMIT_BYTES = 6 * 1024**2
 
 @dataclass(kw_only=True)
 class MandateBinding(Record):
-    """The mandates a hosted agent is under, which the node's shim enforces
-    (attestx/trusted-shim#33). Fleet carries this verbatim to the shim and never
-    interprets it: the node checks only its shape, never the names' meaning, and
-    never calls the Mandate service."""
-
+    """Immutable control-plane binding. Meaning is enforced by Authority; Fleet
+    validates protocol/capabilities and schedules only on a ready v2 shim."""
     STRICT_FIELDS: typing.ClassVar[bool] = True
     issuer: str
     owner: str
     agent: str
     names: list[str]
+    protocol: int | None = field(default=None, metadata={"omit_none": True})
+    required_capabilities: list[str] | None = field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self) -> None:
         def ok(s: str) -> bool:
-            return bool(s) and len(s) <= 256 and not any(ord(c) < 32 or ord(c) == 127 for c in s)
-        if (not all(ok(s) for s in (self.issuer, self.owner, self.agent))
-                or not 1 <= len(self.names) <= 64 or not all(ok(n) for n in self.names)
+            return bool(re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", s))
+        if (self.protocol not in (None, 2)
+                or self.required_capabilities not in (None, ["http-mandates-v2"])
+                or not all(ok(s) for s in (self.issuer, self.owner, self.agent))
+                or not 1 <= len(self.names) <= 8 or not all(ok(n) for n in self.names)
                 or len(set(self.names)) != len(self.names)):
-            raise ModelError("invalid mandates: {issuer, owner, agent, names:[...]} of non-empty distinct bounded strings")
+            raise ModelError("invalid mandate v2 binding or required capabilities")
 
 
 @dataclass(kw_only=True)
@@ -717,7 +755,7 @@ class AppSpec(Record):
     rust_log: str = "info"
     @property
     def native_access(self) -> bool:
-        return self.access_policy_sha256 is not None or self.runtime.driver == "openshell"
+        return self.mandates is not None or self.access_policy_sha256 is not None or self.runtime.driver == "openshell"
 
     def __post_init__(self) -> None:
         if self.runtime is None:
@@ -840,6 +878,8 @@ class AppsConfig(Record):
                 raise ModelError("TEE apps require a matching node TEE mode and persistent shim")
         if app.native_access and (not cluster.shim_daemon or cluster.shim_openshell is None):
             raise ModelError("OpenShell requires the configured persistent companion")
+        if app.mandates is not None and (cluster.shim_openshell is None or cluster.shim_openshell.mandates is None):
+            raise ModelError("mandates require the configured v2 Authority middleware")
         if app.cpus == 0:
             # A replica that reserves no CPU is always capped.
             if (app.native_access or app.kind is not AppRuntime.APP or app.gpus or app.cpu_limit is None

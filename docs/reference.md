@@ -1693,33 +1693,45 @@ actors use a separate Ray worker environment so updated adapter code loads
 without restarting Ray or existing detached apps. Stop/delete requires the shim
 to drain live streams before releasing the port and Ray reservation.
 
-**Mandates.** An app's spec may carry a `mandates` object — `{issuer, owner, agent,
-names: [...]}` — that the shim enforces outside the sandbox (attestx/trusted-shim#33):
-before each request the shim decides against the named mandates and lets only an
-allowed one through. Fleet carries it to the shim but never interprets it: it
-checks only the shape (non-empty bounded strings, 1–64 names) and size, never the
-names' meaning, and never calls the Mandate service.
+**Mandates.** An app's spec may carry
+`{issuer, owner, agent, names: [...], protocol: 2, required_capabilities: ["http-mandates-v2"]}`.
+Protocol and required capabilities may be omitted in an existing record; they
+still require v2 enforcement. Names are 1–8 unique ASCII identifiers of at most
+128 bytes (letters, digits, `.`, `_`, `:`, `-`). Fleet checks this contract and
+placement capabilities, while Authority interprets the rules and budget state.
 
-- **Administrator-owned.** `mandates` is set with the rest of an app's launch
-  (`POST /apps`, `PUT /apps/NAME/settings`), like `user` and `runtime`; a
-  namespace owner's token and `POST /apps/NAME/exec` cannot set or change it.
-  Changing it is a settings change that drains and restarts the replicas, like a
-  policy change.
-- **Never in the sandbox.** It travels to the shim with the launch over the
-  node's private channel, never in the container's environment, labels, files or
-  anything else the sandbox can read.
-- **Delivered only where enforced.** A mandates-bearing app requires the node
-  capability `shim-mandates-v1`, which the node reports when its shim advertises
-  `runtime-mandates-v1`; the scheduler places such an app only on a node that has
-  it, so an app set before any shim supports it waits for a capable node instead
-  of failing on one.
-- **Container apps only.** `mandates` is refused on a prover (`ziren-*`).
-- **Clearing it takes recreating the app.** A settings update cannot remove the
-  field (there is no empty value for it); recreate the app to return it to none.
-- **Shown read-only.** It appears in the app's spec and report so an owner's
-  health check can compare it with its own record.
-- **Absent means none.** An app without `mandates` runs as before; the shim
-  treats it as "no mandates".
+- **Administrator-owned.** The binding is an admin launch setting. Namespace
+  owners and exec callers cannot replace it. Changes drain and restart replicas.
+- **Bound to admission.** The scheduler carries the binding into the native
+  launch commitment and verifies it again when admitting gateway preparation.
+  Full allocation, lease, generation and node identity remain bound separately.
+- **Outside the sandbox.** Binding and node credentials travel through private
+  control-plane channels. They are never workload environment, files or labels.
+- **Native enforcement required.** A mandate app uses OpenShell and requires
+  `shim-mandates-v2` plus its native provisioning/service capabilities. The node
+  reports v2 only while its configured middleware server is running. A v1 feature
+  cannot satisfy v2. CPU/memory limits, native ingress and policy rules must meet
+  the existing native profile; a Docker fallback is refused.
+- **Node configuration.** `shim_openshell.mandates` contains `listen`,
+  `authority_url`, `authority_token_file`, `authority_public_key`, `gateway_issuer`,
+  `gateway_audience`, and `gateway_public_key`; optional `tls_cert_file` and
+  `tls_key_file` are required off loopback. Credential paths are node-owned, not
+  app inputs. Missing configuration prevents launch. Omitted optional fields
+  preserve the digest of existing non-mandate daemon configurations.
+- **Policy requirements.** Admit a policy with `attestx/authority-v2` as its last,
+  fail-closed middleware, covering `include: ["**"]` without exclusions. Every
+  outbound endpoint must use inspected HTTP in enforce mode. Raw protocols,
+  passthrough TLS and WebSocket upgrades are refused by this profile.
+- **Execution scope.** Shared SDK authorization and claim records provide atomic
+  multi-mandate budget use and conservative retry behavior. An unknown result is
+  reconciled, never automatically resent. HTTP responses are observations, not
+  proofs of external effects or settlement. Credential issuance/rotation is
+  operator-managed in this initial integration; Fleet is not the policy engine.
+
+The binding remains read-only in owner-facing app views. It applies only to
+`kind: app`. Removing it requires recreating the app; apps without it retain
+their existing behavior. None of these fields changes the Fleet wire protocol
+version (2).
 
 ### Shim management and ingress
 

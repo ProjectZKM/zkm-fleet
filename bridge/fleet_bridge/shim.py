@@ -119,7 +119,7 @@ def required_capabilities(spec: AppReplicaSpec) -> set[str]:
     if app.runtime.driver == "docker":
         required.add(CAPABILITY)
     if app.mandates is not None:
-        required.add("shim-mandates-v1")
+        required.add("shim-mandates-v2")
     if app.access_policy_sha256 is not None:
         required.add("shim-openshell-access-v1")
         if app.runtime.driver in ("tee", "tee-simulation"):
@@ -205,7 +205,7 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
         return native + [name for name, supported in (
             ("shim-chisel-network-v1", network and config.shim_network.tunnel_binary is not None),
             ("shim-cleanup-v1", True),
-            ("shim-mandates-v1", "runtime-mandates-v1" in features),
+            ("shim-mandates-v2", "runtime-mandates-v2" in features),
             ("shim-resume-v1", config.shim_daemon and "runtime-resume-v1" in features and "docker" in value.get("drivers", [])),
             # A TEE restart is admitted afresh: new evidence and a proof each time.
             ("shim-resume-tee-v1", config.shim_daemon and "runtime-resume-tee-v1" in features and config.shim_tee is not None
