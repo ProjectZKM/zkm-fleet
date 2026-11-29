@@ -269,6 +269,7 @@ async fn policy_setup_with_inventory(
     policy.policy.sha256 = policy_digest(&policy).unwrap();
     let time = now() as u64;
     let request = EvaluationRequest {
+        state: None,
         execution,
         principal: "alice".into(),
         action_id: "read-file".into(),
@@ -985,6 +986,24 @@ async fn native_ingress_and_control_admission_binds_rules_and_endpoints_to_manif
             _ => changed.driver_options["ingress"]["chat"]["bearer_env"] = json!("OPENCLAW_GATEWAY_TOKEN"),
         }
         assert!(c.with_runtime_delivery(&r.execution, None, Some(&changed), |_| Ok(())).is_err(), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn runtime_extensions_are_bound_to_admission_without_interpreting_payloads() {
+    let extensions = json!({"example-v2":{"scope":{"values":[true,42,"{port}"]}}});
+    let (_dir, c, _, _, r) = policy_setup_with_inventory("openshell", |report| {
+        report.apps[0]["extensions"] = extensions.clone();
+        report.runtime_capabilities.push("runtime-extension:example-v2".into());
+    }).await;
+    let mut launch = provisioning(&r).request;
+    launch.extensions = serde_json::from_value(extensions).unwrap();
+    c.with_runtime_delivery(&r.execution, None, Some(&launch), |_| Ok(())).unwrap();
+    for changed in [json!({}), json!({"example-v2":{"scope":"changed"}}),
+        json!({"example-v1":{"scope":{"values":[true,42,"{port}"]}}})] {
+        let mut wrong = launch.clone();
+        wrong.extensions = serde_json::from_value(changed).unwrap();
+        assert!(c.with_runtime_delivery(&r.execution, None, Some(&wrong), |_| Ok(())).is_err());
     }
 }
 

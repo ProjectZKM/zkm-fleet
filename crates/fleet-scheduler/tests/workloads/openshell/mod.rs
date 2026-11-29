@@ -347,6 +347,7 @@ async fn startup(forged: bool, stock: bool, driver: &str) {
             trusted_shim::daemon::DaemonConfig {
                 machine: Default::default(),
                 openshell: Some(trusted_shim::openshell_daemon::OpenShellConfig {
+                    extensions: Default::default(),
                     socket: native_socket,
                     admission_policy: admission(),
                     ledger_endpoint,

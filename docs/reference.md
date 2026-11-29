@@ -1693,33 +1693,42 @@ actors use a separate Ray worker environment so updated adapter code loads
 without restarting Ray or existing detached apps. Stop/delete requires the shim
 to drain live streams before releasing the port and Ray reservation.
 
-**Mandates.** An app's spec may carry a `mandates` object — `{issuer, owner, agent,
-names: [...]}` — that the shim enforces outside the sandbox (attestx/trusted-shim#33):
-before each request the shim decides against the named mandates and lets only an
-allowed one through. Fleet carries it to the shim but never interprets it: it
-checks only the shape (non-empty bounded strings, 1–64 names) and size, never the
-names' meaning, and never calls the Mandate service.
+**Runtime extensions.** A `kind: app` spec may carry an administrator-owned
+`extensions` object, for example `{"example-v2":{"application_owned":"payload"}}`.
+Fleet validates only the envelope: up to eight keys matching `[a-z][a-z0-9-]{0,63}`,
+object values, and at most 64 KiB of compact UTF-8 JSON. Payload fields and their
+meaning belong to the runtime adapter, not Fleet.
 
-- **Administrator-owned.** `mandates` is set with the rest of an app's launch
-  (`POST /apps`, `PUT /apps/NAME/settings`), like `user` and `runtime`; a
-  namespace owner's token and `POST /apps/NAME/exec` cannot set or change it.
-  Changing it is a settings change that drains and restarts the replicas, like a
-  policy change.
-- **Never in the sandbox.** It travels to the shim with the launch over the
-  node's private channel, never in the container's environment, labels, files or
-  anything else the sandbox can read.
-- **Delivered only where enforced.** A mandates-bearing app requires the node
-  capability `shim-mandates-v1`, which the node reports when its shim advertises
-  `runtime-mandates-v1`; the scheduler places such an app only on a node that has
-  it, so an app set before any shim supports it waits for a capable node instead
-  of failing on one.
-- **Container apps only.** `mandates` is refused on a prover (`ziren-*`).
-- **Clearing it takes recreating the app.** A settings update cannot remove the
-  field (there is no empty value for it); recreate the app to return it to none.
-- **Shown read-only.** It appears in the app's spec and report so an owner's
-  health check can compare it with its own record.
-- **Absent means none.** An app without `mandates` runs as before; the shim
-  treats it as "no mandates".
+- Every extension key requires the exact node capability `runtime-extension:<key>`.
+  The bridge forwards these advertised capabilities without a business-specific
+  registry. A different version cannot satisfy a requirement.
+- Nonempty extensions require native OpenShell provisioning. They compose with
+  existing service, ingress, attachment and attestation requirements. Missing
+  capabilities wait for a capable node; unsupported adapters fail closed at Shim.
+- The scheduler carries the entire object unchanged into the launch commitment
+  and compares it with the admitted spec at gateway preparation. Allocation,
+  lease, generation and node identity are bound separately. Payloads are never
+  interpolated or copied into workload environment, files or driver options.
+- Node-owned adapter configuration uses `shim_openshell.extensions` with the same
+  keys and opaque object values. Fleet checks matching keys; Shim validates the
+  adapter's configuration and advertises capability only when ready. A broken
+  optional adapter must not prevent unrelated workloads from running.
+- Namespace owners can read the binding but cannot create or change it. An
+  administrator's update drains and restarts replicas; `{}` removes extensions
+  through that same controlled update. Empty maps are omitted when serializing
+  node configuration and launch requests to preserve existing unbound hashes.
+
+Fleet does not know Mandate owners, rules, budgets, certificate fields, or SDK
+versions. The `mandate-v2` adapter is documented in trusted-shim. Legacy top-level
+`mandates` settings are explicitly refused, including by the otherwise lenient
+Python loader, so an upgrade cannot silently remove enforcement. Before
+upgrading, drain/delete legacy bound apps and complete or cancel their pending
+prepared launches with the existing stack. Recreate those apps and rename node
+configuration to `extensions["mandate-v2"]`; do not replay old prepared launches
+against the new schema. Upgrade scheduler/fleet-node and Shim before the bridge
+and launcher. Unbound
+apps need no adapter configuration or credentials. The existing lossless JSON
+fields carry this envelope; Fleet's report protocol remains version 2.
 
 ### Shim management and ingress
 

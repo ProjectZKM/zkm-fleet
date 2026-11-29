@@ -485,19 +485,17 @@ impl RegisterAppRequest {
     pub const SPEC_SETTINGS: [&'static str; 13] = ["kind", "image", "replicas", "gpus", "cpus", "shm_gb",
         "memory_gb", "env", "volumes", "ready_timeout_s", "stop_timeout_s", "cpu_limit", "memory_limit_gb"];
     /// Settings only a container app's spec (`kind: app`) may give.
-    pub const CONTAINER_SETTINGS: [&'static str; 15] = ["command", "port_base", "health_path", "workdir", "user", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "access_policy_sha256", "health_tcp_banner", "mounts", "mandates"];
+    pub const CONTAINER_SETTINGS: [&'static str; 15] = ["command", "port_base", "health_path", "workdir", "user", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "access_policy_sha256", "health_tcp_banner", "mounts", "extensions"];
 
-    /// A mandate binding the shim enforces (attestx/trusted-shim#33), which Fleet carries to
-    /// the node but never interprets: `{issuer, owner, agent, names:[...]}`. Only its shape and
-    /// size are checked here, so the node delivers exactly what the launcher set.
-    pub fn valid_mandates(v: &Value) -> bool {
-        let Some(m) = v.as_object() else { return false };
-        let str_ok = |s: &Value, max: usize| s.as_str().is_some_and(|s| !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control));
-        m.keys().all(|k| ["issuer", "owner", "agent", "names"].contains(&k.as_str()))
-            && ["issuer", "owner", "agent"].iter().all(|k| m.get(*k).is_some_and(|s| str_ok(s, 256)))
-            && m.get("names").is_some_and(|n| n.as_array().is_some_and(|a| !a.is_empty() && a.len() <= 64
-                && a.iter().all(|s| str_ok(s, 256))
-                && a.iter().filter_map(Value::as_str).collect::<std::collections::HashSet<_>>().len() == a.len()))
+    /// Opaque, versioned runtime adapters. Fleet validates the envelope only;
+    /// each adapter owns its payload semantics. Every key is a required capability.
+    pub fn valid_extensions(v: &Value) -> bool {
+        v.as_object().is_some_and(|extensions| extensions.len() <= 8
+            && v.to_string().len() <= 65536
+            && extensions.iter().all(|(key, value)| !key.is_empty() && key.len() <= 64
+                && key.as_bytes()[0].is_ascii_lowercase()
+                && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && value.is_object()))
     }
     /// At most this many GPUs or durable mounts per native replica, as in shim.
     pub const MAX_NATIVE_ATTACHMENTS: usize = 16;
@@ -614,9 +612,10 @@ impl RegisterAppRequest {
         if let Some(entrypoint) = spec.get("entrypoint") {
             anyhow::ensure!(entrypoint.as_str().is_some_and(|s| !s.is_empty() && !s.contains('\0')), "invalid entrypoint");
         }
-        if let Some(mandates) = spec.get("mandates") {
-            anyhow::ensure!(spec.get("kind").and_then(Value::as_str).unwrap_or("app") == "app", "mandates apply only to a kind: app");
-            anyhow::ensure!(Self::valid_mandates(mandates), "invalid mandates: {{issuer, owner, agent, names:[...]}} of non-empty distinct bounded strings");
+        anyhow::ensure!(spec.get("mandates").is_none_or(Value::is_null), "legacy mandates must be migrated to runtime extensions");
+        if let Some(extensions) = spec.get("extensions") {
+            anyhow::ensure!(spec.get("kind").and_then(Value::as_str).unwrap_or("app") == "app", "runtime extensions apply only to kind: app");
+            anyhow::ensure!(Self::valid_extensions(extensions), "invalid runtime extensions envelope");
         }
         Ok(())
     }
@@ -1089,35 +1088,35 @@ mod tests {
     }
 
     #[test]
-    fn mandates_are_validated_by_shape_only_and_are_a_container_setting() {
+    fn extensions_are_opaque_required_and_bounded() {
         let base = json!({"kind":"app","image":"agent:1","runtime":{"executor":"shim","driver":"docker"},
-            "cpus":1,"gpus":0,"port_base":0,"container_port":8080,"services":["http"],"memory_gb":0.125});
-        let with = |m: Value| { let mut s = base.clone(); s["mandates"] = m; s };
-        let ok = json!({"issuer":"clawup","owner":"u1","agent":"a1","names":["cloud-buyer","no-withdrawals"]});
-        RegisterAppRequest { name:"agent".into(), spec:with(ok.clone()).into(), ..Default::default() }.validate().unwrap();
-        // Placement: only a node advertising shim-mandates-v1 supports a mandates app, so one set
-        // before any shim supports it waits for a capable node instead of failing on one.
-        let spec = with(ok);
+            "cpus":1,"gpus":0,"container_port":8080,"services":["http"],"memory_gb":0.125});
+        let with = |m: Value| { let mut s = base.clone(); s["extensions"] = m; s };
+        let extensions = json!({"example-v2":{"arbitrary":{"nested":[true,42,"value"]}}});
+        let spec = with(extensions);
+        RegisterAppRequest { name:"agent".into(), spec:spec.clone().into(), ..Default::default() }.validate().unwrap();
         let mut report = NodeReport { runtime_capabilities: vec!["shim-docker-v1".into(), "shim-network-v1".into(),
-            "shim-automatic-port-v1".into(), "shim-runtime-v2".into()], ..Default::default() };
+            "shim-automatic-port-v1".into(), "shim-runtime-v2".into(), "shim-openshell-services-v1".into(),
+            "runtime-extension:example-v1".into()], ..Default::default() };
         assert!(!report.supports_runtime(crate::workload::Entry(&spec)));
-        report.runtime_capabilities.push("shim-mandates-v1".into());
+        report.runtime_capabilities.push("runtime-extension:example-v2".into());
         assert!(report.supports_runtime(crate::workload::Entry(&spec)));
-        for bad in [json!({"issuer":"clawup"}), json!({"issuer":"c","owner":"u","agent":"a","names":[]}),
-            json!({"issuer":"c","owner":"u","agent":"a","names":["n"],"extra":1}),
-            json!({"issuer":"","owner":"u","agent":"a","names":["n"]}), json!("not-an-object")] {
-            assert!(RegisterAppRequest { name:"agent".into(), spec:with(bad.clone()).into(), ..Default::default() }.validate().is_err(), "{bad}");
+        for bad in [json!(null), json!([]), json!({"bad/key":{}}), json!({"example-v2":[]}),
+            json!({"example-v2":{"oversized":"x".repeat(65536)}}),
+            Value::Object((0..9).map(|n| (format!("extension-{n}"), json!({}))).collect())] {
+            assert!(RegisterAppRequest { name:"agent".into(), spec:with(bad.clone()).into(), ..Default::default() }.validate().is_err(), "invalid envelope accepted");
+            assert!(!report.supports_runtime(crate::workload::Entry(&with(bad))));
         }
-        // Duplicate names are refused.
-        assert!(RegisterAppRequest { name:"agent".into(), spec:with(json!({"issuer":"c","owner":"u","agent":"a","names":["n","n"]})).into(), ..Default::default() }.validate().is_err());
-        // It applies only to kind: app. `validate_transport` refuses it on a prover for that reason
-        // alone: the same prover spec validates once its mandates are removed.
-        let mut prover = json!({"kind":"ziren-gpu","image":"p:1","runtime":{"executor":"shim","driver":"docker"},
-            "cpus":1,"gpus":1,"port_base":0,"container_port":8080,"memory_gb":0.125,
-            "mandates":{"issuer":"c","owner":"u","agent":"a","names":["n"]}});
-        assert!(RegisterAppRequest::validate_transport(prover.as_object().unwrap()).is_err());
-        prover.as_object_mut().unwrap().remove("mandates");
-        RegisterAppRequest::validate_transport(prover.as_object().unwrap()).unwrap();
+        let mut legacy = base.clone();
+        legacy["mandates"] = json!({"names":["budget"]});
+        assert!(crate::workload::Entry(&legacy).native_access());
+        assert!(!report.supports_runtime(crate::workload::Entry(&legacy)));
+        report.runtime_capabilities.push("shim-cleanup-v1".into());
+        assert!(report.supports_cleanup(crate::workload::Entry(&legacy)));
+        assert!(RegisterAppRequest::validate_transport(legacy.as_object().unwrap()).is_err());
+        // No extension means no extension capability dependency.
+        report.runtime_capabilities.retain(|cap| !cap.starts_with("runtime-extension:"));
+        assert!(report.supports_runtime(crate::workload::Entry(&with(json!({})))));
     }
 
     #[test]
