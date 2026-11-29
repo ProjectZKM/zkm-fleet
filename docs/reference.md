@@ -1705,7 +1705,7 @@ placement capabilities, while Authority interprets the rules and budget state.
 - **Bound to admission.** The scheduler carries the binding into the native
   launch commitment and verifies it again when admitting gateway preparation.
   Full allocation, lease, generation and node identity remain bound separately.
-- **Outside the sandbox.** Binding and node credentials travel through private
+- **Outside the sandbox.** Binding and Mandate-issued Executor credentials travel through private
   control-plane channels. They are never workload environment, files or labels.
 - **Native enforcement required.** A mandate app uses OpenShell and requires
   `shim-mandates-v2` plus its native provisioning/service capabilities. The node
@@ -1713,10 +1713,16 @@ placement capabilities, while Authority interprets the rules and budget state.
   cannot satisfy v2. CPU/memory limits, native ingress and policy rules must meet
   the existing native profile; a Docker fallback is refused.
 - **Node configuration.** `shim_openshell.mandates` contains `listen`,
-  `authority_url`, `authority_token_file`, `authority_public_key`, `gateway_issuer`,
+  `authority_url`, `authority_identity_file`, `authority_public_key`, `gateway_issuer`,
   `gateway_audience`, and `gateway_public_key`; optional `tls_cert_file` and
   `tls_key_file` are required off loopback. Credential paths are node-owned, not
-  app inputs. Missing configuration prevents launch. Omitted optional fields
+  app inputs. This JSON file contains SDK Identity objects with Mandate-issued
+  Executor certificates bound to the full allocation identity; the SDK selects
+  an exact match and rereads the file on every request. Point `authority_url`
+  directly to Authority over HTTPS (HTTP only on loopback), with no ClawUp
+  node-token proxy. Owner certificates are not selected by the node. Provision
+  and revoke credentials through Authority when allocation ownership changes;
+  this initial enrollment is operator-managed. Missing configuration prevents launch. Omitted optional fields
   preserve the digest of existing non-mandate daemon configurations.
 - **Policy requirements.** Admit a policy with `attestx/authority-v2` as its last,
   fail-closed middleware, covering `include: ["**"]` without exclusions. Every

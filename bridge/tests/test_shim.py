@@ -1852,7 +1852,7 @@ def test_mandates_require_native_allocation_and_stay_out_of_workload_settings(tm
     raw = native_service_config(tmp_path)
     raw["apps"][0]["runtime"]["driver"] = "docker"
     raw["shim_openshell"]["mandates"] = {"listen":"127.0.0.1:8910", "authority_url":"https://backend.example/api/internal/mandates",
-        "authority_token_file":"/private/authority-token", "authority_public_key":"aa" * 32,
+        "authority_identity_file":"/private/authority-identities.json", "authority_public_key":"aa" * 32,
         "gateway_issuer":"gateway", "gateway_audience":"authority", "gateway_public_key":"bb" * 32}
     raw["apps"][0].update(env={"SECRET":"keep"}, mandates={"issuer":"clawup", "owner":"u1", "agent":"a1", "names":["budget"]})
     cfg = reconcile.load_apps(raw)

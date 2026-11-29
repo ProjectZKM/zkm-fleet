@@ -533,7 +533,7 @@ class ShimMandateConfig(Record):
     STRICT_FIELDS: typing.ClassVar[bool] = True
     listen: str
     authority_url: str
-    authority_token_file: str
+    authority_identity_file: str
     authority_public_key: str
     gateway_issuer: str
     gateway_audience: str
@@ -557,7 +557,7 @@ class ShimMandateConfig(Record):
         if (bool(self.tls_cert_file) != bool(self.tls_key_file)
                 or not address.is_loopback and not self.tls_key_file
                 or any(not os.path.isabs(p) or "\x00" in p for p in
-                    [self.authority_token_file] + [p for p in (self.tls_cert_file, self.tls_key_file) if p])
+                    [self.authority_identity_file] + [p for p in (self.tls_cert_file, self.tls_key_file) if p])
                 or not all(re.fullmatch(r"[0-9a-f]{64}", k) for k in (self.authority_public_key, self.gateway_public_key))
                 or not self.gateway_issuer or not self.gateway_audience):
             raise ModelError("mandate middleware needs private credential paths, pinned keys and TLS off loopback")
