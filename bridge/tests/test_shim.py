@@ -1958,3 +1958,20 @@ def test_old_feature_does_not_satisfy_a_versioned_extension(tmp_path, monkeypatc
     caps = shim.capabilities(spec(tmp_path).cluster)
     assert "runtime-extension:example-v1" in caps
     assert "runtime-extension:example-v2" not in caps
+
+
+def test_a_permanently_refused_launch_reports_fatal_without_crash_looping(tmp_path, monkeypatch):
+    # The shim refuses the launch as a bad request (an invalid contract). The actor must not
+    # raise (Ray would crash-restart it forever), but stay alive reporting the reason via health.
+    s = spec(tmp_path); bound = shim.RuntimeBook(tmp_path / "book").bind(s, "launch")
+    monkeypatch.setattr(shim, "capabilities", lambda _: list(shim.required_capabilities(bound)))
+    monkeypatch.setattr(shim, "invoke", Mock(side_effect=shim.ShimRejected("invalid runtime or trust contract")))
+    actor = shim._ShimApp(bound)
+    assert actor.fatal and "invalid runtime or trust contract" in actor.fatal
+    from fleet_bridge.model import ReplicaHealth
+    health = ReplicaHealth.load(actor.health())
+    assert health.fatal == actor.fatal and health.ready is False
+    # A transient failure still raises (Ray restarts it): only a definitive refusal is fatal.
+    monkeypatch.setattr(shim, "invoke", Mock(side_effect=RuntimeError("shim daemon unavailable")))
+    with pytest.raises(RuntimeError):
+        shim._ShimApp(shim.RuntimeBook(tmp_path / "book2").bind(s, "launch"))

@@ -939,6 +939,10 @@ class ReplicaHealth(Record):
     # Durable native ownership may precede compute creation and route readiness.
     allocation_reserved: bool = False
     native_observation_base64: str | None = None
+    # A permanent launch refusal: the shim rejected this launch as a bad request
+    # (an invalid contract), so retrying it cannot help. `fatal` carries the shim's
+    # reason; the actor stays alive reporting it instead of crash-restarting.
+    fatal: str | None = None
 
     @property
     def is_ready(self) -> bool:

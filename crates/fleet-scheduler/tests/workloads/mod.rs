@@ -1478,6 +1478,43 @@ async fn finish_app_command(c: &WorkloadController, ns: &str, proof: bool, comma
 }
 
 #[tokio::test]
+async fn a_permanently_refused_launch_fails_the_scale_with_422_and_the_reason() {
+    let (_dir, c, ns) = setup().await;
+    // The app is present but disabled; enabling it launches it.
+    c.report("gpu", "session", scale_inventory(&ns, false, true)).await.unwrap();
+    let path = format!("/apps/model/disabled?namespace={ns}");
+    let control = c.clone();
+    let request = tokio::spawn(async move { scale_call(control, "admin", "DELETE", &path, Value::Null).await });
+    change_pending(&c, false).await;
+    let reason = "shim refused the operation: invalid runtime or trust contract";
+    // Drive the node: it writes the configuration, then its launch is permanently refused.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            c.dispatch().await.unwrap();
+            let command = c.inner.lock().commands.values().find(|v| !v.done && v.admitted).cloned();
+            match command {
+                Some(cmd) if cmd.operation == NodeOperation::App as i32 =>
+                    node_writes_config(&c, scale_inventory(&ns, false, true)).await,
+                Some(cmd) => {
+                    // The replica's actor reports a fatal launch refusal on the entry itself.
+                    let mut report = scale_inventory(&ns, false, false);
+                    report.apps[0]["ready"] = json!(false);
+                    report.apps[0]["error"] = json!(reason);
+                    report.results = vec![CommandResult { id: cmd.id.clone(), result: json!({"ready": false}).into(), error: None }];
+                    c.report("gpu", "session", report).await.unwrap();
+                }
+                None if c.inner.lock().deployments.values().any(|d| d.scale.as_ref().is_some_and(ScaleStatus::failed)) => break,
+                None => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            }
+        }
+    }).await.expect("the scale did not fail");
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "a refused launch is the client's to fix, not a 503");
+    let body = String::from_utf8(to_bytes(response.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    assert!(body.contains("invalid runtime or trust contract"), "the refusal reason is surfaced: {body}");
+}
+
+#[tokio::test]
 async fn owner_scale_rejects_invalid_capacity_quota_and_batches() {
     use sha2::Digest;
     let (_dir,c,ns)=setup().await;

@@ -441,6 +441,9 @@ message ScaleStatus {
   // configuration (NODE_OPERATION_APP, command `update`) while the app is stopped.
   optional Json set = 9;
   optional string update = 10;
+  // The node reported a permanent launch refusal (an invalid contract the shim rejected),
+  // so the failure is the client's to fix: the scale fails at once with 422, not 503.
+  optional bool refused = 11;
 }
 
 // An app's entry on one node (`worker`): its apps.yaml settings as the scheduler wants them.

@@ -818,8 +818,12 @@ class _ShimApp:
     resumed_at = 0.0
     logs: LogFollower | None = None
 
+    # A permanent launch refusal; a non-fatal actor keeps this None.
+    fatal: str | None = None
+
     def __init__(self, spec: AppReplicaSpec) -> None:
         self.spec = spec
+        self.fatal = None
         supported = capabilities(spec.cluster)
         if not required_capabilities(spec).issubset(supported):
             raise RuntimeError("shim no longer supports the admitted runtime")
@@ -830,7 +834,15 @@ class _ShimApp:
             or spec.app.runtime.driver in TEE_DRIVERS and "shim-resume-tee-v1" in supported)
         self.gpus = _granted_gpus() if spec.app.gpus and spec.kind.takes_gpus else []
         request = launch_request(spec, self.gpus)
-        status = self.launch(request, pull=docker)
+        try:
+            status = self.launch(request, pull=docker)
+        except ShimRejected as refusal:
+            # The shim refused this launch as a bad request (an invalid contract); retrying it
+            # cannot help. Stay alive reporting the reason instead of raising, so Ray does not
+            # crash-restart forever and the node learns why and can clean the allocation.
+            self.fatal = str(refusal)
+            logging.getLogger(__name__).warning("shim permanently refused launch of %s: %s", spec.name, refusal)
+            return
         resumed = status.get("state") == "stopped" and self.resumable
         if resumed:
             # The actor started again (a Ray restart, a reboot) after this
@@ -873,12 +885,16 @@ class _ShimApp:
         name = self.spec.name
         try:
             return self.call({"operation": "launch", "request": request})
+        except ShimRejected:
+            raise  # a definitive refusal; neither a retry nor an image pull can help
         except RuntimeError as error:
             if not pull or image_present(self.spec.app.image):
                 raise self.launch_failed(error) from None
         pull_image(name, self.spec.app.image)
         try:
             return self.call({"operation": "launch", "request": request})
+        except ShimRejected:
+            raise
         except RuntimeError as error:
             raise self.launch_failed(error) from None
 
@@ -937,6 +953,9 @@ class _ShimApp:
             return status
 
     def health(self) -> dict[str, Any]:
+        if self.fatal is not None:
+            return ReplicaHealth(name=self.spec.name, spec=spec_hash(self.spec), executor=ExecutorKind.SHIM,
+                execution=self.spec.execution, machine=socket.gethostname(), ready=False, fatal=self.fatal).dump()
         status = self.call({"operation": "inspect", "execution": self.spec.execution})
         if status.get("state") == "stopped" and self.resumable:
             status = self.resume(status)
@@ -975,11 +994,20 @@ ShimApp = ray.remote(_ShimApp)
 
 class _ProvisionedApp:
     """Holds Ray resources; private creation credentials never enter the actor."""
+    # A permanent launch refusal; a non-fatal actor keeps this None.
+    fatal: str | None = None
     def __init__(self, spec: AppReplicaSpec) -> None:
         self.spec = spec
+        self.fatal = None
         # Reported to Fleet, which requires the native launch to attach exactly these.
         self.gpus = _granted_gpus() if spec.app.gpus else []
-        status = self.call("allocate")
+        try:
+            status = self.call("allocate")
+        except ShimRejected as refusal:
+            # A permanent refusal: stay alive reporting it (see _ShimApp).
+            self.fatal = str(refusal)
+            logging.getLogger(__name__).warning("shim permanently refused allocation of %s: %s", spec.name, refusal)
+            return
         if status.get("phase") not in ("reserved", "authorizing", "dispatched", "created"):
             raise RuntimeError("native allocation requires explicit cleanup")
 
@@ -989,6 +1017,9 @@ class _ProvisionedApp:
             daemon=True, timeout=timeout)
 
     def health(self) -> dict[str, Any]:
+        if self.fatal is not None:
+            return ReplicaHealth(name=self.spec.name, spec=spec_hash(self.spec), executor=ExecutorKind.SHIM,
+                execution=self.spec.execution, machine=socket.gethostname(), ready=False, fatal=self.fatal).dump()
         status = self.call("inspect")
         if self.spec.app.services and status.get("platform_ready"):
             try:
