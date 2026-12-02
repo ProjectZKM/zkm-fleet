@@ -235,6 +235,11 @@ class ShimPending(RuntimeError):
 OPTIONAL_VOLUME_TEMPLATES = ("scheduler_ca_file",)
 
 
+# The shim refuses an operation on an execution it does not own with this reason; a refused
+# launch leaves such an allocation, with nothing of it to clean.
+OWNERSHIP_REFUSAL = "execution is not owned by this allocation"
+
+
 class ShimRejected(RuntimeError):
     """The shim refused the operation and said why (e.g. an invalid mount or an
     unknown field). The shim's own, bounded reason is carried to the caller so a
@@ -406,9 +411,18 @@ class RuntimeBook:
             # Bind-before-actor failures still need a durable cancellation fence.
             invoke(record.binary, record.state_dir, socket.gethostname(),
                 {"operation": "allocate", "execution": record.execution, "driver": record.driver}, daemon=record.daemon)
-        result = invoke(record.binary, record.state_dir, socket.gethostname(),
-            {"operation": "delete", "execution": record.execution, **({"driver": record.driver} if record.driver != "docker" else {})},
-            daemon=record.daemon, timeout=record.stop_timeout_s + 120)
+        try:
+            result = invoke(record.binary, record.state_dir, socket.gethostname(),
+                {"operation": "delete", "execution": record.execution, **({"driver": record.driver} if record.driver != "docker" else {})},
+                daemon=record.daemon, timeout=record.stop_timeout_s + 120)
+        except ShimRejected as refusal:
+            # The shim does not own this execution: a launch it refused (an invalid contract)
+            # left an allocation it never took, so there is nothing of this execution to clean.
+            # Record it cleaned so the app can be deleted and re-enabled; a running container
+            # always belongs to the execution the shim does own, cleaned under that record.
+            if OWNERSHIP_REFUSAL not in str(refusal):
+                raise
+            result = {"cleaned": True}
         if result.get("cleaned") is not True:
             raise RuntimeError("shim cleanup is not confirmed")
         record.cleaned = True

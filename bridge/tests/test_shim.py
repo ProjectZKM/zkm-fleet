@@ -517,6 +517,22 @@ def test_cleanup_uses_persisted_binary_and_failure_keeps_allocation(tmp_path, mo
     assert second.execution.generation==first.execution.generation+1
 
 
+def test_cleanup_treats_an_unowned_refused_allocation_as_cleaned(tmp_path, monkeypatch):
+    # A refused launch (invalid contract) leaves an allocation the shim never took; the shim
+    # then refuses delete with Ownership. Cleanup must record it cleaned, not stay stuck, so
+    # the app can be deleted and re-enabled.
+    s = spec(tmp_path); book = shim.RuntimeBook(tmp_path / "runtimes"); book.bind(s, "refused")
+    monkeypatch.setattr(shim, "invoke", Mock(side_effect=shim.ShimRejected(shim.OWNERSHIP_REFUSAL)))
+    book.cleanup(s.name)
+    assert book.read(s.name).cleaned
+    # Any other refusal is still an error; the allocation stays for inspection/retry.
+    book2 = shim.RuntimeBook(tmp_path / "runtimes2"); book2.bind(s, "refused")
+    monkeypatch.setattr(shim, "invoke", Mock(side_effect=shim.ShimRejected("some other reason")))
+    with pytest.raises(shim.ShimRejected):
+        book2.cleanup(s.name)
+    assert not book2.read(s.name).cleaned
+
+
 def test_cleanup_waits_for_the_grace_the_app_was_launched_with(tmp_path, monkeypatch):
     s = spec(tmp_path)
     s = replace(s, app=replace(s.app, stop_timeout_s=600))
