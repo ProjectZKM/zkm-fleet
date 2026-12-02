@@ -285,6 +285,26 @@ def test_a_start_in_progress_holds_neither_other_app_changes_nor_the_report(exec
     assert (app['ready'],app['started'])==(True,True)
 
 
+def test_report_surfaces_a_fatal_launch_and_cleans_its_allocation(executor, monkeypatch):
+    from fleet_bridge.model import ReplicaHealth
+    cfg = yaml.safe_load(executor.apps_file.read_text())
+    cfg["apps"][0]["disabled"] = False  # replica_specs only yields an enabled app's specs
+    # Bind an allocation as a launch would, then have its actor report a permanent refusal.
+    rec = executor.runtimes.bind(reconcile.replica_specs(reconcile.load_apps(cfg))["proof-0"], "cmd")
+    monkeypatch.setattr(node.ray, "cluster_resources", lambda: {"GPU": 4, "CPU": 16})
+    monkeypatch.setattr(node.ray, "available_resources", lambda: {"GPU": 4, "CPU": 16})
+    monkeypatch.setattr(reconcile, "running", lambda: {"proof-0": "actor"})
+    monkeypatch.setattr(reconcile, "health_of", lambda name, **k: ReplicaHealth(
+        name="proof-0", spec="h", ready=False, execution=rec.execution, fatal="invalid runtime or trust contract"))
+    app = executor.report()["apps"][0]
+    # The reason is surfaced, the replica is not ready, and its allocation is recorded cleaned.
+    assert app["error"] == "invalid runtime or trust contract"
+    assert app["ready"] is False
+    assert executor.runtimes.read("proof-0").cleaned
+    # A fatal replica, alive but never running, does not keep the app from being cleaned (deletable).
+    assert app["cleaned"] is True
+
+
 def test_a_changed_prover_retains_its_actor_until_explicit_cleanup(executor, monkeypatch):
     from fleet_bridge.model import ReplicaHealth
     cfg = yaml.safe_load(executor.apps_file.read_text())

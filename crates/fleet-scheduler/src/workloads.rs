@@ -1172,7 +1172,10 @@ impl WorkloadController {
                     if !observed.disabled() {
                         self.tell_nodes([&worker_id.to_owned()], message::entry(name), message::set(json!({"disabled": true})))?;
                     }
-                    if !observed.cleaned() {
+                    // Clean it up while any replica is still up, even once its allocation reads
+                    // cleaned: a permanently refused launch reports its allocation cleaned but its
+                    // actor stays alive holding the placement group's GPUs, which only a stop frees.
+                    if !observed.cleaned() || observed.started() {
                         self.command(worker_id, NodeOperation::SetApp, message::clean_up(&intent.spec))?;
                     }
                 } else if observed.disabled() != intent.disabled {

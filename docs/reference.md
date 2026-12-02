@@ -195,6 +195,15 @@ enabling answers 503, and enabling again waits for the same create. An app that 
 node's `apps.yaml` already runs, such as a prover entry bound with `app: NAME`,
 isn't placed again.
 
+When the node's shim daemon permanently refuses the launch — a bad request it cannot
+run, such as an `env` value with a newline — enabling answers 422 with the shim's
+reason, not 503: the request is the operator's to fix, not a wait that recovers. The
+refused replica stays reported with its reason but never runs, so the app can be
+deleted; once its settings are corrected, a re-enable starts a fresh generation rather
+than replaying the refused one. (A node that runs the shim as a one-shot subprocess
+instead surfaces only a generic failure — its reason stays in the node log — and keeps
+the 503, since that output is untrusted and never reaches the tenant-readable report.)
+
 **Moves.** Each start of an app the scheduler placed is placed again when it leaves
 the queue: on its own node when that has room, else on the node that fits it best
 now. That node gets a `create` with the app's entry, disabled. Once it reports the

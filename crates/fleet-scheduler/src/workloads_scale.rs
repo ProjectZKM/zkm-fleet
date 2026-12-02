@@ -17,6 +17,7 @@ pub(super) fn new_scale(target: impl Into<Value>, disabled: bool) -> ScaleStatus
             ready_since: None,
             set: None,
             update: None,
+            refused: None,
         }
 }
 
@@ -310,8 +311,11 @@ impl WorkloadController {
                     let i = self.inner.lock();
                     keys.iter().map(|k| i.deployments.get(k).and_then(|d| d.scale.clone())).collect()
                 };
-                if let Some(error) = scales.iter().flatten().find(|s| s.failed()).map(|s| s.error.clone().unwrap_or_default()) {
-                    return Err(fail(503, error));
+                if let Some(s) = scales.iter().flatten().find(|s| s.failed()) {
+                    // A permanent launch refusal is the client's to fix (an invalid contract),
+                    // so it is a 422 with the reason; anything else may yet recover, so 503.
+                    let code = if s.refused == Some(true) { 422 } else { 503 };
+                    return Err(fail(code, s.error.clone().unwrap_or_default()));
                 }
                 if !scales.iter().flatten().any(ScaleStatus::pending) {
                     return Ok(());
@@ -817,16 +821,23 @@ impl WorkloadController {
             let first_ack = scale.ready_since.is_none();
             let ready_since = *scale.ready_since.get_or_insert_with(now);
             let timeout = scale.target_entry().ready_timeout_s().clamp(1.0, 3600.0) + 30.0;
-            let (connected, applied) = {
+            let (connected, applied, refused) = {
                 let i = self.inner.lock();
                 let worker = i
                     .workers
                     .get(&intent.worker)
                     .filter(|w| now() - w.seen < 30.0);
+                let target = scale.target_entry();
+                // A node reports a permanent launch refusal on the entry itself: the shim
+                // rejected the launch as a bad request, so fail the scale at once with the
+                // reason rather than waiting out the startup timeout as if it might recover.
+                let refused = (!scale.disabled)
+                    .then(|| worker.and_then(|w| w.report.entries().find(|s| s.name() == target.name())
+                        .and_then(|s| s.launch_error()).map(str::to_owned)))
+                    .flatten();
                 (
                     worker.is_some(),
                     worker.is_some_and(|w| {
-                        let target = scale.target_entry();
                         w.report.entries().any(|s| {
                             s.name() == target.name()
                                 && s.same_resources(target)
@@ -834,11 +845,15 @@ impl WorkloadController {
                                 && if scale.disabled { s.cleaned() } else { s.ready() || w.report.native_allocated(s) }
                         })
                     }),
+                    refused,
                 )
             };
-            if failure.is_some() || (!applied && connected && now() - ready_since > timeout) {
+            if failure.is_some() || refused.is_some() || (!applied && connected && now() - ready_since > timeout) {
                 scale.phase = Phase::Failed as i32;
-                scale.error=Some(failure.unwrap_or_else(||"node did not report the requested resources ready before the startup timeout".into()));
+                // A reported launch refusal is definitive (the client must fix the contract),
+                // so it is 422 even if an apply-command error coincides; its reason is preferred.
+                scale.refused = Some(refused.is_some());
+                scale.error=Some(refused.or(failure).unwrap_or_else(||"node did not report the requested resources ready before the startup timeout".into()));
                 let mut failed = self.inner.lock().deployments.get(&key).cloned().unwrap();
                 failed.disabled = true;
                 failed.scale = Some(scale);
