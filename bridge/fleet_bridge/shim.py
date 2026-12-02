@@ -823,7 +823,6 @@ class _ShimApp:
 
     def __init__(self, spec: AppReplicaSpec) -> None:
         self.spec = spec
-        self.fatal = None
         supported = capabilities(spec.cluster)
         if not required_capabilities(spec).issubset(supported):
             raise RuntimeError("shim no longer supports the admitted runtime")
@@ -998,7 +997,6 @@ class _ProvisionedApp:
     fatal: str | None = None
     def __init__(self, spec: AppReplicaSpec) -> None:
         self.spec = spec
-        self.fatal = None
         # Reported to Fleet, which requires the native launch to attach exactly these.
         self.gpus = _granted_gpus() if spec.app.gpus else []
         try:

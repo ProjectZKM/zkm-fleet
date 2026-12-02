@@ -850,8 +850,10 @@ impl WorkloadController {
             };
             if failure.is_some() || refused.is_some() || (!applied && connected && now() - ready_since > timeout) {
                 scale.phase = Phase::Failed as i32;
-                scale.refused = Some(refused.is_some() && failure.is_none());
-                scale.error=Some(refused.or(failure).unwrap_or_else(||"node did not report the requested resources ready before the startuptimeout".into()));
+                // A reported launch refusal is definitive (the client must fix the contract),
+                // so it is 422 even if an apply-command error coincides; its reason is preferred.
+                scale.refused = Some(refused.is_some());
+                scale.error=Some(refused.or(failure).unwrap_or_else(||"node did not report the requested resources ready before the startup timeout".into()));
                 let mut failed = self.inner.lock().deployments.get(&key).cloned().unwrap();
                 failed.disabled = true;
                 failed.scale = Some(scale);
