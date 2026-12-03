@@ -109,8 +109,8 @@ impl<'a> Entry<'a> {
     pub fn cleaned(self) -> bool {
         self.0["cleaned"].as_bool() == Some(true)
     }
-    /// A permanent launch refusal the node reports for this entry: the shim rejected the
-    /// launch as a bad request (an invalid contract), so retrying it cannot help.
+    /// Why the node cannot run this entry: the shim rejected its launch as a bad request
+    /// (retrying cannot help), or its running container must be restarted.
     pub fn launch_error(self) -> Option<&'a str> {
         self.0["error"].as_str().filter(|s| !s.is_empty())
     }

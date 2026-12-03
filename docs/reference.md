@@ -535,6 +535,10 @@ shim advertises `runtime-resume-tee-v1`, only behind a fresh attestation admissi
 with new evidence and its own proof. An admission can take 300 s: meanwhile the
 replica reports `starting`, and the daemon continues it if the bridge stops
 waiting. Its retries back off from 5 min, doubling up to an hour.
+An actor that starts again while its container runs adopts that container. If Ray
+granted the actor other GPUs than the container holds, the container keeps running
+but the replica isn't ready: the app's detail names both and asks for a restart,
+which deletes the container and starts a fresh generation on the granted GPUs.
 Keep the allocation and shim journals across upgrades and restarts.
 
 Shim delegates lifecycle to upstream Docker and checks a container's effective

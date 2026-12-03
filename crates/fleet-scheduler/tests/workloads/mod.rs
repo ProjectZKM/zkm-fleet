@@ -1957,6 +1957,14 @@ async fn a_starting_app_says_why_it_is_not_running() {
     assert_eq!(c.app_resources(&ns, "model", None)["detail"], "starting on gpu");
     c.inner.lock().commands.update_where(|_| true, |c| c.done = true);
     assert_eq!(c.app_resources(&ns, "model", None)["detail"], "waiting for gpu to report it ready");
+    // The node says why its replica cannot be ready: that reason, not a wait.
+    let mut report = scale_inventory(&ns, false, false);
+    report.apps[0]["ready"] = json!(false);
+    report.apps[0]["error"] = json!("its container holds GPU 5 but Ray granted GPU 2; restart the app");
+    c.report("gpu", "session", report).await.unwrap();
+    c.inner.lock().commands.update_where(|_| true, |c| c.done = true);
+    assert_eq!(c.app_resources(&ns, "model", None)["detail"],
+        "gpu reports: its container holds GPU 5 but Ray granted GPU 2; restart the app");
 }
 
 #[tokio::test]

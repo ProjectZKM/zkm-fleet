@@ -166,7 +166,11 @@ impl WorkloadController {
                 }
             }
             Some(_) => format!("starting on {}", intent.worker),
-            None => format!("waiting for {} to report it ready", intent.worker),
+            None => match worker.and_then(|w| w.report.entries().find(|s| s.name() == intent.entry().name())
+                .and_then(|s| s.launch_error())) {
+                Some(error) => format!("{} reports: {error}", intent.worker),
+                None => format!("waiting for {} to report it ready", intent.worker),
+            },
         }
     }
 

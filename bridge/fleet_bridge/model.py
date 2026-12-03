@@ -943,6 +943,9 @@ class ReplicaHealth(Record):
     # (an invalid contract), so retrying it cannot help. `fatal` carries the shim's
     # reason; the actor stays alive reporting it instead of crash-restarting.
     fatal: str | None = None
+    # Why a replica whose container runs must be restarted before it counts as ready
+    # (an adopted container on other GPUs than Ray granted its actor).
+    restart: str | None = None
 
     @property
     def is_ready(self) -> bool:

@@ -238,6 +238,8 @@ OPTIONAL_VOLUME_TEMPLATES = ("scheduler_ca_file",)
 # The shim refuses an operation on an execution it does not own with this reason; a refused
 # launch leaves such an allocation, with nothing of it to clean.
 OWNERSHIP_REFUSAL = "execution is not owned by this allocation"
+# The shim's refusals of a request itself: making the same request again cannot help.
+PERMANENT_REFUSALS = ("invalid runtime or trust contract", "unsupported runtime or trust requirement")
 
 
 class ShimRejected(RuntimeError):
@@ -249,6 +251,10 @@ class ShimRejected(RuntimeError):
         text = reason if isinstance(reason, str) else json.dumps(reason, sort_keys=True)
         logging.getLogger(__name__).warning("shim refused the operation: %s", text[:2000])
         super().__init__(f"shim refused the operation: {text[:200]}")
+
+
+def permanent_refusal(refusal: ShimRejected) -> bool:
+    return any(reason in str(refusal) for reason in PERMANENT_REFUSALS)
 
 
 def daemon_call(state_dir: str, node_id: str, command: dict[str, Any], timeout: float = 150) -> dict[str, Any]:
@@ -416,10 +422,10 @@ class RuntimeBook:
                 {"operation": "delete", "execution": record.execution, **({"driver": record.driver} if record.driver != "docker" else {})},
                 daemon=record.daemon, timeout=record.stop_timeout_s + 120)
         except ShimRejected as refusal:
-            # The shim does not own this execution: a launch it refused (an invalid contract)
-            # left an allocation it never took, so there is nothing of this execution to clean.
-            # Record it cleaned so the app can be deleted and re-enabled; a running container
-            # always belongs to the execution the shim does own, cleaned under that record.
+            # The shim holds no allocation for this execution (a launch it refused, or one refused
+            # because another execution holds the slot), so nothing of this execution is left to
+            # clean. Record it cleaned so the app can be deleted and re-enabled. Only a delete
+            # marks a record cleaned, so a running container's own record is never cleaned here.
             if OWNERSHIP_REFUSAL not in str(refusal):
                 raise
             result = {"cleaned": True}
@@ -658,6 +664,21 @@ def image_present(image: str) -> bool:
         return False
 
 
+def container_gpus(runtime_id: str) -> list[str] | None:
+    """The GPU ids a shim container was created with, sorted; None if Docker cannot tell."""
+    if not CONTAINER_NAME.fullmatch(runtime_id):
+        return None
+    try:
+        result = subprocess.run([*DOCKER, "container", "inspect", "--format", "{{json .HostConfig.DeviceRequests}}",
+            "--", runtime_id], capture_output=True, text=True, env=_docker_env(), timeout=IMAGE_CHECK_TIMEOUT_S)
+        if result.returncode != 0:
+            return None
+        requests = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return sorted(str(d) for r in requests or [] for d in r.get("DeviceIDs") or [])
+
+
 def pull_image(name: str, image: str, timeout: float = PULL_TIMEOUT_S) -> None:
     """Fetches `image` into the shim's Docker within `timeout` seconds."""
     try:
@@ -834,6 +855,8 @@ class _ShimApp:
 
     # A permanent launch refusal; a non-fatal actor keeps this None.
     fatal: str | None = None
+    # Why an adopted replica must be restarted before it counts as ready.
+    restart: str | None = None
 
     def __init__(self, spec: AppReplicaSpec) -> None:
         self.spec = spec
@@ -850,12 +873,20 @@ class _ShimApp:
         try:
             status = self.launch(request, pull=docker)
         except ShimRejected as refusal:
-            # The shim refused this launch as a bad request (an invalid contract); retrying it
-            # cannot help. Stay alive reporting the reason instead of raising, so Ray does not
-            # crash-restart forever and the node learns why and can clean the allocation.
-            self.fatal = str(refusal)
-            logging.getLogger(__name__).warning("shim permanently refused launch of %s: %s", spec.name, refusal)
-            return
+            if OWNERSHIP_REFUSAL in str(refusal):
+                # A restarted actor replays its launch, and the shim refuses a replay whose
+                # request differs from the one it ran (Ray may grant other GPUs after a Ray
+                # restart). The execution is still this allocation's: adopt it as it runs.
+                status = self.adopt()
+            elif permanent_refusal(refusal):
+                # The shim refused this launch as a bad request; retrying it cannot help. Stay
+                # alive reporting the reason instead of raising, so Ray does not crash-restart
+                # forever and the scheduler fails the launch with it.
+                self.fatal = str(refusal)
+                logging.getLogger(__name__).warning("shim permanently refused launch of %s: %s", spec.name, refusal)
+                return
+            else:
+                raise
         resumed = status.get("state") == "stopped" and self.resumable
         if resumed:
             # The actor started again (a Ray restart, a reboot) after this
@@ -910,6 +941,22 @@ class _ShimApp:
             raise
         except RuntimeError as error:
             raise self.launch_failed(error) from None
+
+    def adopt(self) -> dict[str, Any]:
+        """The status of this allocation's own execution, which a replayed launch was refused
+        for. An execution the shim does not hold raises its refusal. A container on other GPUs
+        than Ray granted this actor keeps running, but is not ready until a restart, so no two
+        replicas share a card."""
+        status = self.call({"operation": "inspect", "execution": self.spec.execution})
+        if self.gpus:
+            held = container_gpus(str(status.get("runtime_id")))
+            if held != sorted(self.gpus):
+                self.restart = (f"its container holds GPU {','.join(held or ['?'])} but Ray granted GPU "
+                                f"{','.join(self.gpus)}; restart the app")
+                logging.getLogger(__name__).warning("adopted %s: %s", self.spec.name, self.restart)
+                self.gpus = held or self.gpus
+        logging.getLogger(__name__).info("adopted the running execution of %s", self.spec.name)
+        return status
 
     def launch_failed(self, error: Exception) -> RuntimeError:
         logging.getLogger(__name__).warning("shim did not launch %s: %s", self.spec.name, error)
@@ -984,13 +1031,13 @@ class _ShimApp:
         if status.get("state") == "ready" and self.logs is not None:
             # A followed log ends with its container; a resumed one is followed again.
             self.logs.ensure()
-        ready = status.get("state") == "ready" and self.application_ready()
+        ready = status.get("state") == "ready" and self.application_ready() and self.restart is None
         if ready and self.resumes and time.monotonic() - self.resumed_at >= RESUME_STABLE_S:
             self.resumes, self.resume_at = 0, 0.0
         return ReplicaHealth(name=self.spec.name, spec=spec_hash(self.spec), executor=ExecutorKind.SHIM,
             execution=self.spec.execution,
             gpus=self.gpus, port=self.port, machine=socket.gethostname(),
-            management_ready=status.get("state") == "ready", ready=ready).dump()
+            management_ready=status.get("state") == "ready", ready=ready, restart=self.restart).dump()
 
     def application_ready(self) -> bool:
         if self.spec.app.service_protocol is ServiceProtocol.HTTP1:
@@ -1017,6 +1064,8 @@ class _ProvisionedApp:
             status = self.call("allocate")
         except ShimRejected as refusal:
             # A permanent refusal: stay alive reporting it (see _ShimApp).
+            if not permanent_refusal(refusal):
+                raise
             self.fatal = str(refusal)
             logging.getLogger(__name__).warning("shim permanently refused allocation of %s: %s", spec.name, refusal)
             return

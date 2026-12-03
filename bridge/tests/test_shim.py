@@ -1991,3 +1991,59 @@ def test_a_permanently_refused_launch_reports_fatal_without_crash_looping(tmp_pa
     monkeypatch.setattr(shim, "invoke", Mock(side_effect=RuntimeError("shim daemon unavailable")))
     with pytest.raises(RuntimeError):
         shim._ShimApp(shim.RuntimeBook(tmp_path / "book2").bind(s, "launch"))
+
+
+OWNERSHIP = shim.ShimRejected(shim.OWNERSHIP_REFUSAL)
+
+
+def test_a_restarted_actor_adopts_its_running_container_when_the_replay_is_refused(tmp_path, monkeypatch):
+    # After a Ray restart the actor replays its launch; the shim refuses a replay whose request
+    # differs from the one it ran. The execution is still this allocation's: adopt it, never fail.
+    bound = bound_spec(tmp_path)
+    calls = start_actor(monkeypatch, bound, {"launch": [OWNERSHIP], "inspect": [{"state": "ready", "port": 18080}]})
+    actor = shim._ShimApp(bound)
+    assert [operation for operation, _ in calls] == ["launch", "inspect"]
+    assert actor.fatal is None and actor.restart is None
+    health = shim.ReplicaHealth.load(actor.health())
+    assert health.ready and health.restart is None and health.port == 18080
+
+
+def test_an_adopted_container_on_other_gpus_needs_a_restart(tmp_path, monkeypatch):
+    # Ray granted the restarted actor GPU 2, but its container runs on GPU 5: it keeps running,
+    # but is not ready (Ray counts GPU 5 free), and says why and what to do.
+    bound = bound_spec(tmp_path, gpus=1)
+    monkeypatch.setattr(shim, "_granted_gpus", lambda: ["2"])
+    monkeypatch.setattr(shim, "container_gpus", lambda runtime_id: ["5"])
+    start_actor(monkeypatch, bound, {"launch": [OWNERSHIP], "inspect": [{"state": "ready", "port": 18080}]})
+    actor = shim._ShimApp(bound)
+    health = shim.ReplicaHealth.load(actor.health())
+    assert health.ready is False and health.management_ready and health.gpus == ["5"]
+    assert health.restart == "its container holds GPU 5 but Ray granted GPU 2; restart the app"
+    # The same GPUs: adopted and ready.
+    monkeypatch.setattr(shim, "container_gpus", lambda runtime_id: ["2"])
+    start_actor(monkeypatch, bound, {"launch": [OWNERSHIP], "inspect": [{"state": "ready", "port": 18080}]})
+    assert shim.ReplicaHealth.load(shim._ShimApp(bound).health()).ready
+
+
+def test_an_unowned_execution_is_neither_adopted_nor_fatal(tmp_path, monkeypatch):
+    # Another execution holds the slot (an older generation still runs): the shim refuses both
+    # the launch and the inspect. That is no bad request, so the actor fails, never reports fatal.
+    bound = bound_spec(tmp_path)
+    start_actor(monkeypatch, bound, {"launch": [OWNERSHIP], "inspect": [OWNERSHIP]})
+    with pytest.raises(shim.ShimRejected, match="not owned"):
+        shim._ShimApp(bound)
+    start_actor(monkeypatch, bound, {"launch": [shim.ShimRejected("unsupported runtime or trust requirement")]})
+    assert shim._ShimApp(bound).fatal
+
+
+def test_container_gpus_reads_the_containers_device_requests(monkeypatch):
+    name = "trusted-shim-" + "a" * 64
+    run = Mock(return_value=Mock(returncode=0, stdout='[{"DeviceIDs":["5","1"],"Capabilities":[["gpu"]]}]'))
+    monkeypatch.setattr(shim.subprocess, "run", run)
+    assert shim.container_gpus(name) == ["1", "5"]
+    assert run.call_args.args[0][-1] == name
+    run.return_value = Mock(returncode=0, stdout="null")
+    assert shim.container_gpus(name) == []
+    run.return_value = Mock(returncode=1, stdout="")
+    assert shim.container_gpus(name) is None
+    assert shim.container_gpus("not-a-shim-container") is None

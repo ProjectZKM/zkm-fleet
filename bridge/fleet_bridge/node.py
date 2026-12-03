@@ -715,23 +715,17 @@ class NodeExecutor:
             app["started"] = all(name in running or name in starting for name in names)
             # Where `fleetctl app logs` reads from: one node log per replica.
             app["logs"] = [os.path.join(cfg.cluster.log_dir, f"{name}.node.log") for name in names]
-            fatal: set[str] = set()
             for name in names:
                 try:
                     # A replica being started answers once it is ready: asking it would
                     # hold this report, and every result in it, for the whole timeout.
                     health = reconcile.health_of(running[name], timeout_s=5) if name in running and name not in starting else None
                     healthy = health is not None and health.is_ready
-                    if health is not None and health.fatal:
-                        # The shim permanently refused this launch. Surface the reason, and record
-                        # the allocation cleaned (a refused launch created nothing) so the app can
-                        # be deleted and a re-enable starts a fresh generation instead of replaying.
-                        app["error"] = health.fatal
-                        fatal.add(name)
-                        record = self.runtimes.read(name)
-                        if record is not None and not record.cleaned:
-                            record.cleaned = True
-                            self.runtimes.write(name, record)
+                    if health is not None and (health.fatal or health.restart):
+                        # Why the replica cannot run: a launch the shim refused, or a container
+                        # that needs a restart. Its allocation is cleaned only by a cleanup, which
+                        # deletes it through the shim: a report never assumes nothing runs.
+                        app["error"] = health.fatal or health.restart
                     if health is not None and health.execution is not None and (healthy or health.management_ready or health.allocation_reserved):
                         record = self.runtimes.read(name)
                         if record is not None and not record.cleaned and record.execution == health.execution:
@@ -749,10 +743,7 @@ class NodeExecutor:
                     log.warning("app health unavailable for %s: %s", name, type(error).__name__)
                     healthy = False
                 app["ready"] &= healthy
-            # A permanently-refused (fatal) replica stays alive reporting its reason but never
-            # runs, and its allocation is cleaned above, so it does not keep the app from being
-            # cleaned: the app is deletable, and the scheduler fails its scale with the reason.
-            app["cleaned"] = not any(name in running and name not in fatal for name in names) and all((not (record := self.runtimes.read(name)) or record.cleaned) for name in names)
+            app["cleaned"] = not any(name in running for name in names) and all((not (record := self.runtimes.read(name)) or record.cleaned) for name in names)
         job_reports = []
         # A node keeps every job's directory, so only those that may still change are read.
         settled, self.settled = self.settled, {}
