@@ -691,7 +691,7 @@ class Isolation(Record):
     read_only_root: bool = False
     tmpfs_mb: dict[str, int] = field(default_factory=dict)
     capabilities: list[str] = field(default_factory=list)
-    pids: int = 1024
+    pids: int = 16384
 
     def __post_init__(self) -> None:
         if (not 16 <= self.pids <= 2**20 or len(self.tmpfs_mb) > 16

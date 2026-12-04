@@ -1092,9 +1092,10 @@ def test_reports_carry_member_rows_and_list_every_member_now_and_then(agents, mo
     member = agents.members.read("agents", "m1")
     member.updated_at -= members_module.CHANGED_WINDOW_S + 1
     agents.members.write(member)
-    assert agents.report()["members"] == []
-    agents.members_listed -= members_module.FULL_LISTING_S
-    third = agents.report()
+    reports = [agents.report() for _ in range(members_module.FULL_LISTING_EVERY)]
+    # One report in FULL_LISTING_EVERY lists every member again; the others carry no row.
+    [third] = [r for r in reports if r["members_full"]]
+    assert all(r["members"] == [] for r in reports if r is not third)
     assert third["members_full"] and [r["key"] for r in third["members"]] == ["m1"]
 
 
