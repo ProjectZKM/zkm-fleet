@@ -52,15 +52,13 @@ def test_runtime_install_is_idempotent_and_never_restarts_services(services):
     assert config.read_bytes()==before and pinned.read_bytes()==b'first-runtime'
     calls=log.read_text()
     assert ' restart ' not in calls and ' stop ' not in calls
-    assert len(list(capture.glob('*.service')))==3
+    assert len(list(capture.glob('*.service')))==2
     for unit in capture.glob('*.service'):
         text=unit.read_text()
-        mode = 'process' if unit.name == 'zkm-fleet-ray.service' else 'control-group'
-        assert f'KillMode={mode}' in text and 'StartLimitIntervalSec=0' in text
+        assert 'KillMode=control-group' in text and 'StartLimitIntervalSec=0' in text
         assert 'PartOf=' not in text and 'BindsTo=' not in text
-    assert 'ray-watch.sh' in (capture/'zkm-fleet-ray.service').read_text()
     assert 'shim-start.sh' in (capture/'zkm-fleet-shim.service').read_text()
-    assert 'Wants=zkm-fleet-ray.service zkm-fleet-shim.service' in (capture/'zkm-fleet-node.service').read_text()
+    assert 'Wants=zkm-fleet-shim.service\nAfter=zkm-fleet-shim.service' in (capture/'zkm-fleet-node.service').read_text()
     # Existing direct-executor allocations cannot silently change transport.
     config.write_text('shim_binary: /old/shim\nshim_state_dir: /old/state\napps: []\n')
     log.unlink();rejected=run()
@@ -68,7 +66,7 @@ def test_runtime_install_is_idempotent_and_never_restarts_services(services):
     assert not log.exists()
 
 
-UNITS={'zkm-fleet-ray.service','zkm-fleet-shim.service','zkm-fleet-node.service'}
+UNITS={'zkm-fleet-shim.service','zkm-fleet-node.service'}
 
 
 def enabled(root):
@@ -93,11 +91,11 @@ def test_failed_handover_returns_the_agent_to_cron_and_retry_finishes(services,f
         assert 'systemctl enable' not in calls and 'start zkm-fleet-node.service' not in calls
     else:
         assert 'systemctl disable' in calls and 'systemctl stop zkm-fleet-node.service' in calls
-    # The Ray watcher and shim daemon this run started do not outlive the restored settings,
-    # and they stop before their units are removed.
-    stop = 'systemctl stop zkm-fleet-ray.service zkm-fleet-shim.service'
+    # The shim daemon this run started does not outlive the restored settings, and it stops
+    # before its unit is removed.
+    stop = 'systemctl stop zkm-fleet-shim.service'
     assert stop in calls
-    assert calls.index(stop) < calls.index('systemctl daemon-reload', calls.index('systemctl start zkm-fleet-ray'))
+    assert calls.index(stop) < calls.index('systemctl daemon-reload', calls.index('systemctl start zkm-fleet-shim'))
     assert not (root/'active').read_text().split()
     # A node write between the failure and the retry survives the retry.
     config.write_text(config.read_text() + 'later_setting: retain-me\n')
@@ -112,10 +110,10 @@ def test_failed_handover_returns_the_agent_to_cron_and_retry_finishes(services,f
 
 def test_failed_handover_leaves_already_running_services_alone(services):
     root,prefix,etc,capture,log,binary,config,run=services
-    failed=run(FAIL_SHIM='1', PREACTIVE='zkm-fleet-ray.service zkm-fleet-shim.service')
+    failed=run(FAIL_SHIM='1', PREACTIVE='zkm-fleet-shim.service')
     assert failed.returncode != 0 and 'cron watchdog keeps supervising' in failed.stderr
     assert ' stop ' not in log.read_text()
-    assert set((root/'active').read_text().split()) == {'zkm-fleet-ray.service','zkm-fleet-shim.service'}
+    assert set((root/'active').read_text().split()) == {'zkm-fleet-shim.service'}
 
 
 def test_failed_rerun_keeps_units_a_previous_handover_enabled(services):
@@ -136,8 +134,8 @@ def test_supervision_flag_is_written_only_after_the_node_unit_is_active(services
     result=run();assert result.returncode==0,result.stderr
     calls=log.read_text().splitlines()
     order=[c for c in calls if c.startswith('systemctl ')]
-    assert order.index('systemctl start zkm-fleet-ray.service zkm-fleet-shim.service') \
-        < order.index('systemctl enable zkm-fleet-ray.service zkm-fleet-shim.service zkm-fleet-node.service') \
+    assert order.index('systemctl start zkm-fleet-shim.service') \
+        < order.index('systemctl enable zkm-fleet-shim.service zkm-fleet-node.service') \
         < order.index('systemctl start zkm-fleet-node.service') \
         < order.index('systemctl is-active --quiet zkm-fleet-node.service')
     assert (root/'supervised-at-active').read_text() == 'no'
@@ -174,18 +172,15 @@ def test_failure_before_service_start_restores_config_and_partial_units(services
     assert 'systemctl start' not in log.read_text()
 
 
-def test_generated_legacy_ray_unit_is_upgraded(services):
+def test_generated_initial_unit_is_upgraded(services):
     root,prefix,etc,capture,log,binary,config,run=services
     assert run().returncode == 0
-    unit=capture/'zkm-fleet-ray.service'
-    old=(unit.read_text().replace('# Managed by zkm-fleet install-node-services\n','')
-        .replace('StartLimitIntervalSec=0\n','').replace('Description=Fleet local Ray watchdog','Description=Fleet local Ray')
-        .replace('Type=simple','Type=oneshot').replace('/ray-watch.sh','/fleet-watchdog.sh')
-        .replace('KillMode=process','KillMode=control-group')
-        .replace('Restart=on-failure\nRestartSec=2\n','RemainAfterExit=yes\nEnvironment=FLEET_NODE_SUPERVISED=1\n'))
-    unit.write_text(old)
+    unit=capture/'zkm-fleet-node.service'
+    current=unit.read_text()
+    # The form the first handover wrote, before units were marked as managed.
+    unit.write_text(current.replace('# Managed by zkm-fleet install-node-services\n','').replace('StartLimitIntervalSec=0\n',''))
     result=run(); assert result.returncode == 0,result.stderr
-    assert 'ray-watch.sh' in unit.read_text() and 'KillMode=process' in unit.read_text()
+    assert unit.read_text() == current
 
 
 def test_symlink_workdir_keeps_the_inherited_lock(services):

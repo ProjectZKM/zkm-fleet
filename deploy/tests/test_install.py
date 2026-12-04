@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import subprocess
 
+import yaml
+
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,7 +22,7 @@ def installation(tmp_path):
     binaries = tmp_path / "binaries"
     commands = tmp_path / "commands"
     executable(binaries / "fleet-node", "exit 0\n")
-    # Prevent host daemon discovery, background agents, and Ray's shared /tmp link.
+    # Prevent host daemon discovery and background agents.
     for name, result in [("docker", 0), ("pgrep", 1), ("nohup", 0), ("ln", 0)]:
         executable(commands / name, f"exit {result}\n")
     executable(commands / "python3", '''
@@ -28,7 +30,6 @@ if [ "$1" = -m ]; then
     mkdir -p "$3/bin"
     printf '#!/bin/bash\nexit 0\n' > "$3/bin/python"
     printf '#!/bin/bash\nprintf "%%s\\n" "$@" > "$FLEET_TEST_PIP_ARGS"\n' > "$3/bin/pip"
-    printf '#!/bin/bash\nexit 0\n' > "$3/bin/ray"
     chmod +x "$3/bin/"*
 fi
 ''')
@@ -122,22 +123,30 @@ def gpu_installation(installation):
     executable(commands / "docker", 'echo "Runtimes: nvidia runc"\n')
     ca = temporary / "ca.pem"
     ca.write_text("private CA\n")
+    # A venv whose python runs, so apps.yaml takes the node's capacity.
+    working_venv(prefix)
+    executable(prefix / "venv/bin/pip", "exit 0\n")
     first = install_node(installation, *GPU_NODE, "--scheduler-ca", str(ca), "--workdir", str(temporary / "work dir"),
                          "--jobs-dir", str(temporary / "jobs"), "--no-cron")
     assert first.returncode == 0, first.stderr
     return prefix / "etc/watchdog.env"
 
 
+def capacity(watchdog):
+    apps = yaml.safe_load((watchdog.parent / "apps.yaml").read_text())
+    return apps.get("node_cpus"), apps.get("node_gpus")
+
+
 def test_reinstall_without_flags_keeps_the_node_identity_capacity_and_paths(installation):
     watchdog = gpu_installation(installation)
     original = node_settings(watchdog)
-    assert original["FLEET_NODE_NAME"] == "gpu-a" and original["CUDA_VISIBLE_DEVICES"] == "0,1"
+    assert original["FLEET_NODE_NAME"] == "gpu-a" and capacity(watchdog) == (16, ["0", "1"])
     again = install_node(installation, "--no-cron")
     assert again.returncode == 0, again.stderr
-    assert node_settings(watchdog) == original
+    assert node_settings(watchdog) == original and capacity(watchdog) == (16, ["0", "1"])
     for key in original:
         assert watchdog.read_text().count(f"\n{key}=") + watchdog.read_text().startswith(f"{key}=") == 1, key
-    assert "node gpu-a uses" in again.stdout
+    assert "node gpu-a sends" in again.stdout
 
 
 def test_reinstall_flags_still_change_their_own_settings(installation):
@@ -146,16 +155,16 @@ def test_reinstall_flags_still_change_their_own_settings(installation):
     result = install_node(installation, "--name", "gpu-b", "--cuda", "2", "--cpus", "4", "--no-cron")
     assert result.returncode == 0, result.stderr
     changed = node_settings(watchdog)
-    assert (changed["FLEET_NODE_NAME"], changed["CUDA_VISIBLE_DEVICES"], changed["RAY_NUM_CPUS"]) == ("gpu-b", "2", "4")
+    assert changed["FLEET_NODE_NAME"] == "gpu-b" and capacity(watchdog) == (4, ["2"])
     for key in ("FLEET_SCHEDULER_CA", "FLEET_WORKDIR", "FLEET_JOBS_DIR", "FLEET_LOG"):
         assert changed[key] == original[key], key
 
 
 def test_reinstall_writes_a_missing_setting_from_its_default(installation):
     watchdog = gpu_installation(installation)
-    watchdog.write_text("".join(l for l in watchdog.read_text().splitlines(keepends=True) if not l.startswith("RAY_NUM_CPUS=")))
+    watchdog.write_text("".join(l for l in watchdog.read_text().splitlines(keepends=True) if not l.startswith("FLEET_SCHEDULER_CA=")))
     assert install_node(installation, "--no-cron").returncode == 0
-    assert node_settings(watchdog)["RAY_NUM_CPUS"] == "" and node_settings(watchdog)["CUDA_VISIBLE_DEVICES"] == "0,1"
+    assert node_settings(watchdog)["FLEET_SCHEDULER_CA"] == "" and node_settings(watchdog)["FLEET_NODE_NAME"] == "gpu-a"
 
 
 def test_reinstall_checks_the_live_agent_lock_in_the_existing_workdir(installation):
@@ -187,8 +196,9 @@ def test_a_new_scheduler_reaches_apps_yaml_and_keeps_the_rest_of_it(installation
     apps.write_text(original)
     result = run("--scheduler", "https://new.example:8905")
     assert result.returncode == 0, result.stderr
-    assert apps.read_text() == original.replace("scheduler: https://scheduler.example:8905 # primary",
-                                                'scheduler: "https://new.example:8905" # primary')
+    # The fixture's --cpus reaches apps.yaml too, in a line of its own.
+    assert apps.read_text() == "node_cpus: 8\n" + original.replace("scheduler: https://scheduler.example:8905 # primary",
+                                                                 'scheduler: "https://new.example:8905" # primary')
     assert node_settings(prefix / "etc/watchdog.env")["FLEET_SCHEDULER"] == "https://new.example:8905"
     # The same URL again changes nothing.
     before = apps.read_bytes()
@@ -212,7 +222,7 @@ def test_no_cron_starts_nothing_and_names_what_to_supervise(installation):
     result = run()
     assert result.returncode == 0, result.stderr
     assert not (prefix / "work/watchdog.lock").exists(), "the cron watchdog ran"
-    assert f"{prefix}/deploy/node-start.sh" in result.stdout and f"{prefix}/deploy/ray-start.sh" in result.stdout
+    assert f"Supervise {prefix}/deploy/node-start.sh yourself" in result.stdout
     # Without --no-cron, the installer starts the watchdog and installs its cron line.
     crontab = temporary / "crontab"
     executable(temporary / "commands/crontab", f'if [ "${{1:-}}" = -l ]; then cat {crontab} 2>/dev/null; else cat > {crontab}; fi\n')
@@ -224,15 +234,16 @@ def test_no_cron_starts_nothing_and_names_what_to_supervise(installation):
 def test_reinstall_refreshes_node_settings_and_keeps_operator_values(installation):
     prefix, _, _, run = installation
     assert run().returncode == 0
+    working_venv(prefix)
     watchdog = prefix / "etc/watchdog.env"
     watchdog.write_text(watchdog.read_text() + "FLEET_OPERATOR_SETTING=yes\nFLEET_NODE_SUPERVISED=1\n")
     result = run("--cpus", "32", "--scheduler", "https://new.example:8905", "--name", "new-name")
     assert result.returncode == 0, result.stderr
     text = watchdog.read_text()
-    for expected in ["RAY_NUM_CPUS=32", "FLEET_SCHEDULER=https://new.example:8905", "FLEET_NODE_NAME=new-name",
+    for expected in ["FLEET_SCHEDULER=https://new.example:8905", "FLEET_NODE_NAME=new-name",
                      "FLEET_OPERATOR_SETTING=yes", "FLEET_NODE_SUPERVISED=1"]:
         assert expected in text
-    assert text.count("RAY_NUM_CPUS=") == 1
+    assert capacity(watchdog) == (32, None)
 
 
 def link_home(tmp_path, target, link):

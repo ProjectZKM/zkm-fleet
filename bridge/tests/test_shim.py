@@ -10,6 +10,7 @@ import pytest
 import yaml
 
 from fleet_bridge import reconcile, shim, node
+from fleet_bridge.ledger import Capacity, Need
 from fleet_bridge.model import ExecutorKind, ReplicaHealth, AppSpec
 
 PULL_IMAGE, IMAGE_PRESENT, FOLLOW = shim.pull_image, shim.image_present, shim.LogFollower.follow
@@ -18,7 +19,7 @@ MULTIPLEXED = "application/vnd.docker.multiplexed-stream"
 
 @pytest.fixture(autouse=True)
 def no_docker(monkeypatch):
-    """No actor here reaches a Docker daemon: tests of pulls and log followers
+    """No replica here reaches a Docker daemon: tests of pulls and log followers
     drive the real functions against their own fakes. Every image counts as
     present. Returns the pulls asked for."""
     pulls = []
@@ -80,13 +81,13 @@ def test_packaged_prover_uses_shared_shim_lifecycle_and_explicit_manifest_inputs
     raw['node_binary'] = '/new/host-worker'
     assert shim.spec_hash(first) == shim.spec_hash(reconcile.replica_specs(reconcile.load_apps(raw))['web-0'])
     bound = shim.RuntimeBook(tmp_path / 'book').bind(first, 'admitted-command')
-    request = shim.launch_request(bound, ['4', '6'])
+    request = shim.launch_request(replace(bound, gpus=['4', '6']))
     assert shim.required_capability(bound) == 'shim-prover-v1'
     assert request['environment'] == dict(NAME='web-0', MACHINE=socket.gethostname(),
         CPUS='4', GPUS='2', TOKEN_FILE='/private/node.token')
     assert request['driver_options']['gpus'] == ['4', '6']
     assert request['driver_options']['volumes'] == ['/srv/proofs:/srv/proofs', '/private/node.token:/private/node.token:ro']
-    # CPUs are a Ray reservation and a template value, not a container limit.
+    # CPUs are a ledger claim and a template value, not a container limit.
     assert request['limits'] == {'cpu_millicores': None, 'memory_bytes': None}
     for update in ({'runtime':{'executor':'shim','driver':'openshell'}}, {'container_port':None},
                    {'services':['http']}, {'service_protocol':'tcp'}):
@@ -102,7 +103,7 @@ def test_a_prover_on_the_host_network_listens_on_its_own_port(tmp_path):
         port_base=0, container_port=8080, network="host", command=["serve", "{port}"])
     bound = shim.RuntimeBook(tmp_path / 'book').bind(
         reconcile.replica_specs(reconcile.load_apps(raw))['web-0'], 'admitted-command')
-    request = shim.launch_request(bound, [])
+    request = shim.launch_request(bound)
     options = request['driver_options']
     # Nothing maps a port there, so the shim gets the one the prover listens on.
     assert (options['network'], options['port'], 'container_port' in options) == ('host', 8080, False)
@@ -121,9 +122,9 @@ def test_tcp_service_uses_tcp_health_and_requires_new_capability(tmp_path, monke
     s = replace(s, app=replace(s.app, services=["ssh", "control"], service_protocol=ServiceProtocol.TCP))
     bound = shim.RuntimeBook(tmp_path / "book").bind(s, "launch")
     assert shim.required_capability(bound) == "shim-tcp-v1"
-    assert [v["protocol"] for v in shim.launch_request(bound, [])["services"]] == ["tcp", "http1"]
-    actor = object.__new__(shim._ShimApp)
-    actor.spec, actor.port = bound, 12345
+    assert [v["protocol"] for v in shim.launch_request(bound)["services"]] == ["tcp", "http1"]
+    actor = shim.ShimReplica(bound, shim.launch_request(bound), [])
+    actor.port = 12345
     connected = Mock()
     connected.return_value.__enter__ = Mock()
     connected.return_value.__exit__ = Mock()
@@ -131,11 +132,11 @@ def test_tcp_service_uses_tcp_health_and_requires_new_capability(tmp_path, monke
     monkeypatch.setattr(shim, "_http_ok", lambda _: pytest.fail("TCP must not send HTTP to SSH"))
     assert actor.application_ready()
     connected.assert_called_once_with(("127.0.0.1", 12345), timeout=3)
-    monkeypatch.setattr(shim._ShimApp, "call", lambda self, command: {"state":"ready","port":12345})
-    monkeypatch.setattr(shim._ShimApp, "start_network", lambda self: None)
-    # Initial admission must use the same probe as subsequent heartbeats.
-    monkeypatch.setattr(shim, "capabilities", lambda _: list(shim.required_capabilities(bound)))
-    assert shim._ShimApp(bound).port == 12345
+    monkeypatch.setattr(shim.ShimReplica, "call", lambda self, command, timeout=None: {"state":"ready","port":12345})
+    monkeypatch.setattr(shim.ShimReplica, "start_network", lambda self, timeout=None: None)
+    # A start's readiness uses the same probe as every later one.
+    started = shim.ShimReplica(bound, shim.launch_request(bound), list(shim.required_capabilities(bound)))
+    assert started.step().ready and started.port == 12345
     assert connected.call_count == 2
     connected.side_effect = OSError()
     assert not actor.application_ready()
@@ -175,15 +176,18 @@ def test_relative_shim_path_never_advertises_capability(tmp_path, monkeypatch):
     probe.assert_not_called()
 
 
-def test_automatic_service_ports_require_all_features_on_actor_relaunch(tmp_path, monkeypatch):
+def test_automatic_service_ports_require_all_features_on_a_relaunch(tmp_path, monkeypatch):
     s = spec(tmp_path)
     s = replace(s, app=replace(s.app, port_base=0, container_port=8080, services=["http"]))
     bound = shim.RuntimeBook(tmp_path / "book").bind(s, "launch")
     assert shim.required_capabilities(bound) == {"shim-docker-v1", "shim-automatic-port-v1", "shim-runtime-v2", "shim-network-v1"}
-    monkeypatch.setattr(shim, "capabilities", lambda _: ["shim-automatic-port-v1", "shim-runtime-v2"])
     invoke = Mock(); monkeypatch.setattr(shim, "invoke", invoke)
-    with pytest.raises(RuntimeError, match="no longer supports"):
-        shim._ShimApp(bound)
+    replica = shim.ShimReplica(bound, shim.launch_request(bound), ["shim-automatic-port-v1", "shim-runtime-v2"])
+    with pytest.raises(RuntimeError, match="no longer supports the admitted runtime: it lacks shim-docker-v1, shim-network-v1"):
+        replica.launch()
+    invoke.assert_not_called()
+    # Supervised, it keeps reporting why and launches nothing.
+    assert "no longer supports" in replica.step().error and not replica.launched
     invoke.assert_not_called()
 
 
@@ -207,8 +211,6 @@ def test_disabled_cleanup_does_not_require_current_launch_configuration(tmp_path
     app = config(tmp_path)["apps"][0]
     bound = e.runtimes.bind(spec(tmp_path), "launch")
     e.apps_file.write_text(yaml.safe_dump({"apps":[app]}))
-    monkeypatch.setattr(node, "alive_nodes", lambda: [{}])
-    monkeypatch.setattr(reconcile, "running", lambda: {})
     cleanup = Mock(); monkeypatch.setattr(e, "_remove_replicas", cleanup)
     e.set_app({"app":{**app,"namespace":"0"*32,"app":"web"},"disabled":True}, "stop")
     cleanup.assert_called_once()
@@ -241,11 +243,10 @@ def test_missing_daemon_never_falls_back_to_executable(tmp_path, monkeypatch):
     run.assert_not_called()
 
 
-def test_daemon_network_is_owned_by_service_not_ray_subprocess(tmp_path, monkeypatch):
+def test_daemon_network_is_owned_by_the_service_not_a_bridge_subprocess(tmp_path, monkeypatch):
     s = spec(tmp_path)
     s = replace(s, app=replace(s.app, services=["http"]), cluster=replace(s.cluster, shim_daemon=True))
-    actor = object.__new__(shim._ShimApp)
-    actor.spec = s
+    actor = shim.ShimReplica(s, {}, [])
     actor.call = Mock(return_value={"connected_worker":True})
     spawn = Mock()
     monkeypatch.setattr(shim.subprocess, "Popen", spawn)
@@ -256,23 +257,22 @@ def test_daemon_network_is_owned_by_service_not_ray_subprocess(tmp_path, monkeyp
 
 def test_network_recovery_failure_preserves_observed_runtime_and_repair(tmp_path, monkeypatch):
     s=spec(tmp_path)
-    actor=object.__new__(shim._ShimApp)
-    actor.spec=replace(s,cluster=replace(s.cluster,shim_daemon=True))
-    actor.port=12345;actor.gpus=[];actor.network=None
+    actor=shim.ShimReplica(replace(s,cluster=replace(s.cluster,shim_daemon=True)),{},[])
+    actor.port=12345
     actor.call=Mock(return_value={"state":"ready"})
     actor.start_network=Mock(side_effect=RuntimeError('temporary connector failure'))
     actor.application_ready=Mock(return_value=False)
-    value=actor.health()
-    assert value['management_ready'] is True and value['ready'] is False
+    value=actor.probe()
+    assert value.management_ready is True and value.ready is False
     actor.application_ready.return_value=True
-    assert actor.health()['ready'] is True
+    assert actor.probe().ready is True
 
 
 def resumable_actor(tmp_path, monkeypatch, states):
     s = spec(tmp_path)
-    actor = object.__new__(shim._ShimApp)
-    actor.spec = replace(s, cluster=replace(s.cluster, shim_daemon=True))
-    actor.port, actor.gpus, actor.network, actor.resumable = 12345, [], None, True
+    actor = shim.ShimReplica(replace(s, cluster=replace(s.cluster, shim_daemon=True)), {}, ["shim-resume-v1"])
+    assert actor.resumable
+    actor.port = 12345
     calls = []
     def call(command, timeout=None):
         calls.append(command["operation"])
@@ -289,43 +289,43 @@ def resumable_actor(tmp_path, monkeypatch, states):
 
 def test_crashed_daemon_runtime_is_resumed_in_place_and_reconnected(tmp_path, monkeypatch):
     actor, calls, _ = resumable_actor(tmp_path, monkeypatch, ["ready"])
-    value = actor.health()
+    value = actor.probe()
     assert calls == ["inspect", "resume"]
-    assert value["ready"] is True and value["management_ready"] is True
+    assert value.ready is True and value.management_ready is True
     # The resumed runtime's routes are registered again in the same probe.
     actor.start_network.assert_called_once()
 
 
 def test_resume_backs_off_and_recovers_after_a_stable_period(tmp_path, monkeypatch):
     actor, calls, clock = resumable_actor(tmp_path, monkeypatch, ["stopped", "stopped", "stopped"])
-    assert actor.health()["ready"] is False
-    actor.health()
+    assert actor.probe().ready is False
+    actor.probe()
     assert calls.count("resume") == 1  # within the first 5 s delay
     clock[0] += 5
-    actor.health()
+    actor.probe()
     clock[0] += 5
-    actor.health()
+    actor.probe()
     assert calls.count("resume") == 2  # now 10 s
     clock[0] += 5
-    actor.health()
+    actor.probe()
     assert calls.count("resume") == 3
     assert actor.resume_at - clock[0] == 20
     # A failing resume is logged and the observed state is still reported.
     actor.call = Mock(side_effect=lambda command, timeout=None: {"state": "stopped"}
         if command["operation"] == "inspect" else (_ for _ in ()).throw(RuntimeError("refused")))
     clock[0] += 3600
-    assert actor.health()["ready"] is False
+    assert actor.probe().ready is False
     assert actor.resumes == 4 and actor.resume_at - clock[0] == 40
     for _ in range(10):
         actor.resume_at = 0
-        actor.health()
+        actor.probe()
     assert actor.resume_at - clock[0] == 300
     # Healthy long enough after the last resume: the next crash starts over.
     actor.call = Mock(return_value={"state": "ready"})
-    actor.health()
+    actor.probe()
     assert actor.resumes == 14
     clock[0] += shim.RESUME_STABLE_S
-    actor.health()
+    actor.probe()
     assert actor.resumes == 0 and actor.resume_at == 0
 
 
@@ -333,7 +333,7 @@ def test_resume_backs_off_and_recovers_after_a_stable_period(tmp_path, monkeypat
 def test_only_an_exited_runtime_is_resumed(tmp_path, monkeypatch, state):
     actor, _, _ = resumable_actor(tmp_path, monkeypatch, [])
     actor.call = Mock(return_value={"state": state})
-    actor.health()
+    actor.probe()
     assert [c.args[0]["operation"] for c in actor.call.call_args_list] == ["inspect"]
 
 
@@ -341,11 +341,8 @@ def test_resume_requires_daemon_docker_and_advertised_support(tmp_path, monkeypa
     actor, _, _ = resumable_actor(tmp_path, monkeypatch, [])
     actor.resumable = False
     actor.call = Mock(return_value={"state": "stopped"})
-    assert actor.health()["ready"] is False
+    assert actor.probe().ready is False
     assert [c.args[0]["operation"] for c in actor.call.call_args_list] == ["inspect"]
-    # Instances created before this upgrade never resume.
-    legacy = object.__new__(shim._ShimApp)
-    assert legacy.resumable is False and legacy.resumes == 0
     s = spec(tmp_path)
     daemon = replace(s.cluster, shim_daemon=True)
     value = {"protocol": 1, "drivers": ["docker"], "features": ["data-plane-v1", "runtime-management-v1"]}
@@ -496,7 +493,7 @@ def test_lease_is_persisted_and_recovery_cannot_change_request(tmp_path):
     assert recovered.execution == first.execution
     assert recovered.execution.node_id == socket.gethostname()
     assert recovered.launch_revision == first.launch_revision == shim.LAUNCH_REVISION
-    assert shim.launch_request(recovered, []) == shim.launch_request(first, [])
+    assert shim.launch_request(recovered) == shim.launch_request(first)
     changed = replace(s, config={**s.config,"image":"different"})
     with pytest.raises(ValueError, match="active shim allocation"):
         book.bind(changed,"command-two")
@@ -544,53 +541,68 @@ def test_cleanup_waits_for_the_grace_the_app_was_launched_with(tmp_path, monkeyp
     assert call.call_args.kwargs["timeout"] == 720
 
 
+CAPACITY = Capacity(cpus=8, gpus=tuple(str(i) for i in range(8)), memory_bytes=64 * 2**30, disk_bytes=0)
+
+
 def executor(tmp_path):
     apps=tmp_path/"apps.yaml";apps.write_text(yaml.safe_dump(config(tmp_path)))
     batches=tmp_path/"batches.yaml";batches.write_text("batches: {}\n")
-    e=node.NodeExecutor(str(apps),str(batches),str(tmp_path/"jobs"));e.pool.shutdown()
+    e=node.NodeExecutor(str(apps),str(batches),str(tmp_path/"jobs"),capacity=CAPACITY);e.pool.shutdown()
+    e.ledger.busy=lambda:set()
     return e
+
+
+def supervise(e, replica, health):
+    """Registers `replica` with the node's supervisor, its last probe `health`."""
+    e.supervisor.watch(replica)
+    e.supervisor.healths[replica.spec.name] = health
 
 
 def test_a_start_of_a_started_shim_replica_that_is_not_ready_changes_nothing(tmp_path,monkeypatch):
     e=executor(tmp_path)
     app=config(tmp_path)["apps"][0];app.update(namespace="0"*32,app="web",elf_id="")
-    admitted=shim.spec_hash(spec(tmp_path))
-    monkeypatch.setattr(node,"alive_nodes",lambda:[{}])
     monkeypatch.setattr(shim,"capabilities",lambda _:[shim.CAPABILITY])
-    monkeypatch.setattr(reconcile,"running",lambda:{"web-0":object()})
-    start,stop=Mock(),Mock();monkeypatch.setattr(reconcile,"start",start);monkeypatch.setattr(reconcile,"stop",stop)
-    unready=lambda digest:ReplicaHealth(name="web-0",spec=digest,executor=shim.ExecutorKind.SHIM,management_ready=True,ready=False)
+    start,stop=Mock(),Mock();monkeypatch.setattr(e.supervisor,"start",start);monkeypatch.setattr(e.supervisor,"stop",stop)
     # Its runtime makes it ready: the start has nothing to do, and is no error.
-    monkeypatch.setattr(reconcile,"health_of",lambda _:unready(admitted))
+    e.supervisor.watch(shim.ShimReplica(spec(tmp_path),{},[]))
     assert e.set_app({"app":app,"disabled":False},"start")=={"disabled":False,"ready":True}
     # One that runs something else stays until it is stopped.
-    monkeypatch.setattr(reconcile,"health_of",lambda _:unready("another"))
+    other=spec(tmp_path);other=replace(other,config={**other.config,"image":"another"})
+    e.supervisor.replicas["web-0"]=shim.ShimReplica(other,{},[])
     with pytest.raises(ValueError,match="differs from the admitted one; retained until explicit cleanup"):
         e.set_app({"app":app,"disabled":False},"start")
     start.assert_not_called();stop.assert_not_called()
-    assert e.runtimes.read("web-0") is None
+    assert e.runtimes.read("web-0") is None and e.ledger.get("app:web-0") is None
 
 
 def test_a_failed_start_keeps_its_allocation(tmp_path,monkeypatch):
     e=executor(tmp_path)
     app=config(tmp_path)["apps"][0];app.update(namespace="0"*32,app="web",elf_id="")
-    monkeypatch.setattr(node,"alive_nodes",lambda:[{}]);monkeypatch.setattr(reconcile,"running",lambda:{})
     monkeypatch.setattr(shim,"capabilities",lambda _:[shim.CAPABILITY])
-    start=Mock(side_effect=RuntimeError("shim unavailable"));monkeypatch.setattr(reconcile,"start",start)
+    start=Mock(side_effect=RuntimeError("shim unavailable"));monkeypatch.setattr(e.supervisor,"start",start)
     with pytest.raises(RuntimeError):e.set_app({"app":app,"disabled":False},"start")
     assert start.call_count==1
+    # It keeps its allocation, and what the ledger holds for it, until a cleanup is confirmed.
     assert not e.runtimes.read("web-0").cleaned
+    claim=e.ledger.get("app:web-0")
+    assert (claim.cpus,claim.memory_bytes)==(0.5,2**27)
 
 
-def test_ray_reservation_is_retained_when_shim_cleanup_is_uncertain(monkeypatch):
-    actor=Mock();kill=Mock();remove=Mock()
-    monkeypatch.setattr(reconcile.ray,"get_actor",lambda *a,**k:actor)
-    monkeypatch.setattr(reconcile.ray,"kill",kill)
-    monkeypatch.setattr(reconcile,"remove_placement_group",remove)
+def test_a_claim_is_retained_when_shim_cleanup_is_uncertain(tmp_path,monkeypatch):
+    e=executor(tmp_path)
+    bound=e.runtimes.bind(spec(tmp_path),"launch")
+    e.ledger.claim("app:web-0",reconcile.need(bound))
+    replica=shim.ShimReplica(bound,{},[]);replica.close=Mock()
+    e.supervisor.watch(replica)
+    monkeypatch.setattr(e.runtimes,"cleanup",Mock(side_effect=RuntimeError("uncertain")))
     with pytest.raises(RuntimeError,match="uncertain"):
-        reconcile.stop("web-0",cleanup=Mock(side_effect=RuntimeError("uncertain")))
-    kill.assert_called_once_with(actor,no_restart=True)
-    remove.assert_not_called()
+        e._remove_replicas(["web-0"])
+    # Nothing supervises it any more, and the node still counts what it may hold.
+    replica.close.assert_called_once()
+    assert "web-0" not in e.supervisor.names() and e.ledger.get("app:web-0") is not None
+    monkeypatch.setattr(e.runtimes,"cleanup",Mock())
+    e._remove_replicas(["web-0"])
+    assert e.ledger.get("app:web-0") is None
 
 
 def test_unhealthy_app_reports_only_its_owned_management_service(tmp_path, monkeypatch):
@@ -603,10 +615,7 @@ def test_unhealthy_app_reports_only_its_owned_management_service(tmp_path, monke
     replica = e.runtimes.bind(reconcile.replica_specs(reconcile.load_apps(raw))['web-0'], 'launch')
     health = ReplicaHealth(name='web-0', spec=shim.spec_hash(replica), executor=ExecutorKind.SHIM,
         execution=replica.execution, ready=False, management_ready=True)
-    monkeypatch.setattr(node, 'alive_nodes', lambda: [{}])
-    monkeypatch.setattr(node, 'resources', lambda: ({'GPU': 0, 'CPU': 1}, {'GPU': 0, 'CPU': 0}))
-    monkeypatch.setattr(reconcile, 'running', lambda: {'web-0': object()})
-    monkeypatch.setattr(reconcile, 'health_of', lambda *a, **kw: health)
+    supervise(e, shim.ShimReplica(replica, {}, []), health)
     monkeypatch.setattr(shim, 'capabilities', lambda _: [])
     report = e.report()
     assert not report['apps'][0]['ready']
@@ -630,7 +639,7 @@ def test_services_require_network_capability_and_are_bound_into_request(tmp_path
         "token_file":"/private/node.jwt", "public_key_file":"/private/gateway.pem", "issuer":"control"}
     parsed=reconcile.load_apps(cfg)
     replica=shim.RuntimeBook(tmp_path/"book").bind(reconcile.replica_specs(parsed)["web-0"],"launch")
-    request=shim.launch_request(replica,[])
+    request=shim.launch_request(replica)
     assert request["services"]==[{"id":{"namespace":replica.execution.namespace,"workload":replica.execution.workload,"service":"gateway"},"protocol":"http1","endpoint_ref":"app"}]
     assert request["driver_options"]["container_port"]==18789
     assert shim.required_capability(replica)=="shim-network-v1"
@@ -696,7 +705,7 @@ def test_management_ingress_and_automatic_port_require_modern_shim(tmp_path):
         ingress={'chat':{'paths':['/v1/chat/completions'],'methods':['POST'],'bearer_env':'TOKEN'}})
     parsed=reconcile.load_apps(raw)
     replica=shim.RuntimeBook(tmp_path/'book').bind(reconcile.replica_specs(parsed)['web-0'],'launch')
-    request=shim.launch_request(replica,[])
+    request=shim.launch_request(replica)
     assert request['driver_options']['port']==0
     assert request['command']==['serve','18789']
     assert [s['endpoint_ref'] for s in request['services']]==['ingress:chat','control']
@@ -806,7 +815,14 @@ def native_config(tmp_path):
     return data
 
 
-def test_native_allocation_never_creates_via_ray_or_claims_app_readiness(tmp_path, monkeypatch):
+def provisioned(spec):
+    """A native replica of `spec`, its allocation made."""
+    replica = shim.ProvisionedReplica(spec)
+    replica.launch()
+    return replica
+
+
+def test_native_allocation_never_creates_compute_or_claims_app_readiness(tmp_path, monkeypatch):
     data = native_config(tmp_path)
     spec = reconcile.replica_specs(reconcile.load_apps(data))["web-0"]
     book = shim.RuntimeBook(tmp_path/"book")
@@ -820,8 +836,8 @@ def test_native_allocation_never_creates_via_ray_or_claims_app_readiness(tmp_pat
         return {"phase":"created", "platform_ready":True, "cleaned":True,
                 "native_observation_base64":"c2FuaXRpemVk"}
     monkeypatch.setattr(shim,"invoke",invoke)
-    actor = shim._ProvisionedApp(spec)
-    health = ReplicaHealth.load(actor.health())
+    actor = provisioned(spec)
+    health = actor.probe()
     assert health.allocation_reserved and not health.is_ready and not health.management_ready
     assert health.native_observation_base64 == "c2FuaXRpemVk"
     assert health.spec == shim.spec_hash(spec)
@@ -880,26 +896,22 @@ def test_native_attachments_require_node_capability_and_stay_out_of_docker_and_t
     assert "shim-openshell-attachments-v1" in shim.capabilities(config_)
 
 
-def test_native_reservation_reports_its_ray_granted_gpu_ids(tmp_path, monkeypatch):
+def test_native_reservation_reports_the_gpu_ids_the_ledger_claimed(tmp_path, monkeypatch):
     e = executor(tmp_path)
     raw = attached_config(tmp_path)
     e.apps_file.write_text(yaml.safe_dump(raw))
-    spec = e.runtimes.bind(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], "launch")
-    monkeypatch.setattr(shim, "_granted_gpus", lambda: ["3", "5"])
+    spec = e.runtimes.bind(replace(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], gpus=["3", "5"]), "launch")
     monkeypatch.setattr(shim, "invoke", lambda *a, **k: {"phase":"reserved"})
-    health = ReplicaHealth.load(shim._ProvisionedApp(spec).health())
+    actor = provisioned(spec)
+    health = actor.probe()
     assert health.gpus == ["3", "5"] and health.allocation_reserved
-    monkeypatch.setattr(node, "alive_nodes", lambda: [{}])
-    monkeypatch.setattr(node, "resources", lambda: ({"GPU": 8, "CPU": 1}, {"GPU": 6, "CPU": 0}))
-    monkeypatch.setattr(reconcile, "running", lambda: {"web-0": object()})
-    monkeypatch.setattr(reconcile, "health_of", lambda *a, **kw: health)
+    supervise(e, actor, health)
     monkeypatch.setattr(shim, "capabilities", lambda _: [])
     assert e.report()["runtime_instances"][0]["gpu_ids"] == ["3", "5"]
-    # Without GPUs the actor asks Ray for none.
+    # Without GPUs it holds none.
     plain = native_config(tmp_path)
-    monkeypatch.setattr(shim, "_granted_gpus", Mock(side_effect=AssertionError))
     plain_spec = shim.RuntimeBook(tmp_path/"plain").bind(reconcile.replica_specs(reconcile.load_apps(plain))["web-0"], "plain")
-    assert ReplicaHealth.load(shim._ProvisionedApp(plain_spec).health()).gpus == []
+    assert provisioned(plain_spec).probe().gpus == []
 
 
 def test_native_capability_requires_matching_configuration_and_allocation_protocol(tmp_path,monkeypatch):
@@ -920,8 +932,7 @@ def test_native_selection_cannot_be_swapped_for_docker_in_admitted_command(tmp_p
     data=native_config(tmp_path)
     apps=tmp_path/"apps.yaml";apps.write_text(yaml.safe_dump(data))
     batches=tmp_path/"batches.yaml";batches.write_text("batches: {}\n")
-    executor=node.NodeExecutor(str(apps),str(batches),str(tmp_path/"jobs"))
-    monkeypatch.setattr(node,"alive_nodes",lambda:[{"Alive":True,"NodeManagerAddress":"127.0.0.1"}])
+    executor=node.NodeExecutor(str(apps),str(batches),str(tmp_path/"jobs"),capacity=CAPACITY)
     app=copy.deepcopy(data["apps"][0]);app.update(namespace="0"*32,app="web")
     app["runtime"]["driver"]="docker"
     try:
@@ -938,10 +949,7 @@ def test_native_observation_report_remains_unready_and_allocation_owned(tmp_path
     health = ReplicaHealth(name="web-0", spec=shim.spec_hash(replica), executor=ExecutorKind.SHIM,
         execution=replica.execution, ready=False, allocation_reserved=True,
         native_observation_base64="c2FuaXRpemVk")
-    monkeypatch.setattr(node, "alive_nodes", lambda: [{}])
-    monkeypatch.setattr(node, "resources", lambda: ({"GPU": 0, "CPU": 1}, {"GPU": 0, "CPU": 0}))
-    monkeypatch.setattr(reconcile, "running", lambda: {"web-0": object()})
-    monkeypatch.setattr(reconcile, "health_of", lambda *a, **kw: health)
+    supervise(e, shim.ProvisionedReplica(replica), health)
     monkeypatch.setattr(shim, "capabilities", lambda _: [])
     record = e.report()["runtime_instances"][0]
     assert record["native_observation_base64"] == health.native_observation_base64
@@ -977,12 +985,12 @@ def test_native_services_report_local_health_without_waiting_for_registration(tm
         assert kwargs == {"daemon":True, "timeout":None}
         return dict(status)
     monkeypatch.setattr(shim,"invoke",invoke)
-    actor = shim._ProvisionedApp(spec)
-    assert not ReplicaHealth.load(actor.health()).is_ready
+    actor = provisioned(spec)
+    assert not actor.probe().is_ready
     status["application_ready"] = True
-    assert ReplicaHealth.load(actor.health()).is_ready
+    assert actor.probe().is_ready
     status["platform_ready"] = False
-    assert not ReplicaHealth.load(actor.health()).is_ready
+    assert not actor.probe().is_ready
     assert [c["operation"] for c in commands] == ["allocate","inspect","network","inspect","network","inspect"]
 
 
@@ -1063,10 +1071,7 @@ def test_native_service_report_keeps_compute_observation_when_app_becomes_health
     replica=e.runtimes.bind(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"],"launch")
     health=ReplicaHealth(name="web-0",spec=shim.spec_hash(replica),executor=ExecutorKind.SHIM,
         execution=replica.execution,ready=True,allocation_reserved=True,native_observation_base64="c2FuaXRpemVk")
-    monkeypatch.setattr(node,"alive_nodes",lambda:[{}])
-    monkeypatch.setattr(node,"resources",lambda:({"GPU":0,"CPU":1},{"GPU":0,"CPU":0}))
-    monkeypatch.setattr(reconcile,"running",lambda:{"web-0":object()})
-    monkeypatch.setattr(reconcile,"health_of",lambda *a,**k:health)
+    supervise(e,shim.ProvisionedReplica(replica),health)
     monkeypatch.setattr(shim,"capabilities",lambda _:[])
     report=e.report();instance=report["runtime_instances"][0]
     assert report["apps"][0]["ready"] and instance["ready"] and instance["services"]==["http"]
@@ -1105,7 +1110,7 @@ def test_tee_configuration_capabilities_and_launch_are_bound(tmp_path, monkeypat
     other = "shim-tee-v1" if mode == "simulation" else "shim-tee-simulation-v1"
     assert other not in shim.capabilities(spec.cluster)
     bound = shim.RuntimeBook(tmp_path / "book").bind(spec, "launch")
-    request = shim.launch_request(bound, [])
+    request = shim.launch_request(bound)
     assert request["driver"] == driver
     assert request["trust"]["attestation"] == {"mode":"required","profile":raw["shim_tee"]["platform"]}
     assert request["trust"]["attestation_proof"] == "required"
@@ -1123,9 +1128,9 @@ def test_tee_lifecycle_preserves_driver_and_extends_launch_timeout(tmp_path, mon
     raw["apps"][0]["runtime"]["driver"] = "tee-simulation"
     spec = reconcile.replica_specs(reconcile.load_apps(raw))["web-0"]
     bound = shim.RuntimeBook(tmp_path / "book").bind(spec, "launch")
-    actor = object.__new__(shim._ShimApp); actor.spec = bound
+    actor = shim.ShimReplica(bound, shim.launch_request(bound), [])
     call = Mock(return_value={"cleaned":True}); monkeypatch.setattr(shim, "daemon_call", call)
-    actor.call({"operation":"launch", "request":shim.launch_request(bound, [])})
+    actor.call({"operation":"launch", "request":shim.launch_request(bound)})
     assert call.call_args.kwargs["timeout"] == 330
     # A resume waits for its own admission too; other operations do not.
     actor.call({"operation":"resume", "execution":bound.execution})
@@ -1169,57 +1174,59 @@ def tee_bound(tmp_path):
 PENDING = shim.ShimPending("shim daemon did not answer in time; the operation continues there")
 
 
-def test_a_restarted_tee_actor_resumes_its_container_behind_a_fresh_admission(tmp_path, monkeypatch):
+def test_a_restarted_tee_replica_resumes_its_container_behind_a_fresh_admission(tmp_path, monkeypatch):
     bound = tee_bound(tmp_path)
     calls = start_actor(monkeypatch, bound, {"launch": [{"state": "stopped", "port": 18080}],
         "resume": [{"state": "ready", "port": 18080}]})
-    actor = shim._ShimApp(bound)
+    actor = started(bound)
     # The whole admission's budget (see the lifecycle test), not a probe's.
     assert calls == [("launch", None), ("resume", None)] and actor.resumable and actor.logs is None
     start_actor(monkeypatch, bound, {"launch": [{"state": "stopped", "port": 18080}]}, resumable=False)
     with pytest.raises(RuntimeError, match="web-0 is not running: its container exited; only the persistent "
                        "shim with runtime-resume-tee-v1 starts it again; explicit cleanup is required"):
-        shim._ShimApp(bound)
+        started(bound)
 
 
 def test_a_resume_that_outlasts_its_call_is_waited_for_as_starting(tmp_path, monkeypatch):
     bound = tee_bound(tmp_path)
     calls = start_actor(monkeypatch, bound, {"launch": [{"state": "stopped", "port": 18080}], "resume": [PENDING],
         "inspect": [{"state": "starting"}, {"state": "starting"}, {"state": "ready"}]})
-    ready = iter([False, False, False, True])
-    monkeypatch.setattr(shim._ShimApp, "application_ready", lambda self: next(ready))
-    monkeypatch.setattr(shim.time, "sleep", lambda seconds: None)
-    actor = shim._ShimApp(bound)
+    ready = iter([True])
+    monkeypatch.setattr(shim.ShimReplica, "application_ready", lambda self: next(ready))
+    monkeypatch.setattr(reconcile.time, "sleep", lambda seconds: None)
+    actor = shim.ShimReplica(bound, shim.launch_request(bound), shim.capabilities(bound.cluster))
+    # A start waits for it, as it does for any replica that is not ready yet.
+    assert reconcile.Supervisor().start(actor, wait=bound.app.ready_timeout_s).is_ready
     assert [operation for operation, _ in calls] == ["launch", "resume", "inspect", "inspect", "inspect"]
     # A probe while it is admitted: the shim reports it starting, and nothing resumes it again.
     actor.call = Mock(return_value={"state": "starting"})
-    assert actor.health()["ready"] is False
+    assert actor.probe().ready is False
     assert [c.args[0]["operation"] for c in actor.call.call_args_list] == ["inspect"]
 
 
 def test_a_tee_resume_backs_off_longer_and_a_slow_one_is_not_a_failure(tmp_path, monkeypatch, caplog):
     bound = tee_bound(tmp_path)
     start_actor(monkeypatch, bound, {"launch": [{"state": "ready", "port": 18080}]})
-    actor = shim._ShimApp(bound)
+    actor = started(bound)
     clock = [1000.0]
     monkeypatch.setattr(shim.time, "monotonic", lambda: clock[0])
     actor.call = Mock(side_effect=lambda command, timeout=None: {"state": "stopped", "port": 18080}
         if command["operation"] == "inspect" else (_ for _ in ()).throw(PENDING))
-    health = actor.health()
-    assert health["ready"] is False and health["management_ready"] is False
+    health = actor.probe()
+    assert health.ready is False and health.management_ready is False
     assert actor.call.call_args.kwargs["timeout"] == shim.RESUME_TIMEOUT_S
     assert "shim resume failed" not in caplog.text
     # Each attempt costs an admission and a proof: 5 min, doubling to an hour.
     assert actor.resume_at == 1000 + 300
     clock[0] += 299
-    actor.health()
+    actor.probe()
     clock[0] += 1
-    actor.health()
+    actor.probe()
     assert [c.args[0]["operation"] for c in actor.call.call_args_list].count("resume") == 2
     assert actor.resume_at == clock[0] + 600
     for _ in range(10):
         actor.resume_at = 0
-        actor.health()
+        actor.probe()
     assert actor.resume_at - clock[0] == 3600
 
 
@@ -1297,7 +1304,7 @@ def test_access_rules_do_not_change_runtime_driver(tmp_path, monkeypatch, driver
     def invoke(*args, **kwargs):
         calls.append(args[3]); return {"phase":"reserved", "cleaned":True}
     monkeypatch.setattr(shim, "invoke", invoke)
-    shim._ProvisionedApp(spec)
+    provisioned(spec)
     shim.RuntimeBook(tmp_path / "book").cleanup(spec.name)
     assert all(c.get("driver", "docker") == driver for c in calls)
     assert [c["operation"] for c in calls] == ["allocate", "allocate", "delete"]
@@ -1362,12 +1369,20 @@ def start_actor(monkeypatch, bound, answers, resumable=True):
         if isinstance(reply, Exception):
             raise reply
         return reply
-    monkeypatch.setattr(shim._ShimApp, "call", call)
-    monkeypatch.setattr(shim._ShimApp, "start_network", lambda self, timeout=None: None)
-    monkeypatch.setattr(shim._ShimApp, "application_ready", lambda self: True)
+    monkeypatch.setattr(shim.ShimReplica, "call", call)
+    monkeypatch.setattr(shim.ShimReplica, "start_network", lambda self, timeout=None: None)
+    monkeypatch.setattr(shim.ShimReplica, "application_ready", lambda self: True)
     supported = set(shim.required_capabilities(bound)) | ({"shim-resume-v1", "shim-resume-tee-v1"} if resumable else set())
     monkeypatch.setattr(shim, "capabilities", lambda _: sorted(supported))
     return calls
+
+
+def started(bound):
+    """The replica of `bound` as a start or a restarted node makes it: launched, with what
+    the node's shim supports."""
+    replica = shim.ShimReplica(bound, shim.launch_request(bound), shim.capabilities(bound.cluster))
+    replica.launch()
+    return replica
 
 
 def test_docker_launch_reserves_cpu_and_memory_without_container_limits(tmp_path):
@@ -1377,12 +1392,12 @@ def test_docker_launch_reserves_cpu_and_memory_without_container_limits(tmp_path
     book = shim.RuntimeBook(tmp_path / "book")
     bound = book.bind(s, "launch")
     assert bound.launch_revision == book.read(s.name).launch_revision == shim.LAUNCH_REVISION
-    request = shim.launch_request(bound, ["1", "5"])
+    request = shim.launch_request(replace(bound, gpus=["1", "5"]))
     assert request["limits"] == {"cpu_millicores": None, "memory_bytes": None}
     assert request["driver_options"]["shm_bytes"] == 32 * 2**30
     assert request["driver_options"]["gpus"] == ["1", "5"]
-    # Ray reserves the entry's CPUs, cards and memory for the replica.
-    assert reconcile.bundle(bound).to_ray() == {"CPU": 4.0, "GPU": 2.0, "memory": 8 * 2**30}
+    # The ledger holds the entry's CPUs, cards and memory for the replica.
+    assert reconcile.need(bound) == Need(cpus=4, gpus=2, memory_bytes=8 * 2**30)
     # The revision is not part of the admitted deployment or its persisted binding.
     assert shim.spec_hash(bound) == shim.spec_hash(s) and book.read(s.name).spec == shim.binding_hash(s)
     # `cpus` the shim would refuse as a limit (0, under a millicore) is a reservation only;
@@ -1393,7 +1408,7 @@ def test_docker_launch_reserves_cpu_and_memory_without_container_limits(tmp_path
     raw.update(shim_daemon=True, shim_tee=tee_config())
     raw["apps"][0].update(gpus=0, runtime={"executor": "shim", "driver": "tee-simulation"})
     tee = shim.RuntimeBook(tmp_path / "tee").bind(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], "launch")
-    assert shim.launch_request(tee, [])["limits"] == {"cpu_millicores": 4000, "memory_bytes": 8 * 2**30}
+    assert shim.launch_request(tee)["limits"] == {"cpu_millicores": 4000, "memory_bytes": 8 * 2**30}
 
 
 def capped(tmp_path, **app):
@@ -1414,37 +1429,37 @@ def test_an_entry_without_hard_limits_keeps_its_digest_and_its_launch_request(tm
     assert shim.binding_hash(s) == "1d9ef2c57b88c6f8bc19d1f14bc3109dc793838ed919b1524bbcb516efe089e4"
     # Its limits, at each revision and on TEE, are the ones it had: no CPU weight either.
     bound = shim.RuntimeBook(tmp_path / "book").bind(s, "launch")
-    assert shim.launch_request(bound, [])["limits"] == {"cpu_millicores": None, "memory_bytes": None}
+    assert shim.launch_request(bound)["limits"] == {"cpu_millicores": None, "memory_bytes": None}
     first = replace(bound, launch_revision=1)
-    assert shim.launch_request(first, [])["limits"] == {"cpu_millicores": 2000, "memory_bytes": 4 * 2**30}
+    assert shim.launch_request(first)["limits"] == {"cpu_millicores": 2000, "memory_bytes": 4 * 2**30}
     raw.update(shim_daemon=True, shim_tee=tee_config())
     entry["runtime"]["driver"] = "tee-simulation"
     tee = shim.RuntimeBook(tmp_path / "tee").bind(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], "launch")
-    assert shim.launch_request(tee, [])["limits"] == {"cpu_millicores": 2000, "memory_bytes": 4 * 2**30}
+    assert shim.launch_request(tee)["limits"] == {"cpu_millicores": 2000, "memory_bytes": 4 * 2**30}
 
 
 def test_hard_limits_cap_the_container_and_an_unreserved_one_gets_a_low_cpu_weight(tmp_path):
     raw = config(tmp_path)
     raw["apps"][0].update(cpus=2, memory_gb=4, cpu_limit=2.5)
     bound = shim.RuntimeBook(tmp_path / "book").bind(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], "launch")
-    assert shim.launch_request(bound, [])["limits"] == {"cpu_millicores": 2500, "memory_bytes": None}
+    assert shim.launch_request(bound)["limits"] == {"cpu_millicores": 2500, "memory_bytes": None}
     assert shim.required_capabilities(bound) >= {shim.LIMITS_CAPABILITY} and shim.CPU_SHARES_CAPABILITY not in shim.required_capabilities(bound)
     raw["apps"][0].update(memory_limit_gb=6.5)
     bound = shim.RuntimeBook(tmp_path / "both").bind(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], "launch")
-    assert shim.launch_request(bound, [])["limits"] == {"cpu_millicores": 2500, "memory_bytes": round(6.5 * 2**30)}
-    # A replica that reserves no CPU: Ray reserves its memory only, the shim caps it and
-    # gives it a low weight.
+    assert shim.launch_request(bound)["limits"] == {"cpu_millicores": 2500, "memory_bytes": round(6.5 * 2**30)}
+    # A replica that reserves no CPU: the ledger holds its memory limit only, the shim caps
+    # it and gives it a low weight.
     bound = shim.RuntimeBook(tmp_path / "zero").bind(reconcile.replica_specs(reconcile.load_apps(capped(tmp_path)))["web-0"], "launch")
     assert shim.UNRESERVED_CPU_SHARES == 64
-    assert shim.launch_request(bound, [])["limits"] == {"cpu_millicores": 1500, "memory_bytes": 2 * 2**30, "cpu_shares": 64}
-    assert reconcile.bundle(bound).to_ray() == {"CPU": 0.0, "memory": 2**30}
+    assert shim.launch_request(bound)["limits"] == {"cpu_millicores": 1500, "memory_bytes": 2 * 2**30, "cpu_shares": 64}
+    assert reconcile.need(bound) == Need(cpus=0, memory_bytes=2 * 2**30)
     assert shim.required_capabilities(bound) >= {shim.LIMITS_CAPABILITY, shim.CPU_SHARES_CAPABILITY}
     assert shim.TEE_CPU_OVERCOMMIT_CAPABILITY not in shim.required_capabilities(bound)
     # On TEE the limits are the entry's too.
     raw = capped(tmp_path, gpus=0, runtime={"executor": "shim", "driver": "tee-simulation"})
     raw.update(shim_daemon=True, shim_tee={**tee_config(), "allow_cpu_overcommit": True})
     tee = shim.RuntimeBook(tmp_path / "tee").bind(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], "launch")
-    assert shim.launch_request(tee, [])["limits"] == {"cpu_millicores": 1500, "memory_bytes": 2 * 2**30, "cpu_shares": 64}
+    assert shim.launch_request(tee)["limits"] == {"cpu_millicores": 1500, "memory_bytes": 2 * 2**30, "cpu_shares": 64}
     assert shim.TEE_CPU_OVERCOMMIT_CAPABILITY in shim.required_capabilities(tee)
 
 
@@ -1513,9 +1528,8 @@ def test_a_node_refuses_an_unreserved_app_its_shim_cannot_weight_and_a_tee_limit
     raw = capped(tmp_path)
     app = raw["apps"][0]; app.update(namespace="0"*32, app="web", elf_id="")
     e.apps_file.write_text(yaml.safe_dump(raw))
-    monkeypatch.setattr(node, "alive_nodes", lambda: [{}]); monkeypatch.setattr(reconcile, "running", lambda: {})
     monkeypatch.setattr(shim, "capabilities", lambda _: [shim.CAPABILITY, shim.LIMITS_CAPABILITY])
-    start = Mock(); monkeypatch.setattr(reconcile, "start", start)
+    start = Mock(); monkeypatch.setattr(e.supervisor, "start", start)
     with pytest.raises(ValueError, match="it lacks shim-cpu-shares-v1"):
         e.set_app({"app": app, "disabled": False}, "start")
     start.assert_not_called()
@@ -1526,8 +1540,7 @@ def test_a_node_refuses_an_unreserved_app_its_shim_cannot_weight_and_a_tee_limit
     app.update(cpus=1, cpu_limit=9, runtime={"executor": "shim", "driver": "tee-simulation"})
     raw.update(shim_daemon=True, shim_tee=tee_config())
     e.apps_file.write_text(yaml.safe_dump(raw))
-    monkeypatch.setattr(node, "resources", lambda: ({"CPU": 8.0}, {"CPU": 8.0}))
-    with pytest.raises(ValueError, match="exceeds this TEE node's 8.0 CPUs"):
+    with pytest.raises(ValueError, match="exceeds this TEE node's 8 CPUs"):
         e.set_app({"app": app, "disabled": False}, "start")
     assert start.call_count == 1
 
@@ -1539,15 +1552,16 @@ def test_allocation_launched_before_launch_revisions_replays_its_original_reques
     s = reconcile.replica_specs(reconcile.load_apps(raw))["web-0"]
     book = shim.RuntimeBook(tmp_path / "book")
     first = book.bind(s, "launch")
-    assert shim.launch_request(first, ["2"])["environment"] == {"MODE": "serve", "NVIDIA_DRIVER_CAPABILITIES": "all"}
-    # An allocation recorded without a revision holds a revision 1 launch.
+    assert shim.launch_request(replace(first, gpus=["2"]))["environment"] == {"MODE": "serve", "NVIDIA_DRIVER_CAPABILITIES": "all"}
+    # An allocation recorded without a revision holds a revision 1 launch (and was bound
+    # before the record kept the replica and its request).
     record = shim.json.loads(book.path(s.name).read_text())
-    del record["launch_revision"]
+    del record["launch_revision"], record["replica"], record["request"]
     book.path(s.name).write_text(shim.json.dumps(record))
     replayed = book.bind(s, "heartbeat")
     assert replayed.execution == first.execution and replayed.launch_revision == 1
     # The shim replays only an identical request: the one launched before.
-    request = shim.launch_request(replayed, ["2"])
+    request = shim.launch_request(replace(replayed, gpus=["2"]))
     assert request["environment"] == {"MODE": "serve"}
     assert request["limits"] == {"cpu_millicores": 500, "memory_bytes": 134217728}
     # So does the spec a running actor was created with, which has no revision.
@@ -1559,22 +1573,22 @@ def test_allocation_launched_before_launch_revisions_replays_its_original_reques
 def test_cpu_count_is_at_least_one(tmp_path):
     bound = bound_spec(tmp_path, cpus=0.5, env={"THREADS": "{cpu_count}"})
     # A fraction of a CPU still gets one thread.
-    assert shim.launch_request(bound, [])["environment"] == {"THREADS": "1"}
-    assert shim.launch_request(replace(bound, app=replace(bound.app, cpus=4)), [])["environment"] == {"THREADS": "4"}
+    assert shim.launch_request(bound)["environment"] == {"THREADS": "1"}
+    assert shim.launch_request(replace(bound, app=replace(bound.app, cpus=4)))["environment"] == {"THREADS": "4"}
     # A revision 1 allocation replays exactly the request it was launched with.
-    assert shim.launch_request(replace(bound, launch_revision=1), [])["environment"] == {"THREADS": "0"}
+    assert shim.launch_request(replace(bound, launch_revision=1))["environment"] == {"THREADS": "0"}
 
 
 def test_gpu_apps_get_every_nvidia_driver_capability_unless_their_env_sets_one(tmp_path):
     raw = config(tmp_path)
     raw["apps"][0].update(gpus=1)
     bound = shim.RuntimeBook(tmp_path / "book").bind(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], "launch")
-    assert shim.launch_request(bound, ["3"])["environment"] == {"NVIDIA_DRIVER_CAPABILITIES": "all"}
+    assert shim.launch_request(replace(bound, gpus=["3"]))["environment"] == {"NVIDIA_DRIVER_CAPABILITIES": "all"}
     chosen = replace(bound, app=replace(bound.app, env={"NVIDIA_DRIVER_CAPABILITIES": "compute,utility"}))
-    assert shim.launch_request(chosen, ["3"])["environment"] == {"NVIDIA_DRIVER_CAPABILITIES": "compute,utility"}
+    assert shim.launch_request(replace(chosen, gpus=["3"]))["environment"] == {"NVIDIA_DRIVER_CAPABILITIES": "compute,utility"}
     # CPU apps and revision 1 launches have none; nor do packaged provers (see the first test).
-    assert shim.launch_request(replace(bound, app=replace(bound.app, gpus=0)), [])["environment"] == {}
-    assert shim.launch_request(replace(bound, launch_revision=1), ["3"])["environment"] == {}
+    assert shim.launch_request(replace(bound, app=replace(bound.app, gpus=0)))["environment"] == {}
+    assert shim.launch_request(replace(bound, launch_revision=1, gpus=["3"]))["environment"] == {}
 
 
 def test_image_check_and_pull_use_the_shims_docker(monkeypatch):
@@ -1620,20 +1634,20 @@ def test_only_a_first_launch_without_its_image_pulls(tmp_path, monkeypatch, no_d
     bound = bound_spec(tmp_path)
     present = Mock(return_value=False)
     monkeypatch.setattr(shim, "image_present", present)
-    # A restarted actor's replay finds its container: no image check and no
+    # A restarted node's replay finds its container: no image check and no
     # registry, so a registry outage after a reboot cannot block a resume.
     calls = start_actor(monkeypatch, bound, {"launch": [{"state": "stopped", "port": 18080}],
         "resume": [{"state": "ready", "port": 18080}]})
-    shim._ShimApp(bound)
+    started(bound)
     assert calls == [("launch", None), ("resume", None)] and no_docker == [] and not present.called
     # A first launch on a node without the image creates nothing, and the same
     # launch follows the pull.
     requests = []
     calls = start_actor(monkeypatch, bound, {"launch": [REFUSED, {"state": "ready", "port": 18080}]})
-    recorded = shim._ShimApp.call
-    monkeypatch.setattr(shim._ShimApp, "call", lambda self, command, timeout=None:
+    recorded = shim.ShimReplica.call
+    monkeypatch.setattr(shim.ShimReplica, "call", lambda self, command, timeout=None:
         requests.append(command) or recorded(self, command, timeout))
-    shim._ShimApp(bound)
+    started(bound)
     assert calls == [("launch", None), ("launch", None)] and requests[0] == requests[1]
     assert no_docker == [("web-0", "python:3.12-slim")]
     present.assert_called_once_with("python:3.12-slim")
@@ -1644,19 +1658,19 @@ def test_a_refused_launch_pulls_only_a_missing_image(tmp_path, monkeypatch, no_d
     calls = start_actor(monkeypatch, bound, {"launch": [REFUSED]})
     # The image is there, so the refusal has another cause: nothing is pulled.
     with pytest.raises(RuntimeError, match="shim did not launch web-0 .*rejected operation.*explicit cleanup"):
-        shim._ShimApp(bound)
+        started(bound)
     assert calls == [("launch", None)] and no_docker == []
     monkeypatch.setattr(shim, "image_present", lambda image: False)
     monkeypatch.setattr(shim, "pull_image", Mock(side_effect=RuntimeError("web-0: could not pull image python:3.12-slim: denied")))
     calls.clear()
     with pytest.raises(RuntimeError, match="^web-0: could not pull image python:3.12-slim: denied$"):
-        shim._ShimApp(bound)
+        started(bound)
     assert calls == [("launch", None)]
     # A launch the pull did not fix reports the shim's answer.
     monkeypatch.setattr(shim, "pull_image", Mock())
     calls.clear()
     with pytest.raises(RuntimeError, match="shim did not launch web-0 .*rejected operation"):
-        shim._ShimApp(bound)
+        started(bound)
     assert calls == [("launch", None), ("launch", None)]
     # Other drivers never pull.
     raw = config(tmp_path)
@@ -1666,34 +1680,37 @@ def test_a_refused_launch_pulls_only_a_missing_image(tmp_path, monkeypatch, no_d
     start_actor(monkeypatch, tee, {"launch": [REFUSED]})
     shim.pull_image.reset_mock()
     with pytest.raises(RuntimeError, match="shim did not launch web-0"):
-        shim._ShimApp(tee)
+        started(tee)
     shim.pull_image.assert_not_called()
 
 
 def test_the_readiness_wait_starts_after_the_pull_and_launch(tmp_path, monkeypatch):
     bound = bound_spec(tmp_path)
     start_actor(monkeypatch, bound, {"launch": [REFUSED, {"state": "ready", "port": 18080}], "inspect": [{"state": "ready"}]})
-    monkeypatch.setattr(shim._ShimApp, "application_ready", lambda self: False)
+    monkeypatch.setattr(shim.ShimReplica, "application_ready", lambda self: False)
     clock = [0.0]
-    monkeypatch.setattr(shim.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(shim.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(reconcile.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(reconcile.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
     monkeypatch.setattr(shim, "image_present", lambda image: False)
     monkeypatch.setattr(shim, "pull_image", lambda name, image: clock.__setitem__(0, clock[0] + 1800))
+    supervisor = reconcile.Supervisor()
+    replica = shim.ShimReplica(bound, shim.launch_request(bound), shim.capabilities(bound.cluster))
     with pytest.raises(RuntimeError, match="did not become healthy"):
-        shim._ShimApp(bound)
-    # The app's whole ready_timeout_s follows a half-hour pull.
-    assert bound.app.ready_timeout_s % 2 == 0 and clock[0] == 1800 + bound.app.ready_timeout_s
+        supervisor.start(replica, wait=bound.app.ready_timeout_s)
+    # The app's whole ready_timeout_s follows a half-hour pull, and the replica stays supervised.
+    assert bound.app.ready_timeout_s % 0.5 == 0 and clock[0] == 1800 + bound.app.ready_timeout_s
+    assert supervisor.names() == {"web-0"}
 
 
-def test_restarted_actor_resumes_its_exited_container(tmp_path, monkeypatch):
+def test_a_restarted_node_resumes_its_exited_container(tmp_path, monkeypatch):
     bound = bound_spec(tmp_path)
     calls = start_actor(monkeypatch, bound, {"launch": [{"state": "stopped", "port": 18080}],
         "resume": [{"state": "ready", "port": 18080}], "inspect": [{"state": "ready"}]})
-    actor = shim._ShimApp(bound)
+    actor = started(bound)
     # Resumed with the daemon's full budget, not a health probe's.
     assert calls == [("launch", None), ("resume", None)]
     assert actor.port == 18080 and actor.resumes == 1
-    assert actor.health()["ready"] is True
+    assert actor.probe().ready is True
     assert calls[-1] == ("inspect", None)
 
 
@@ -1703,7 +1720,7 @@ def test_exited_container_without_resume_support_needs_cleanup(tmp_path, monkeyp
     calls = start_actor(monkeypatch, bound, {"launch": [{"state": "stopped", "port": 18080}]}, resumable=resumable)
     with pytest.raises(RuntimeError, match="web-0 is not running: its container exited; only the persistent "
                        "shim with runtime-resume-v1 starts it again; explicit cleanup is required"):
-        shim._ShimApp(bound)
+        started(bound)
     assert calls == [("launch", None)]
 
 
@@ -1714,7 +1731,7 @@ def test_a_stop_or_delete_that_raced_the_restart_stays_final(tmp_path, monkeypat
     bound = bound_spec(tmp_path)
     calls = start_actor(monkeypatch, bound, {"launch": [{"state": "stopped", "port": 18080}], "resume": [resumed]})
     with pytest.raises(RuntimeError, match=f"web-0 is not running: .*{reason}; explicit cleanup is required"):
-        shim._ShimApp(bound)
+        started(bound)
     # Nothing is launched or started again once the shim refused.
     assert [operation for operation, _ in calls] == ["launch", "resume"]
 
@@ -1723,11 +1740,26 @@ def test_a_deleted_or_missing_container_is_never_replaced(tmp_path, monkeypatch)
     bound = bound_spec(tmp_path)
     calls = start_actor(monkeypatch, bound, {"launch": [RuntimeError("shim daemon unavailable or rejected operation")]})
     with pytest.raises(RuntimeError, match="shim did not launch web-0 .*rejected operation.*stopped or deleted.*explicit cleanup"):
-        shim._ShimApp(bound)
+        started(bound)
     calls = start_actor(monkeypatch, bound, {"launch": [{"state": "failed", "port": 18080}]})
     with pytest.raises(RuntimeError, match="its container is missing or failed; explicit cleanup is required"):
-        shim._ShimApp(bound)
+        started(bound)
     assert calls == [("launch", None)]
+
+
+def test_a_launch_the_shim_refuses_as_another_request_adopts_the_running_execution(tmp_path, monkeypatch):
+    # A record from before the node ledger replays a request formed again; the shim
+    # refuses it as not this allocation's, and the replica adopts what runs.
+    bound = bound_spec(tmp_path)
+    calls = start_actor(monkeypatch, bound, {"launch": [shim.ShimRejected(shim.OWNERSHIP_REFUSAL)],
+                                             "inspect": [{"state": "ready", "port": 18080}]})
+    actor = started(bound)
+    assert [operation for operation, _ in calls] == ["launch", "inspect"] and actor.port == 18080
+    # Any other refusal stays one.
+    calls = start_actor(monkeypatch, bound, {"launch": [shim.ShimRejected("image is not allowed")]})
+    with pytest.raises(shim.ShimRejected, match="image is not allowed"):
+        started(bound)
+    assert [operation for operation, _ in calls] == ["launch"]
 
 
 def test_log_follower_streams_docker_into_the_node_log_and_resumes_after_its_cursor(tmp_path, docker_api):
@@ -1772,6 +1804,29 @@ def test_docker_log_timestamps():
     assert shim._stamp_ns(b"2026-11-23T11:30:00.5+01:30") == base + 500_000_000
     assert shim._stamp_ns(b"2026-11-23T08:00:00-02:00") == base
     assert shim._stamp_ns(b"not a stamp") is None
+
+
+def test_a_node_log_rotates_at_its_size_and_keeps_its_files(tmp_path, docker_api, monkeypatch):
+    monkeypatch.setattr(shim, "NODE_LOG_BYTES", 10)
+    container = "trusted-shim-" + "c" * 64
+    lines = [b"2026-11-23T10:00:0%dZ line %d\n" % (i, i) for i in range(1, 5)]
+    socket_path, _ = docker_api([(200, MULTIPLEXED, b"".join(frame(1, line) for line in lines))])
+    path = tmp_path / "web-0.node.log"
+    assert FOLLOW(shim.LogFollower(container, str(path), socket_path)) is True
+    # Each 7-byte line passes 10 bytes with the next; at most NODE_LOG_FILES files stay.
+    assert path.read_bytes() == b""
+    assert (tmp_path / "web-0.node.log.1").read_bytes() == b"line 3\nline 4\n"
+    assert (tmp_path / "web-0.node.log.2").read_bytes() == b"line 1\nline 2\n"
+    assert not (tmp_path / "web-0.node.log.3").exists()
+
+
+def test_rotation_drops_the_oldest_file(tmp_path):
+    path = tmp_path / "app.node.log"
+    for text in ("a", "b", "c", "d"):
+        path.write_text(text)
+        shim.rotate(str(path))
+    assert not path.exists() and not (tmp_path / "app.node.log.3").exists()
+    assert ((tmp_path / "app.node.log.1").read_text(), (tmp_path / "app.node.log.2").read_text()) == ("d", "c")
 
 
 def test_follower_failures_stay_in_the_bridge_log_and_back_off(tmp_path, docker_api, monkeypatch, caplog):
@@ -1826,34 +1881,34 @@ def test_one_log_follower_at_a_time(tmp_path, monkeypatch, caplog):
     assert caplog.text.count("could not follow the logs of trusted-shim-") == 1
 
 
-def test_actor_follows_its_container_into_the_node_log(tmp_path, monkeypatch):
+def test_a_replica_follows_its_container_into_the_node_log(tmp_path, monkeypatch):
     bound = bound_spec(tmp_path)
     container = "trusted-shim-" + "d" * 64
     start_actor(monkeypatch, bound, {"launch": [{"state": "ready", "port": 18080, "runtime_id": container}],
         "inspect": [{"state": "ready", "runtime_id": container}]})
     ensure = Mock()
     monkeypatch.setattr(shim.LogFollower, "ensure", ensure)
-    actor = shim._ShimApp(bound)
+    actor = started(bound)
     # Where `fleetctl app logs` reads a replica's log.
     assert (actor.logs.container, actor.logs.path) == (container, str(tmp_path / "logs" / "web-0.node.log"))
-    assert ensure.call_count == 1
-    # Each ready probe follows again a container that was resumed.
-    assert actor.health()["ready"] is True and ensure.call_count == 2
+    # Each ready probe follows it, again once it was resumed.
+    assert actor.probe().ready is True and ensure.call_count == 1
+    assert actor.probe().ready is True and ensure.call_count == 2
     actor.call = Mock(return_value={"state": "stopped"})
     actor.resumable = False
-    assert actor.health()["ready"] is False and ensure.call_count == 2
+    assert actor.probe().ready is False and ensure.call_count == 2
 
 
 def test_a_follower_that_cannot_start_leaves_health_alone(tmp_path):
     container = "trusted-shim-" + "d" * 64
-    actor = object.__new__(shim._ShimApp)
-    actor.spec, actor.port, actor.gpus, actor.network = bound_spec(tmp_path), 18080, [], None
+    actor = shim.ShimReplica(bound_spec(tmp_path), {}, [])
+    actor.port = 18080
     actor.call = Mock(return_value={"state": "ready"})
     actor.start_network = Mock()
     actor.application_ready = Mock(return_value=True)
     actor.logs = shim.LogFollower(container, str(tmp_path / "web-0.node.log"))
     actor.logs.thread = Mock(is_alive=Mock(side_effect=RuntimeError("can't start new thread")))
-    assert actor.health()["ready"] is True
+    assert actor.probe().ready is True
 
 
 @pytest.mark.parametrize("status", [{"state": "ready", "port": 18080},
@@ -1861,7 +1916,7 @@ def test_a_follower_that_cannot_start_leaves_health_alone(tmp_path):
 def test_no_follower_without_the_shims_own_container_name(tmp_path, monkeypatch, status):
     bound = bound_spec(tmp_path)
     start_actor(monkeypatch, bound, {"launch": [status]})
-    assert shim._ShimApp(bound).logs is None
+    assert started(bound).logs is None
 
 
 def test_extensions_require_native_allocation_and_preserve_opaque_payloads(tmp_path):
@@ -1901,19 +1956,21 @@ def test_an_optional_volume_template_is_dropped_but_a_required_one_is_refused(tm
     raw["apps"][0].update(container_port=8080, volumes=["{scheduler_ca_file}:ro", "/srv/data"],
         env={"FLEET_SCHEDULER_CA_FILE": "{scheduler_ca_file}"})
     bound = shim.RuntimeBook(tmp_path / "book").bind(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], "cmd")
-    volumes = shim.launch_request(bound, [])["driver_options"]["volumes"]
+    volumes = shim.launch_request(bound)["driver_options"]["volumes"]
     assert volumes == ["/srv/data:/srv/data"] and not any(v.startswith(":") for v in volumes)
     # A different template that expands to nothing is a misconfiguration, refused at once
     # rather than starting the prover without the token it needs.
     other = config(tmp_path)
     other["apps"][0].update(container_port=8080, volumes=["{cluster_token_file}:ro"])
-    bound2 = shim.RuntimeBook(tmp_path / "book2").bind(reconcile.replica_specs(reconcile.load_apps(other))["web-0"], "cmd")
+    book2 = shim.RuntimeBook(tmp_path / "book2")
     with pytest.raises(ValueError, match="empty source path"):
-        shim.launch_request(bound2, [])
+        book2.bind(reconcile.replica_specs(reconcile.load_apps(other))["web-0"], "cmd")
+    # The bind forms the request first: nothing is allocated for it.
+    assert book2.read("web-0") is None
     # With the CA set, it mounts as before.
     raw["scheduler_ca_file"] = "/etc/zkm-fleet/ca.pem"
     bound3 = shim.RuntimeBook(tmp_path / "book3").bind(reconcile.replica_specs(reconcile.load_apps(raw))["web-0"], "cmd")
-    assert "/etc/zkm-fleet/ca.pem:/etc/zkm-fleet/ca.pem:ro" in shim.launch_request(bound3, [])["driver_options"]["volumes"]
+    assert "/etc/zkm-fleet/ca.pem:/etc/zkm-fleet/ca.pem:ro" in shim.launch_request(bound3)["driver_options"]["volumes"]
 
 
 def test_a_shim_executable_refusal_keeps_its_output_in_the_node_log(tmp_path, monkeypatch, caplog):
@@ -1977,17 +2034,23 @@ def test_old_feature_does_not_satisfy_a_versioned_extension(tmp_path, monkeypatc
 
 
 def test_a_permanently_refused_launch_reports_fatal_without_crash_looping(tmp_path, monkeypatch):
-    # The shim refuses the launch as a bad request (an invalid contract). The actor must not
-    # raise (Ray would crash-restart it forever), but stay alive reporting the reason via health.
+    # The shim refuses the launch as a bad request (an invalid contract). The replica stays
+    # supervised, reporting the reason, and its launch is never tried again.
     s = spec(tmp_path); bound = shim.RuntimeBook(tmp_path / "book").bind(s, "launch")
-    monkeypatch.setattr(shim, "capabilities", lambda _: list(shim.required_capabilities(bound)))
-    monkeypatch.setattr(shim, "invoke", Mock(side_effect=shim.ShimRejected("invalid runtime or trust contract")))
-    actor = shim._ShimApp(bound)
+    invoke = Mock(side_effect=shim.ShimRejected("invalid runtime or trust contract"))
+    monkeypatch.setattr(shim, "invoke", invoke)
+    actor = shim.ShimReplica(bound, shim.launch_request(bound), list(shim.required_capabilities(bound)))
+    health = actor.step()
     assert actor.fatal and "invalid runtime or trust contract" in actor.fatal
-    from fleet_bridge.model import ReplicaHealth
-    health = ReplicaHealth.load(actor.health())
     assert health.fatal == actor.fatal and health.ready is False
-    # A transient failure still raises (Ray restarts it): only a definitive refusal is fatal.
+    assert actor.step().fatal == actor.fatal and invoke.call_count == 1
+    # A start returns at once with it.
+    other = shim.ShimReplica(bound, shim.launch_request(bound), list(shim.required_capabilities(bound)))
+    assert reconcile.Supervisor().start(other, wait=600).fatal
+    # A transient failure is the health's error, tried again at the next step.
     monkeypatch.setattr(shim, "invoke", Mock(side_effect=RuntimeError("shim daemon unavailable")))
-    with pytest.raises(RuntimeError):
-        shim._ShimApp(shim.RuntimeBook(tmp_path / "book2").bind(s, "launch"))
+    transient = shim.ShimReplica(bound, shim.launch_request(bound), list(shim.required_capabilities(bound)))
+    health = transient.step()
+    assert health.fatal is None and "shim daemon unavailable" in health.error and not transient.launched
+    transient.step()
+    assert shim.invoke.call_count == 2

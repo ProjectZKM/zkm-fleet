@@ -31,7 +31,7 @@ def test_a_job_being_preempted_takes_only_the_preemptions_writes_and_a_cancel(tm
     os.makedirs(job.path)
     JobStatus(id="train-1", state=JobState.RUNNING, submitted_at=time.time(), gpus_requested=1, cpus=1).write(job.status_path)
     assert job.update(state=JobState.PREEMPTED).state is JobState.PREEMPTED
-    assert job.update(state=JobState.RETRYING).state is JobState.PREEMPTED, "the stopped actor's late report is dropped"
+    assert job.update(state=JobState.RETRYING).state is JobState.PREEMPTED, "the stopped runner's late report is dropped"
     assert job.update(state=JobState.FAILED, error="x").state is JobState.PREEMPTED
     assert job.update(force=True, state=JobState.QUEUED, preemptions=1).state is JobState.QUEUED
     job.update(state=JobState.PREEMPTED)
@@ -46,11 +46,11 @@ def test_preempted_execution_waits_for_control_plane_admission(tmp_path, monkeyp
     os.makedirs(job.out)
     spec(namespace="n", id=job.id, out=job.out).write(job.spec_path)
     JobStatus(id=job.id, state=JobState.RUNNING, submitted_at=1, started_at=1, gpus_requested=1, cpus=1).write(job.status_path)
-    monkeypatch.setattr(jobs, "_alive", lambda _: True)
-    monkeypatch.setattr(jobs, "_end_actors", lambda *args: None)
+    monkeypatch.setattr(jobs, "_going", lambda _: True)
+    monkeypatch.setattr(jobs, "_end_runner", lambda _: None)
     monkeypatch.setattr(jobs, "confirm_cleanup", lambda _: True)
     launch = Mock()
-    monkeypatch.setattr(jobs, "launch", launch)
+    monkeypatch.setattr(jobs.runners, "start", launch)
     result = jobs.preempt(str(tmp_path), job.id, "control-plane preemption")
     assert result.state is JobState.PREEMPTED and result.preempt_requeue
     jobs.requeue_job(str(tmp_path), job.id)

@@ -1,9 +1,10 @@
-"""Local batch execution, container cleanup and replay-safe Ray actors.
+"""Local batch execution and container cleanup.
 
 The Rust control plane admits jobs, resolves dependencies and owns resource policy.
 This module executes commands already authorized by fleet-node: each job's container
-runs to completion through the shim's Docker driver. Inputs and outputs belong to the
-workload owner's storage; no submission or file-upload CLI lives here.
+runs to completion through the shim's Docker driver, watched by a runner thread of
+the bridge. Inputs and outputs belong to the workload owner's storage; no submission
+or file-upload CLI lives here.
 """
 
 from __future__ import annotations
@@ -19,18 +20,13 @@ import time
 from dataclasses import replace
 from typing import Any
 
-
-import ray
 import yaml
-from ray.util.placement_group import placement_group, remove_placement_group
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from . import shim
-from .rayapi import alive_nodes, node_ip
-from .model import (JobAttempt, ResourceRequest, GpuMemoryState, FailureCause, GpuProcess,
-                    TaskPlacement, Batches, ControlPlaneConfig, JobSpec, JobState, JobStatus, merge)
+from .ledger import Need
+from .model import (JobAttempt, GpuMemoryState, FailureCause, GpuProcess,
+                    Batches, ControlPlaneConfig, JobSpec, JobState, JobStatus, merge)
 
-NAMESPACE = "zkm-fleet"
 GPU_OOM = re.compile(r"CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|cudaErrorMemoryAllocation"
                      r"|CUDA error: out of memory", re.I)
 SPEC_FILE, STATUS_FILE, OUT_DIR, METRICS_FILE = "spec.json", "status.json", "out", "metrics.jsonl"
@@ -159,20 +155,9 @@ class JobDirectory:
             return None
 
 
-# App reconciliation leaves batch job actors alone.
-JOB_ACTOR_PREFIX = "job-"
-
-
-def is_job_actor(name: str) -> bool:
-    return name.startswith(JOB_ACTOR_PREFIX)
-
-
-def actor_name(job_id: str, rank: int = 0) -> str:
-    return f"{JOB_ACTOR_PREFIX}{job_id}" + (f"-r{rank}" if rank else "")
-
-
-def pg_name(job_id: str) -> str:
-    return f"pg-job-{job_id}"
+def holder(job_id: str) -> str:
+    """The job's name in the node ledger."""
+    return f"job:{job_id}"
 
 
 def job_network(spec: JobSpec) -> str:
@@ -194,24 +179,20 @@ def missing_mounts(spec: JobSpec) -> list[str]:
     return [m.path for m in spec.mounts if not os.path.exists(m.path)]
 
 
-# ── the actors ───────────────────────────────────────────────────────────────
+# ── the runners ──────────────────────────────────────────────────────────────
 
 class _Rank:
-    """The cards Ray granted to one local batch container, which runs to completion
-    through the shim: its command, environment, mounts, cards and grace."""
+    """The cards the node ledger holds for one local batch container, which runs to
+    completion through the shim: its command, environment, mounts, cards and grace."""
 
-    def __init__(self, spec: JobSpec, job_dir: str, cluster: ControlPlaneConfig) -> None:
+    def __init__(self, spec: JobSpec, job_dir: str, cluster: ControlPlaneConfig, gpus: list[str]) -> None:
         self.spec = spec
-        self.gpus: list[str] = [str(int(g)) for g in ray.get_gpu_ids()]
+        self.gpus = gpus
         self.name = ""  # the container, as the shim names it once launched
         self.log_path = spec.log_path
         self.log: io.BufferedWriter | None = None
         self.offset = 0
         self.run, self.cluster = shim.JobRun(job_dir), cluster
-
-    def info(self) -> TaskPlacement:
-        return TaskPlacement(rank=0, machine=socket.gethostname(), node_ip=node_ip(),
-                        gpus=self.gpus, container=self.name)
 
     def check(self, need: int | None) -> str | None:
         """Why this machine cannot run the job at all (None when it can)."""
@@ -241,9 +222,12 @@ class _Rank:
             error = self.create(attempt)
             if error:
                 return error
+        self.open_log()
+        return None
+
+    def open_log(self) -> None:
         self.offset = os.path.getsize(self.log_path) if os.path.exists(self.log_path) else 0
         self.log = open(self.log_path, "ab")
-        return None
 
     def create(self, attempt: int) -> str | None:
         """Launches the attempt's container; returns the error, or None."""
@@ -268,6 +252,7 @@ class _Rank:
 
     def wait(self) -> JobAttempt:
         """Copies the container's output to the job's log until it ends and says how it ended."""
+        assert self.log is not None
         try:
             exit_status = self.run.wait(self.log)
         finally:
@@ -298,18 +283,25 @@ class _Rank:
         self.run.remove(self.spec.policy.stop_timeout_s + 60)
 
 
-class _JobActor:
-    """Execute one finite job on this machine, including its retry budgets."""
+class JobRunner:
+    """Executes one finite job on this machine, including its retry budgets, in a thread
+    of the bridge. The job's container runs in the shim: the runner starts each attempt,
+    copies its output and decides what follows. A runner started for a job whose
+    attempt is running (`adopt`: the bridge restarted) waits for that attempt first."""
 
-    def __init__(self, spec: JobSpec, job_dir: str, cluster: ControlPlaneConfig) -> None:
+    def __init__(self, spec: JobSpec, job_dir: str, cluster: ControlPlaneConfig, gpus: list[str], *,
+                 adopt: bool = False) -> None:
         self.spec = spec
         self.dir = JobDirectory(os.path.dirname(job_dir), os.path.basename(job_dir))
-        # `cluster` carries this node's shim settings.
-        self.local = _Rank(spec, job_dir, cluster)
-        self.gpus = self.local.gpus
-        info = self.local.info()
-        self.dir.update(machine=info.machine, node_ip=info.node_ip, launch_pending=False)
-        threading.Thread(target=self._run, daemon=True).start()
+        self.local = _Rank(spec, job_dir, cluster, gpus)
+        self.gpus = gpus
+        self.adopting = adopt
+        self.thread = threading.Thread(target=self._run, name=f"job-{spec.id}", daemon=True)
+
+    def start(self) -> None:
+        if not self.adopting:
+            self.dir.update(machine=socket.gethostname(), launch_pending=False)
+        self.thread.start()
 
     def _wait_vram(self, need: int | None) -> bool:
         deadline = time.time() + self.spec.vram_wait_s
@@ -333,32 +325,49 @@ class _JobActor:
             return JobAttempt(exit_code=None, cause=FailureCause.DOCKER_RUN, error=error)
         self.dir.update(state=JobState.RUNNING, gpus=self.gpus, container=self.local.name, attempt=attempt,
                         started_at=time.time(), detail=None)
+        return self._watch()
+
+    def _watch(self) -> JobAttempt:
         try:
             return self.local.wait()
         except Exception as error:
             self.local.kill()
             return JobAttempt(exit_code=None, cause=FailureCause.RANK_LOST, error=repr(error)[:300])
 
+    def _adopted(self) -> JobAttempt | None:
+        """How the attempt the bridge restarted during ended, waiting for it if it runs;
+        None when no attempt's container is left."""
+        record = self.local.run.record()
+        if record is None or record.cleaned:
+            return None
+        self.local.name = self.dir.status().container or ""
+        self.local.open_log()
+        return self._watch()
+
     def _run(self) -> None:
-        code: int | None = None
         try:
             if self.dir.status().state.terminal or self.dir.state() is JobState.PREEMPTED:
                 return
             need = self.spec.need_mib
-            problem = self.local.check(need)
-            if problem:
-                self.dir.update(state=JobState.FAILED, gpus=self.gpus, finished_at=time.time(), error=problem)
-                return
             # a job queued again after a preemption goes on from its record: FLEET_ATTEMPT
             # counts on, and the budgets are what its earlier attempts left
             attempts: list[JobAttempt] = list(self.dir.status().attempts)
             attempt = len(attempts)
+            adopted = self._adopted() if self.adopting else None
+            if adopted is None:
+                problem = self.local.check(need)
+                if problem:
+                    self.dir.update(state=JobState.FAILED, gpus=self.gpus, finished_at=time.time(), error=problem)
+                    return
             retries, oom_restarts = budgets(self.spec, attempts)
             while True:
-                attempt += 1
-                if not self._wait_vram(need):
-                    return
-                result = self._attempt(attempt)
+                if adopted is not None:
+                    attempt, result, adopted = max(attempt + 1, self.dir.status().attempt or 0), adopted, None
+                else:
+                    attempt += 1
+                    if not self._wait_vram(need):
+                        return
+                    result = self._attempt(attempt)
                 attempts.append(result)
                 code = result.exit_code
                 if result.ok:
@@ -382,12 +391,44 @@ class _JobActor:
         finally:
             try:
                 self.local.kill()
-                remove_placement_group(ray.util.get_placement_group(pg_name(self.spec.id)))
             finally:
-                os._exit(0 if code == 0 else 1)
+                runners.ended(self.spec.id, self)
 
 
-JobActor = ray.remote(_JobActor)
+class Runners:
+    """The job runners of this bridge, by job id."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.running: dict[str, JobRunner] = {}
+
+    def start(self, runner: JobRunner) -> None:
+        """Starts `runner` unless its job has one: a replayed launch starts nothing."""
+        with self.lock:
+            if runner.spec.id in self.running:
+                return
+            self.running[runner.spec.id] = runner
+        runner.start()
+
+    def going(self, job_id: str) -> bool:
+        with self.lock:
+            return job_id in self.running
+
+    def ended(self, job_id: str, runner: JobRunner) -> None:
+        with self.lock:
+            if self.running.get(job_id) is runner:
+                del self.running[job_id]
+
+    def join(self, job_id: str, timeout: float) -> bool:
+        """Waits up to `timeout` seconds for the job's runner to end; whether it has."""
+        with self.lock:
+            runner = self.running.get(job_id)
+        if runner is not None and runner.thread.is_alive():
+            runner.thread.join(timeout)
+        return not self.going(job_id)
+
+
+runners = Runners()
 
 
 def budgets(spec: JobSpec, attempts: list[JobAttempt]) -> tuple[int, int]:
@@ -404,50 +445,11 @@ def budgets(spec: JobSpec, attempts: list[JobAttempt]) -> tuple[int, int]:
     return retries, oom_restarts
 
 
-def bundle(spec: JobSpec) -> ResourceRequest:
-    """CPU/GPU units already assigned to this execution machine."""
-    return ResourceRequest(cpu=float(max(spec.cpus, 1)), gpu=float(spec.gpus))
-
-
-def job_placement(spec: JobSpec) -> Any:
-    """Stable local placement identity lets a launch intent survive an agent crash."""
+def need(spec: JobSpec) -> Need:
+    """What the node ledger holds for a job: at least one CPU, and its GPUs."""
     if spec.nodes != 1:
         raise ValueError("batch execution requires exactly one machine")
-    try:
-        return ray.util.get_placement_group(pg_name(spec.id))
-    except ValueError:
-        return placement_group([bundle(spec).to_ray()], strategy="STRICT_PACK",
-                               name=pg_name(spec.id), lifetime="detached")
-
-
-def discard_placement(job_id: str) -> None:
-    try:
-        remove_placement_group(ray.util.get_placement_group(pg_name(job_id)))
-    except ValueError:
-        pass
-
-
-def prepare_launch(spec: JobSpec) -> bool:
-    """Claim actual capacity first; a blocked run must not occupy namespace units."""
-    pg = job_placement(spec)
-    ready, _ = ray.wait([pg.ready()], timeout=0.05)
-    if ready:
-        return True
-    discard_placement(spec.id)
-    return False
-
-
-def launch(spec: JobSpec, job_dir: str, cluster: ControlPlaneConfig) -> None:
-    """Starts the job's actor; its container runs through the shim that `cluster`,
-    this node's shim settings, names."""
-    b = bundle(spec)
-    pg = job_placement(spec)
-    JobActor.options(
-        name=actor_name(spec.id), namespace=NAMESPACE, lifetime="detached", num_cpus=b.cpu, num_gpus=b.gpu,
-        get_if_exists=True,
-        max_restarts=0, max_task_retries=0,
-        scheduling_strategy=PlacementGroupSchedulingStrategy(placement_group=pg, placement_group_bundle_index=0),
-    ).remote(spec, job_dir, cluster)
+    return Need(cpus=float(max(spec.cpus, 1)), gpus=int(spec.gpus))
 
 
 # ── submit ───────────────────────────────────────────────────────────────────
@@ -462,46 +464,16 @@ def _inside(path: str, roots: list[str]) -> bool:
     return any(path == r.rstrip("/") or path.startswith(r.rstrip("/") + "/") for r in roots)
 
 
-def _machine_resource(machine: str) -> str:
-    """Ray's per-node resource for a machine given by host name or IP."""
-    for n in alive_nodes():
-        if machine in (n.get("NodeManagerHostname"), n.get("NodeManagerAddress")):
-            return f"node:{n['NodeManagerAddress']}"
-    alive = [f"{n.get('NodeManagerHostname')} ({n.get('NodeManagerAddress')})" for n in alive_nodes()]
-    raise SystemExit(f"--machine {machine}: no live Ray node of that name or address (have: {', '.join(alive)})")
-
-
 # ── other actions ────────────────────────────────────────────────────────────
 
-def _alive(name: str) -> bool:
-    """Whether the actor exists. Without a connection to the cluster nobody can tell:
-    then it counts as alive (a job is not called lost for that), and get_actor is not
-    asked, which would start a Ray instance of its own on this machine."""
-    if not ray.is_initialized():
-        return True
-    try:
-        ray.get_actor(name, namespace=NAMESPACE)
-        return True
-    except ValueError:
-        return False
-
-
 def _going(job_id: str) -> bool:
-    return _alive(actor_name(job_id))
+    """Whether a runner of this bridge watches the job."""
+    return runners.going(job_id)
 
 
 def execution_stopped(job: JobDirectory) -> bool:
-    """Actor disappearance alone is not proof that the job's container stopped: the shim says."""
-    st = job.status()
-    if _going(job.id) or any(_alive(actor_name(job.id, i)) for i in range(1, st.nodes)):
-        return False
-    if not shim.JobRun(job.path).gone():
-        return False
-    try:
-        discard_placement(job.id)
-    except Exception:
-        return False
-    return True
+    """A runner's end alone is not proof that the job's container stopped: the shim says."""
+    return not _going(job.id) and shim.JobRun(job.path).gone()
 
 
 def confirm_cleanup(job: JobDirectory) -> bool:
@@ -512,7 +484,7 @@ def confirm_cleanup(job: JobDirectory) -> bool:
 
 
 def _state(job_id: str, st: JobStatus) -> JobState:
-    """The state as it is: a job that has not ended but has no actor any more is lost
+    """The state as it is: a job that has not ended but has no runner any more is lost
     (one being preempted has none for a moment, between its stop and its requeue)."""
     if (st.state.terminal or st.launch_pending or st.state in (JobState.PREEMPTED, JobState.WAITING_QUOTA)
             or (st.state is JobState.WAITING_DEPENDENCY and st.namespace is not None)):
@@ -525,28 +497,17 @@ def cancel(jobs_dir: str, job_id: str) -> JobStatus:
     st = job.update(state=JobState.CANCELLED, finished_at=time.time())
     if st.state is not JobState.CANCELLED:
         raise Conflict(f"{job_id} already {st.state.value}: nothing to cancel")
-    if st.node_ip or st.container or st.ranks:  # location is written before container creation
+    if st.machine or st.node_ip or st.container or st.ranks:  # location is written before container creation
         shim.JobRun(job.path).stop(job.spec().policy.stop_timeout_s)
-    _end_actors(job_id, st.nodes)
+    _end_runner(job_id)
     shim.JobRun(job.path).remove()
-    try:
-        remove_placement_group(ray.util.get_placement_group(pg_name(job_id)))
-    except Exception:
-        pass
     return st
 
 
-def _end_actors(job_id: str, nodes: int) -> None:
-    names = [actor_name(job_id)] + [actor_name(job_id, i) for i in range(1, nodes)]
-    for name in names:
-        try:
-            ray.kill(ray.get_actor(name, namespace=NAMESPACE), no_restart=True)
-        except ValueError:
-            pass
-    # the names are free once the kills land (a job queued again reuses them)
-    deadline = time.time() + 30
-    while any(_alive(n) for n in names) and time.time() < deadline:
-        time.sleep(0.5)
+def _end_runner(job_id: str) -> None:
+    """Waits for the job's runner to see that its job stopped; it ends with its
+    container. A job queued again starts a runner of its own."""
+    runners.join(job_id, 30)
 
 
 # ── preemption ───────────────────────────────────────────────────────────────
@@ -566,7 +527,7 @@ def preempt(jobs_dir: str, job_id: str, reason: str) -> JobStatus:
     """Execute an admitted preemption; retain resources until cleanup is confirmed."""
     job = JobDirectory(jobs_dir, job_id)
     spec, before = job.spec(), job.status()
-    if before.state not in PREEMPTIBLE or not _alive(actor_name(job_id)):
+    if before.state not in PREEMPTIBLE or not _going(job_id):
         raise Conflict(f"{job_id} is {_state(job_id, before).value}: it holds no card to preempt")
     attempts = list(before.attempts)
     if before.state is JobState.RUNNING:
@@ -577,7 +538,7 @@ def preempt(jobs_dir: str, job_id: str, reason: str) -> JobStatus:
         raise Conflict(f"{job_id} is {st.state.value}: nothing to preempt")
     if before.state is JobState.RUNNING:
         shim.JobRun(job.path).stop(spec.policy.stop_timeout_s)
-    _end_actors(job_id, st.nodes)
+    _end_runner(job_id)
     if not confirm_cleanup(job):
         return job.update(force=True, detail=f"preempted ({reason}): waiting for confirmed container cleanup")
     return job.status()

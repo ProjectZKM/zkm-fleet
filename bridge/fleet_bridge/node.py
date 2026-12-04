@@ -1,10 +1,14 @@
-"""Execution adapter for one machine's local Ray. Stdio carries typed commands
-and metadata to fleet-node; the adapter has no HTTP API or user tokens.
+"""Execution adapter for one machine. Stdio carries typed commands and metadata to
+fleet-node; the adapter has no HTTP API or user tokens. Every workload runs through
+the shim: the node ledger holds its resources, and the supervisor and job runners in
+this process watch it.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import functools
+import glob
 import json
 import logging
 import os
@@ -14,15 +18,17 @@ import socket
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-import ray
 import yaml
 
 from . import reconcile, jobs, shim
-from .model import AppSpec, Batch, JobSpec, JobState, JobStatus, Mount, RuntimeInstance
-from .rayapi import alive_nodes, resources
+from .ledger import Capacity, Claim, Ledger, Need, NoRoom
+from .members import FULL_LISTING_S, Member, Members, changed, launch_spec
+from .model import (AppReplicaSpec, AppSpec, AppsConfig, Batch, JobSpec, JobState, JobStatus, MemberShape, Mount,
+                    RuntimeInstance)
 
 log = logging.getLogger(__name__)
 
@@ -238,8 +244,13 @@ def _holds(outer: str, inner: str) -> bool:
     return os.path.commonpath([outer, inner]) == outer
 
 
+def app_holder(name: str) -> str:
+    """A replica's or member's run in the node ledger, by its replica name."""
+    return f"member:{name}" if "@" in name else f"app:{name}"
+
+
 class NodeExecutor:
-    def __init__(self, apps: str, batches: str, jobs_dir: str) -> None:
+    def __init__(self, apps: str, batches: str, jobs_dir: str, *, capacity: Capacity | None = None) -> None:
         self.apps_file, self.batches, self.jobs_dir = Path(apps), batches, Path(jobs_dir)
         self.journal = self.jobs_dir / ".node" / "commands"
         self.journal.mkdir(parents=True, exist_ok=True)
@@ -249,12 +260,21 @@ class NodeExecutor:
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
         self.apps_lock = threading.Lock()
         self.runtimes = shim.RuntimeBook(self.jobs_dir / ".node" / "runtimes")
+        cluster = self.config().cluster
+        self.ledger = Ledger(self.jobs_dir / ".node" / "claims", capacity or Capacity.detect(cluster))
+        self.supervisor = reconcile.Supervisor()
+        self.members = Members(self.jobs_dir / ".node" / "members")
         # Job directories with nothing left to report, by the modification time each had then.
         self.settled: dict[str, int] = {}
         # Set when a command finishes, so its result is reported without waiting.
         self.finished = threading.Event()
-        # Replicas being started: not ready, and busy until they are.
+        # When the report last listed every member: never yet in this session.
+        self.members_listed = 0.0
+        # Replicas admitted and being started: started, though the supervisor may not hold them yet.
         self.starting: set[str] = set()
+
+    def config(self) -> AppsConfig:
+        return reconcile.load_apps(yaml.safe_load(self.apps_file.read_text()) or {}, validate_launch=False)
 
     def resource_lock(self, key: str) -> threading.Lock:
         with self.lock:
@@ -264,7 +284,7 @@ class NodeExecutor:
         # There is only one execution machine: this node's shim holds the job's run.
         if jobs._going(job.id) or not job_gone(self.jobs_dir, job.id):
             return False
-        jobs.discard_placement(job.id)
+        self.ledger.release(jobs.holder(job.id))
         return True
 
     def receive(self, command: dict[str, Any]) -> None:
@@ -286,7 +306,9 @@ class NodeExecutor:
 
     def execute(self, command: dict[str, Any]) -> None:
         params = command["parameters"]
-        key = params.get("id") or (params.get("app") or params.get("entry") or params.get("batch") or {}).get("name") or command["id"]
+        member = params.get("member") or {}
+        key = (params.get("id") or (params.get("app") or params.get("entry") or params.get("batch") or {}).get("name")
+               or (f"{member.get('app')}@{member.get('key')}" if member else None) or command["id"])
         result: Any = {"cleaned": False}
         error = None
         try:
@@ -307,6 +329,8 @@ class NodeExecutor:
                         result, then = self.app(params)
                     # Deleting files can take long; other app changes needn't wait for it.
                     result.update(then())
+                elif operation == 8:
+                    result = self.set_member(params, command["id"])
                 else:
                     raise ValueError("unsupported node operation")
         except BaseException as e:
@@ -328,8 +352,6 @@ class NodeExecutor:
             self.finished.set()
 
     def launch(self, p: dict[str, Any]) -> dict[str, Any]:
-        if len(alive_nodes()) != 1:
-            raise ValueError("Ray must contain only this machine")
         ident, lease = p["id"], p["lease"]
         if not ident or "/" in ident or ".." in ident or not lease or "/" in lease:
             raise ValueError("invalid execution id")
@@ -391,16 +413,18 @@ class NodeExecutor:
             JobStatus(id=ident, state=JobState.QUEUED, namespace=p["namespace"], tag=p.get("tag"), priority=policy.priority,
                 submitted_at=p["submitted_at"], gpus_requested=spec.gpus, cpus=spec.cpus, launch_pending=True).write(job.status_path)
         write_json(lease_file, {"lease": lease})
-        if not jobs.prepare_launch(spec):
-            job.update(state=JobState.FAILED, launch_pending=False, finished_at=time.time(), error="local capacity changed")
-            raise ValueError("local Ray capacity changed before launch")
-        # Stable Ray actor name + get_if_exists makes heartbeat replay safe.
         try:
-            jobs.launch(spec, job.path, cluster)
+            claim = self.ledger.claim(jobs.holder(ident), jobs.need(spec))
+        except (ValueError, NoRoom) as error:
+            job.update(state=JobState.FAILED, launch_pending=False, finished_at=time.time(), error=f"local capacity changed: {error}")
+            raise
+        # One runner per job: a replayed launch starts nothing.
+        try:
+            jobs.runners.start(jobs.JobRunner(spec, job.path, cluster, claim.gpus))
         except BaseException:
             if not jobs._going(ident):
-                job.update(state=JobState.FAILED, launch_pending=False, finished_at=time.time(), error="actor launch failed")
-                jobs.discard_placement(ident)
+                job.update(state=JobState.FAILED, launch_pending=False, finished_at=time.time(), error="runner launch failed")
+                self.ledger.release(jobs.holder(ident))
             raise
         return {"id": ident, "lease": lease}
 
@@ -420,7 +444,7 @@ class NodeExecutor:
             else:
                 jobs.cancel(str(self.jobs_dir), p["id"])
         if not self.cleanup(job) and state.terminal:
-            jobs._end_actors(job.id, job.status().nodes)
+            jobs._end_runner(job.id)
             shim.JobRun(job.path).stop(job.spec().policy.stop_timeout_s)
         return {"cleaned": self.cleanup(job), "state": job.status().state.value}
 
@@ -437,11 +461,10 @@ class NodeExecutor:
         """`set_app` in two parts: what is checked and changed against the node's
         configuration and its running replicas, and a function, run after the
         configuration lock, that stops the replicas the change leaves (all of them for a
-        disable) and starts the ones admitted here, returning once they are gone and ready."""
-        if len(alive_nodes()) != 1:
-            raise ValueError("Ray must contain only this machine")
+        disable) and starts the ones admitted here, returning once they are gone and ready.
+        A member-mode app runs no replicas: a disable stops its members."""
         app = p["app"]
-        cfg = reconcile.load_apps(yaml.safe_load(self.apps_file.read_text()), validate_launch=False)
+        cfg = self.config()
         configured = next((a for a in cfg.apps if a.name == app["name"]), None)
         if configured is None:
             raise ValueError(f"{app['name']} is not configured on this node")
@@ -452,36 +475,41 @@ class NodeExecutor:
             raise ValueError("app kind or tag differs from configured scope")
         if not p["disabled"] and app.get("runtime") != configured.runtime.dump():
             raise ValueError("runtime selection differs from the admitted command")
-        running = [n for n in reconcile.running()
-                   if n.rpartition("-")[0] == configured.name and n.rpartition("-")[2].isdigit()]
+        if configured.members is not None:
+            if p["disabled"]:
+                return {"cleaned": True, "disabled": True}, lambda: self._stop_members(configured.name)
+            if configured.disabled:
+                raise ValueError(f"{configured.name} is disabled in apps.yaml")
+            return {"disabled": False, "ready": True}, lambda: None
+        supervised = [n for n in self.supervisor.names()
+                      if n.rpartition("-")[0] == configured.name and n.rpartition("-")[2].isdigit()]
         if p["disabled"]:
-            stopped = sorted(set(running) | {f"{configured.name}-{i}" for i in range(configured.replicas)})
+            stopped = sorted(set(supervised) | {f"{configured.name}-{i}" for i in range(configured.replicas)})
             return {"cleaned": True, "disabled": True}, lambda: self._remove_replicas(stopped)
         if configured.disabled:
             raise ValueError(f"{configured.name} is disabled in apps.yaml")
+        reconcile.check_anchor(configured)
         cfg.validate_launch(configured)
         if configured.cpu_limit is not None and configured.runtime.driver in shim.TEE_DRIVERS:
             # A TEE node's CPUs are its confidential VM's vCPUs, fixed when it boots.
-            total = resources()[0].get("CPU", 0)
-            if configured.cpu_limit > total + 1e-9:
-                raise ValueError(f"cpu_limit {configured.cpu_limit} exceeds this TEE node's {total} CPUs, its confidential VM's")
+            if configured.cpu_limit > self.ledger.capacity.cpus + 1e-9:
+                raise ValueError(f"cpu_limit {configured.cpu_limit} exceeds this TEE node's "
+                                 f"{self.ledger.capacity.cpus:g} CPUs, its confidential VM's")
         replicas = [s for s in reconcile.replica_specs(cfg).values() if s.app.name == configured.name]
-        beyond = [n for n in running if n not in {s.name for s in replicas}]
-        existing = reconcile.running()
-        capabilities = None
+        beyond = [n for n in supervised if n not in {s.name for s in replicas}]
+        capabilities = shim.capabilities(cfg.cluster)
+        revision = shim.LAUNCH_REVISION if shim.ISOLATION_CAPABILITY in capabilities else 2
         admitted = []
         for spec in replicas:
-            if spec.name in existing:
-                if reconcile.health_of(existing[spec.name]).spec == shim.spec_hash(spec):
+            if (running := self.supervisor.running(spec.name)) is not None:
+                if shim.spec_hash(running.spec) == shim.spec_hash(spec):
                     # The admitted replica is started. Making it ready is its runtime's
                     # work, and what it runs stays until it is stopped.
                     continue
                 raise ValueError("shim execution differs from the admitted one; retained until explicit cleanup")
-            if capabilities is None:
-                capabilities = shim.capabilities(cfg.cluster)
             if missing := shim.required_capabilities(spec) - set(capabilities):
                 raise ValueError(f"node does not support the selected shim runtime: it lacks {', '.join(sorted(missing))}")
-            admitted.append(self.runtimes.bind(spec, command_id))
+            admitted.append(self._bind(spec, command_id, revision, app_holder(spec.name), reconcile.need(spec)))
 
         def start() -> None:
             self._remove_replicas(beyond)
@@ -490,16 +518,157 @@ class NodeExecutor:
                 self.starting |= names
             try:
                 for spec in admitted:
-                    reconcile.start(spec)
+                    record = self.runtimes.read(spec.name)
+                    assert record is not None
+                    self.supervisor.start(shim.replica(record, spec, capabilities), wait=spec.app.ready_timeout_s)
             finally:
                 with self.lock:
                     self.starting -= names
         return {"disabled": False, "ready": not configured.native_access}, start
 
+    def _bind(self, spec: AppReplicaSpec, command_id: str | None, revision: int, holder: str, need: Need) -> AppReplicaSpec:
+        """Claims `need` for `holder` and binds the next generation of `spec` with the GPUs
+        claimed. A bind that fails leaves no claim behind unless an allocation holds it."""
+        claim = self.ledger.claim(holder, need)
+        try:
+            return self.runtimes.bind(replace(spec, gpus=claim.gpus), command_id, revision=revision)
+        except BaseException:
+            record = self.runtimes.read(spec.name)
+            if record is None or record.cleaned:
+                self.ledger.release(holder)
+            raise
+
     def _remove_replicas(self, names: list[str]) -> None:
         for name in names:
             # Cleaning an allocation that is cleaned, or one that was never made, does nothing.
-            reconcile.stop(name, cleanup=lambda: self.runtimes.cleanup(name))
+            self.supervisor.stop(name, cleanup=functools.partial(self._clean, name))
+
+    def _clean(self, name: str) -> None:
+        """Removes a replica's or member's generation, then what it holds of the node."""
+        self.runtimes.cleanup(name)
+        self.ledger.release(app_holder(name))
+
+    # ── members ───────────────────────────────────────────────────────────────
+
+    def set_member(self, p: dict[str, Any], command_id: str) -> dict[str, Any]:
+        """NODE_OPERATION_SET_MEMBER: runs, stops or deletes one member of a member-mode
+        app. A start registers the member's new generation with the supervisor, which
+        launches it; the reports carry how that goes."""
+        app, key, desired = p["member"]["app"], p["member"]["key"], p["desired"]
+        if desired not in ("running", "stopped", "deleted"):
+            raise ValueError("a member's desired state is running, stopped or deleted")
+        env_once = p.get("env_once") or {}
+        if env_once and desired != "running":
+            raise ValueError("env_once goes with a start only")
+        member = self.members.read(app, key)
+        if desired == "deleted":
+            if member is not None:
+                self._delete_member(member)
+            return {"member": key, "deleted": True}
+        record = self.runtimes.read(f"{app}@{key}")
+        if member is not None and record is not None and record.execution.lease_id == command_id:
+            # This command was carried out before the bridge restarted.
+            return self._member_result(member)
+        cfg = self.config()
+        entry = next((a for a in cfg.apps if a.name == app), None)
+        if entry is None or entry.members is None:
+            raise ValueError(f"{app} is not a member-mode app on this node")
+        if p.get("extensions"):
+            raise ValueError("members run no runtime extensions")
+        revision, template, env = p["revision"], p["template"], p.get("env") or {}
+        shape = MemberShape.load(p["shape"])
+        self.members.put_revision(revision, template)
+        if member is None:
+            if sum(1 for _ in self.members.all(app)) >= entry.members.max:
+                raise ValueError(f"{app} has its most members ({entry.members.max}) on this node")
+            member = Member(app=app, key=key, revision=revision, shape=shape, env=env, updated_at=time.time())
+        if desired == "stopped":
+            self._stop_member(member)
+            member.revision, member.env, member.shape, member.desired = revision, env, shape, "stopped"
+            member.observe("stopped", error=None)
+            self.members.write(member)
+            return self._member_result(member)
+        if entry.disabled:
+            raise ValueError(f"{app} is disabled in apps.yaml")
+        if (member.desired == "running" and member.name in self.supervisor.names()
+                and not changed(member, revision, env, shape, env_once)):
+            return self._member_result(member)
+        capabilities = shim.capabilities(cfg.cluster)
+        candidate = replace(member, revision=revision, env=env, shape=shape)
+        spec = launch_spec(candidate, template, cfg.cluster, env_once)
+        if missing := shim.required_capabilities(spec) - set(capabilities):
+            raise ValueError(f"node does not run members: it lacks {', '.join(sorted(missing))}")
+        disk = self.ledger.get(member.disk_holder)
+        image = spec.disk_bytes or 0
+        if disk is not None and disk.disk_bytes > image:
+            raise ValueError(f"a member's disk does not shrink: it holds {disk.disk_bytes / 2**30:g} GiB of image")
+        # The disk first: a member keeps it while stopped. Its run's share is claimed anew.
+        self._stop_member(member)
+        self.ledger.claim(member.disk_holder, Need(disk_bytes=image), replace=True)
+        member.revision, member.env, member.shape, member.desired = revision, env, shape, "running"
+        member.env_once_keys = sorted(env_once)
+        member.observe("starting", error=None)
+        self.members.write(member)
+        bound = self._bind(spec, command_id, shim.LAUNCH_REVISION, member.run_holder,
+                           reconcile.need(spec, overcommit=cfg.cluster.memory_overcommit))
+        assert bound.execution is not None
+        member.generation = bound.execution.generation
+        self.members.write(member)
+        record = self.runtimes.read(member.name)
+        assert record is not None
+        self.supervisor.watch(shim.replica(record, bound, capabilities))
+        return self._member_result(member)
+
+    def _member_result(self, member: Member) -> dict[str, Any]:
+        return {"member": member.key, "state": member.state, "generation": member.generation}
+
+    def _stop_member(self, member: Member) -> None:
+        """Ends the member's generation, if it has one running; its disk stays."""
+        self._remove_replicas([member.name])
+
+    def _stop_members(self, app: str) -> None:
+        for member in self.members.all(app):
+            with self.resource_lock(member.name):
+                self._stop_member(member)
+                member.desired = "stopped"
+                member.observe("stopped", error=None)
+                self.members.write(member)
+
+    def _delete_member(self, member: Member) -> None:
+        """Stops the member, deletes its disk and forgets it. Its allocation's record stays,
+        so a member made again with the key goes on counting generations."""
+        self._stop_member(member)
+        record = self.runtimes.read(member.name)
+        if record is not None and self.ledger.get(member.disk_holder) is not None:
+            shim.invoke(record.binary, record.state_dir, socket.gethostname(),
+                        {"operation": "delete_disks", "execution": record.execution}, daemon=record.daemon)
+        self.ledger.release(member.disk_holder)
+        log_dir = Path(self.config().cluster.log_dir)
+        for path in log_dir.glob(glob.escape(member.name) + ".node.log*"):
+            path.unlink(missing_ok=True)
+        self.members.delete(member)
+        self.members.drop_unpinned()
+
+    def _delete_members(self, app: str) -> None:
+        for member in self.members.all(app):
+            with self.resource_lock(member.name):
+                self._delete_member(member)
+        self.members.remove_app(app)
+
+    def _observe(self, member: Member, supervised: set[str]) -> None:
+        """Records in the member's record what the supervisor saw last."""
+        health = self.supervisor.health(member.name) if member.name in supervised else None
+        if member.name not in supervised:
+            changed_ = member.observe("stopped", error=member.error if member.desired == "running" else None)
+        elif health is None:
+            changed_ = member.observe("starting", error=None)
+        elif health.fatal is not None:
+            changed_ = member.observe("failed", error=health.fatal, exit=health.exit)
+        else:
+            changed_ = member.observe("running" if health.is_ready else "starting",
+                                      error=None if health.is_ready else health.error, exit=health.exit)
+        if changed_:
+            self.members.write(member)
 
     def app(self, p: dict[str, Any]) -> tuple[dict[str, Any], Any]:
         """An app-level change from the scheduler, for an app (`p["app"]`: the entries that
@@ -573,6 +742,8 @@ class NodeExecutor:
             return {"updated": [a.name for a in apps]}, nothing
         removed = []
         for app in apps:
+            # Its members stop with it; their disks are data, which only a deletion removes.
+            self._stop_members(app.name)
             self._remove_replicas([f"{app.name}-{index}" for index in range(app.replicas)])
             if remove_entry(self.apps_file, "apps", app.name):
                 removed.append(app)
@@ -581,8 +752,12 @@ class NodeExecutor:
         # What the node's other apps and batches use, read under the lock.
         in_use = self._paths_in_use(p["delete"].get("keep") or [], removed)
         log_dir = cfg.cluster.log_dir
-        return ({"removed": [a.name for a in removed]},
-                lambda: self._delete_app_files(removed, log_dir, in_use, p["delete"].get("files") or []))
+
+        def delete() -> dict[str, Any]:
+            for app in removed:
+                self._delete_members(app.name)
+            return self._delete_app_files(removed, log_dir, in_use, p["delete"].get("files") or [])
+        return {"removed": [a.name for a in removed]}, delete
 
     def _paths_in_use(self, keep: list[str], removed: list[AppSpec]) -> list[str]:
         """The host paths that a deletion keeps, with what holds or lies in one: those of
@@ -647,8 +822,8 @@ class NodeExecutor:
             self._delete(path, self._refusal(path, in_use, log_dir, inside_ok=True), deleted, kept)
         logs = sorted(os.listdir(log_dir)) if os.path.isdir(log_dir) else []
         for a in removed:
-            # With the cursor file a shim app's log follower keeps beside it.
-            pattern = re.compile(rf"{re.escape(a.name)}-\d+\.node\.log(?:\.cursor)?")
+            # A replica's or a member's, with its rotated files and its follower's cursor.
+            pattern = re.compile(rf"{re.escape(a.name)}(?:-\d+|@[a-z0-9][a-z0-9-]*)\.node\.log(?:\.cursor|\.\d+)?")
             for name in filter(pattern.fullmatch, logs):
                 self._delete(os.path.join(log_dir, name), None, deleted, kept)
         if deleted or kept:
@@ -687,24 +862,125 @@ class NodeExecutor:
             log.info("deleted batch %s: %d job directories deleted, kept %s", batch, deleted, kept)
         return {"jobs_deleted": deleted, "kept": kept}
 
+    # ── a restarted bridge ────────────────────────────────────────────────────
+
+    def adopt(self) -> None:
+        """Takes up what runs on this node from the records: every replica and member
+        allocation that is not cleaned, and every job attempt in flight, each with the
+        resources the ledger holds for it. A record from before the ledger gets its claim
+        here. Claims nothing holds any more are released."""
+        cfg = self.config()
+        capabilities = shim.capabilities(cfg.cluster)
+        configured = reconcile.replica_specs(cfg)
+        names = set(configured)
+        for path in self.runtimes.root.glob("*.json") if self.runtimes.root.is_dir() else []:
+            try:
+                record = shim.Allocation.read(str(path))
+            except (OSError, ValueError):
+                log.exception("unreadable allocation record %s", path.name)
+                continue
+            if record.replica is not None:
+                names.add(record.replica["name"])
+        for name in sorted(names):
+            try:
+                self._adopt_replica(name, configured.get(name), capabilities, cfg.cluster.memory_overcommit)
+            except Exception:
+                log.exception("adopting %s failed", name)
+        for directory, _ in self._job_directories():
+            try:
+                self._adopt_job(directory)
+            except Exception:
+                log.exception("adopting job %s failed", directory.name)
+        self._release_stale_claims()
+
+    def _adopt_replica(self, name: str, configured: AppReplicaSpec | None, capabilities: list[str],
+                       overcommit: bool) -> None:
+        record = self.runtimes.read(name)
+        if record is None or record.cleaned:
+            return
+        spec = record.bound()
+        if spec is None:
+            # Bound before the ledger: the replica as apps.yaml has it, with the GPUs its container got.
+            if configured is None or record.spec != shim.binding_hash(configured):
+                log.warning("%s runs an allocation apps.yaml no longer describes; it waits for cleanup", name)
+                return
+            gpus: list[str] = []
+            if configured.app.kind.takes_gpus and configured.app.gpus and not configured.app.native_access:
+                status = shim.invoke(record.binary, record.state_dir, socket.gethostname(),
+                                     {"operation": "inspect", "execution": record.execution}, daemon=record.daemon)
+                gpus = shim.container_gpus(str(status.get("runtime_id"))) or []
+            spec = replace(configured, execution=record.execution, launch_revision=record.launch_revision, gpus=gpus)
+        need = reconcile.need(spec, overcommit=overcommit and spec.member is not None)
+        self.ledger.adopt(Claim(holder=app_holder(name), cpus=need.cpus, gpus=list(spec.gpus),
+                                memory_bytes=need.memory_bytes))
+        self.supervisor.watch(shim.replica(record, spec, capabilities))
+
+    def _adopt_job(self, directory: Path) -> None:
+        if not (directory / "spec.json").is_file():
+            return
+        job = jobs.JobDirectory(str(self.jobs_dir), directory.name)
+        status = job.status()
+        if (status.state.terminal or status.launch_pending or status.state in (
+                JobState.PREEMPTED, JobState.WAITING_QUOTA, JobState.WAITING_DEPENDENCY, JobState.LOST)):
+            return
+        spec = job.spec()
+        claim = self.ledger.get(jobs.holder(job.id))
+        if claim is None:
+            need = jobs.need(spec)
+            claim = self.ledger.adopt(Claim(holder=jobs.holder(job.id), cpus=need.cpus, gpus=list(status.gpus or [])))
+        jobs.runners.start(jobs.JobRunner(spec, job.path, shim.daemon_config(self.apps_file), claim.gpus, adopt=True))
+
+    def _release_stale_claims(self) -> None:
+        supervised = self.supervisor.names()
+        members = {m.name for m in self.members.all()}
+        for claim in list(self.ledger.claims()):
+            kind, _, name = claim.holder.partition(":")
+            if kind in ("app", "member"):
+                stale = name not in supervised and ((record := self.runtimes.read(name)) is None or record.cleaned)
+            elif kind == "job":
+                stale = not jobs._going(name) and job_gone(self.jobs_dir, name)
+            elif kind == "disk":
+                stale = name not in members
+            else:
+                stale = True
+            if stale:
+                log.info("releasing the stale claim of %s", claim.holder)
+                self.ledger.release(claim.holder)
+
     def report(self) -> dict[str, Any]:
         # The results first: a command finished by then has changed the configuration read
         # below, so the scheduler never sees a create done before the node reports its entry.
         with self.lock:
             results = [{"id": p.stem, "result": v["result"], "error": v["error"]}
                 for p in self.journal.glob("*.json") if (v := read_json(p)).get("done")]
-        nodes = alive_nodes()
-        ready = len(nodes) == 1
-        total, free = resources()
         config = jobs.load_config(self.batches)
-        cfg = reconcile.load_apps(yaml.safe_load(self.apps_file.read_text()), validate_launch=False)
+        cfg = self.config()
         apps = cfg.raw.get("apps", [])
-        running = reconcile.running()
+        running = self.supervisor.names()
         with self.lock:
             starting = set(self.starting)
+        members = list(self.members.all())
+        for member in members:
+            # A member being changed is observed in the next report.
+            lock = self.resource_lock(member.name)
+            if lock.acquire(blocking=False):
+                try:
+                    self._observe(member, running)
+                finally:
+                    lock.release()
         runtime_instances = []
+        for member in members:
+            health = self.supervisor.health(member.name) if member.state == "running" else None
+            configured = next((a for a in cfg.apps if a.name == member.app), None)
+            if health is not None and health.is_ready and health.execution is not None and configured is not None:
+                record = self.runtimes.read(member.name)
+                if record is not None and not record.cleaned and record.execution == health.execution:
+                    runtime_instances.append(RuntimeInstance(entry_name=member.app, execution=health.execution,
+                                                             ready=True, services=list(configured.services)).dump())
         for app in apps:
             names = [f"{app['name']}-{i}" for i in range(app.get("replicas", 1))]
+            if app.get("members"):
+                names = []
             app.setdefault("namespace", "0" * 32)
             app.setdefault("app", app["name"])
             app.setdefault("priority", 0)
@@ -718,9 +994,8 @@ class NodeExecutor:
             fatal: set[str] = set()
             for name in names:
                 try:
-                    # A replica being started answers once it is ready: asking it would
-                    # hold this report, and every result in it, for the whole timeout.
-                    health = reconcile.health_of(running[name], timeout_s=5) if name in running and name not in starting else None
+                    # Its last probe: the report never waits for one.
+                    health = self.supervisor.health(name) if name in running else None
                     healthy = health is not None and health.is_ready
                     if health is not None and health.fatal:
                         # The shim permanently refused this launch. Surface the reason, and record
@@ -744,8 +1019,8 @@ class NodeExecutor:
                                 runtime_instances.append(RuntimeInstance(entry_name=app["name"], execution=health.execution,
                                     ready=True, services=services).dump())
                 except Exception as error:
-                    # Starting or restarting one actor must not suppress the
-                    # machine heartbeat or another command's cleanup acknowledgment.
+                    # One replica's record must not suppress the machine heartbeat
+                    # or another command's cleanup acknowledgment.
                     log.warning("app health unavailable for %s: %s", name, type(error).__name__)
                     healthy = False
                 app["ready"] &= healthy
@@ -753,6 +1028,8 @@ class NodeExecutor:
             # runs, and its allocation is cleaned above, so it does not keep the app from being
             # cleaned: the app is deletable, and the scheduler fails its scale with the reason.
             app["cleaned"] = not any(name in running and name not in fatal for name in names) and all((not (record := self.runtimes.read(name)) or record.cleaned) for name in names)
+            if app.get("members"):
+                app["cleaned"] = not any(m.name in running for m in members if m.app == app["name"])
         job_reports = []
         # A node keeps every job's directory, so only those that may still change are read.
         settled, self.settled = self.settled, {}
@@ -778,7 +1055,7 @@ class NodeExecutor:
                     if cleaned:
                         cleaned_file.touch()
                 if not status.state.terminal and status.state is not JobState.PREEMPTED and not status.launch_pending and not jobs._going(job.id):
-                    status = job.update(state=JobState.LOST, error="local Ray actor disappeared; cleanup must be confirmed")
+                    status = job.update(state=JobState.LOST, error="its runner ended without recording how; cleanup must be confirmed")
                 job_reports.append({"id": job.id, "lease": lease, "status": status.dump(), "spec": spec.dump(), "cleaned": cleaned,
                     "logs_ready": (entry / f".fleet-logs-{lease}").exists()})
             except (OSError, ValueError, SystemExit):
@@ -789,11 +1066,19 @@ class NodeExecutor:
         for app in apps:
             if private := private_environment(app):
                 app['env'] = {**app.get('env', {}), **private}
+        total, free = self.ledger.capacity.totals(), self.ledger.free()
+        now = time.time()
+        full = now - self.members_listed >= FULL_LISTING_S
+        if full:
+            self.members_listed = now
         return {"runtime_capabilities": runtime_capabilities,
             **({"runtime_instances": runtime_instances} if runtime_instances else {}),
-            "version": 3, "machine": socket.gethostname(), "ready": ready,
-            "total_gpus": total.get("GPU", 0), "total_cpus": total.get("CPU", 0),
-            "free_gpus": free.get("GPU", 0), "free_cpus": free.get("CPU", 0),
+            "version": 3, "machine": socket.gethostname(), "ready": True,
+            "total_gpus": total.gpus, "total_cpus": total.cpus,
+            "free_gpus": max(0, free.gpus), "free_cpus": max(0.0, free.cpus),
+            "total_memory_bytes": total.memory_bytes, "free_memory_bytes": max(0, free.memory_bytes),
+            "total_disk_bytes": total.disk_bytes, "free_disk_bytes": max(0, free.disk_bytes),
+            "members": self.members.rows(members, full=full, now=now), "members_full": full,
             "batches": {k: v.dump() for k, v in config.batches.items()},
             "apps": apps, "jobs": job_reports, "results": results}
 
@@ -817,7 +1102,7 @@ class NodeExecutor:
                 report = self.report()
                 print(json.dumps({"report": report}), flush=True)
             except BaseException:
-                log.exception("local Ray snapshot unavailable")
+                log.exception("node report unavailable")
             self.finished.wait(2)
 
 
@@ -825,13 +1110,12 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     for name in ["apps", "batches", "jobs-dir"]:
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--address", default="127.0.0.1:6379")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stderr)
-    if not args.address.startswith(("127.0.0.1:", "localhost:")):
-        raise SystemExit("Ray must be local")
-    ray.init(address=args.address, namespace=reconcile.NAMESPACE, log_to_driver=False)
     executor = NodeExecutor(args.apps, args.batches, args.jobs_dir)
+    # What runs already is taken up before any command, so none starts it twice.
+    executor.adopt()
+    threading.Thread(target=executor.supervisor.run, args=(threading.Event(),), daemon=True).start()
     for path in executor.journal.glob("*.json"):
         entry = read_json(path)
         if not entry.get("done"):

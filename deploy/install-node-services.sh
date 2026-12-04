@@ -63,7 +63,7 @@ for path in "$PREFIX" "$ETC" "$WORKDIR"; do
   [[ "$path" = /* && "$path" != *$'\n'* && "$path" != *$'\r'* && "$path" != *'%'* && "$path" != *'$'* ]] || die "unsupported service path"
 done
 # Hold node-start's lock until handover. Only the control agent must be stopped
-# for first conversion; existing Ray actors, containers and shim stay alive.
+# for first conversion; existing containers and shim stay alive.
 mkdir -p "$WORKDIR"
 if ! [ "/proc/$$/fd/9" -ef "$WORKDIR/node-agent.lock" ]; then
   exec 9>"$WORKDIR/node-agent.lock"
@@ -101,11 +101,10 @@ RELOADED=0
 STARTED_NODE=0
 # Until the node unit is active, a failure hands the agent back to the cron watchdog: the
 # configuration is restored and the units this run enabled are disabled again, with the agent
-# this run started under them. A unit systemd already owned keeps retrying. A Ray watcher or
-# shim daemon this run started is stopped before its unit and configuration are restored, so
-# nothing keeps running on settings the rollback removed. No agent ran under it yet (this run
-# holds the agent lock), and Ray's unit stops only its watcher. A service that was already
-# running keeps running, so no runtime state is reverted.
+# this run started under them. A unit systemd already owned keeps retrying. A shim daemon this
+# run started is stopped before its unit and configuration are restored, so nothing keeps
+# running on settings the rollback removed. No agent ran under it yet (this run holds the agent
+# lock). A service that was already running keeps running, so no runtime state is reverted.
 restore() {
   local status=$?
   if [ "$status" != 0 ] && [ "$COMMITTED" = 0 ]; then
@@ -159,24 +158,16 @@ import json, sys
 from pathlib import Path
 stage,prefix,etc,user=sys.argv[1:];q=json.dumps
 for name,description,script in [
-    ('ray','Fleet local Ray watchdog','ray-watch.sh'),
     ('shim','Fleet persistent runtime shim','shim-start.sh'),
     ('node','Fleet node control agent','node-start.sh'),
 ]:
-    ordering='Wants=zkm-fleet-ray.service zkm-fleet-shim.service\nAfter=zkm-fleet-ray.service zkm-fleet-shim.service\n' if name=='node' else ''
+    ordering='Wants=zkm-fleet-shim.service\nAfter=zkm-fleet-shim.service\n' if name=='node' else ''
     text=(f'[Unit]\nDescription={description}\nAfter=network-online.target\nStartLimitIntervalSec=0\n{ordering}'
         f'\n[Service]\nType=simple\nUser={user}\nEnvironment={q("FLEET_ENV="+etc+"/watchdog.env")}\n'
         f'ExecStart=/bin/bash {q(prefix+"/deploy/"+script)}\nKillMode=control-group\n'
         'TimeoutStopSec=180\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n')
     Path(stage,f'zkm-fleet-{name}.service.legacy').write_text(text)
-    initial=text.replace('StartLimitIntervalSec=0\n','')
-    if name=='ray':
-        initial=(initial.replace('Description=Fleet local Ray watchdog','Description=Fleet local Ray')
-            .replace('Type=simple','Type=oneshot').replace('/ray-watch.sh','/fleet-watchdog.sh')
-            .replace('Restart=on-failure\nRestartSec=2\n','RemainAfterExit=yes\nEnvironment=FLEET_NODE_SUPERVISED=1\n'))
-    Path(stage,f'zkm-fleet-{name}.service.initial').write_text(initial)
-    if name=='ray':
-        text=text.replace('KillMode=control-group','KillMode=process')
+    Path(stage,f'zkm-fleet-{name}.service.initial').write_text(text.replace('StartLimitIntervalSec=0\n',''))
     Path(stage,f'zkm-fleet-{name}.service').write_text('# Managed by zkm-fleet install-node-services\n'+text)
 PY
 for unit in "$STAGE/"*.service; do
@@ -194,15 +185,13 @@ for unit in "$STAGE/"*.service; do
 done
 RELOADED=1
 sudo systemctl daemon-reload
-for unit in zkm-fleet-ray.service zkm-fleet-shim.service; do
-  sudo systemctl is-active --quiet "$unit" || STARTED+=("$unit")
-done
-sudo systemctl start zkm-fleet-ray.service zkm-fleet-shim.service
+sudo systemctl is-active --quiet zkm-fleet-shim.service || STARTED+=(zkm-fleet-shim.service)
+sudo systemctl start zkm-fleet-shim.service
 (cd "$PREFIX/bridge" && "$PYTHON" -m fleet_bridge.shim check --apps "$ETC/apps.yaml" --wait-seconds 30)
-for unit in zkm-fleet-ray.service zkm-fleet-shim.service zkm-fleet-node.service; do
+for unit in zkm-fleet-shim.service zkm-fleet-node.service; do
   sudo systemctl is-enabled --quiet "$unit" || ENABLED+=("$unit")
 done
-sudo systemctl enable zkm-fleet-ray.service zkm-fleet-shim.service zkm-fleet-node.service
+sudo systemctl enable zkm-fleet-shim.service zkm-fleet-node.service
 flock -u 9
 STARTED_NODE=1
 sudo systemctl start zkm-fleet-node.service

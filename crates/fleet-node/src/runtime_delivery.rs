@@ -1,4 +1,4 @@
-//! Credential delivery never passes through the Ray bridge, argv or disk.
+//! Credential delivery never passes through the bridge, argv or disk.
 use anyhow::{ensure, Result};
 use fleet_proto::model::v1::{RuntimeDeliveryAck, RuntimeDeliveryOffer};
 use serde_json::{json, Value};

@@ -1,4 +1,4 @@
-"""Local app inventory, placement and actor lifecycle; every replica runs through the shim.
+"""Local app inventory and the node's supervisor; every replica runs through the shim.
 
 fleet-node invokes these operations for commands admitted by the Rust scheduler.
 Namespace validation, quotas, draining and preemption stay in the control plane.
@@ -6,19 +6,18 @@ Namespace validation, quotas, draining and preemption stay in the control plane.
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
-import uuid
-from typing import Any, Mapping, Callable
+import socket
+import threading
+import time
+from typing import Any, Callable, Mapping
 
-import ray
-from ray._raylet import PlacementGroupID
-from ray.util.placement_group import PlacementGroup, placement_group, remove_placement_group
-from ray.actor import ActorHandle
-from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
+from .ledger import Need
+from .model import AppReplicaSpec, AppRuntime, AppSpec, AppsConfig, ReplicaHealth
+from .shim import Replica
 
-from . import shim
-from .jobs import NAMESPACE, is_job_actor
-from .model import ResourceRequest, ReplicaHealth, AppReplicaSpec, AppRuntime, AppsConfig
+log = logging.getLogger(__name__)
 
 # The cluster settings a replica's hash covers, as the file names them. `node_binary` and
 # `gpu_port_range` are among them because running replicas were hashed with them.
@@ -40,8 +39,6 @@ def replica_specs(file: AppsConfig) -> dict[str, AppReplicaSpec]:
     for app in file.apps:
         if app.disabled:
             continue
-        if is_job_actor(app.name):
-            raise ValueError(f"app {app.name}: the job- prefix is reserved for batch job actors")
         cluster = file.cluster
         for i in range(app.replicas):
             name = f"{app.name}-{i}"
@@ -58,103 +55,128 @@ def replica_specs(file: AppsConfig) -> dict[str, AppReplicaSpec]:
     return out
 
 
-def bundle(spec: AppReplicaSpec) -> ResourceRequest:
+def need(spec: AppReplicaSpec, *, overcommit: bool = False) -> Need:
+    """What the ledger holds for a replica's or a member's run: its `cpus`, its GPUs, and
+    its memory: the hard limit, or the request without one (or with `overcommit`). A
+    member's disk is a claim of its own."""
     app = spec.app
-    pin = None
-    if app.machine:
-        # Ray's per-node resource: the replica can only be placed on that machine.
-        from .jobs import _machine_resource
-
-        pin = _machine_resource(app.machine)
-    return ResourceRequest(cpu=float(app.cpus), gpu=float(app.gpus) if app.kind.takes_gpus else 0,
-                  memory=app.memory_gb * 2**30 if app.memory_gb else None, pin=pin)
+    limit = None if overcommit else app.memory_limit_gb
+    memory = limit if limit is not None else app.memory_gb or 0
+    return Need(cpus=app.cpus, gpus=int(app.gpus) if app.kind.takes_gpus else 0, memory_bytes=round(memory * 2**30))
 
 
-def running() -> dict[str, ActorHandle[Any]]:
-    """The apps' actors: every named actor in the namespace except batch jobs'
-    (those belong to their jobs, not to the apps file)."""
-    names = [a["name"] for a in ray.util.list_named_actors(all_namespaces=True)
-             if a["namespace"] == NAMESPACE and not is_job_actor(a["name"])]
-    out = {}
-    for n in names:
+def check_anchor(app: AppSpec) -> None:
+    if app.machine and app.machine != socket.gethostname():
+        raise ValueError(f"{app.name} is anchored to machine {app.machine}, not this one")
+
+
+class Supervisor:
+    """Keeps this node's bound replicas and members running.
+
+    A replica is registered when it starts and unregistered before its cleanup. Each
+    registered one is stepped (shim.Replica.step) every `interval` seconds in a small
+    pool, one step at a time per replica, and its last health is kept: the report reads
+    that and never waits for a probe. Nothing here holds resources or state of its own:
+    the ledger and the allocation records do, so a restarted bridge adopts what runs."""
+
+    def __init__(self, *, interval: float = 5, workers: int = 16) -> None:
+        self.interval = interval
+        self.replicas: dict[str, Replica] = {}
+        self.healths: dict[str, ReplicaHealth] = {}
+        self.busy: set[str] = set()
+        self.changed = threading.Condition()
+        self.pool = concurrent.futures.ThreadPoolExecutor(workers, thread_name_prefix="replica")
+
+    def start(self, replica: Replica, *, wait: float) -> ReplicaHealth:
+        """Registers `replica` and steps it in the caller's thread until it has started
+        (Replica.started), or has been refused for good; raises when `wait` seconds pass first, counted again
+        from its launch (an image pull can take longer than the app needs to start). It
+        stays registered either way: the supervisor keeps trying."""
+        name = replica.spec.name
+        self._register(replica, busy=True)
+        deadline, launched = time.monotonic() + wait, replica.launched
         try:
-            out[n] = ray.get_actor(n, namespace=NAMESPACE)
-        except ValueError:
-            pass
-    return out
+            while True:
+                health = self._record(name, replica, replica.step())
+                if replica.started(health) or health.fatal is not None:
+                    return health
+                if replica.launched and not launched:
+                    deadline, launched = time.monotonic() + wait, True
+                if time.monotonic() >= deadline:
+                    reason = f": {health.error}" if health.error else ""
+                    raise RuntimeError(f"{name} did not become healthy{reason}; allocation retained for confirmed cleanup")
+                time.sleep(2 if health.error else 0.5)
+        finally:
+            self._idle(name)
 
+    def watch(self, replica: Replica) -> None:
+        """Registers `replica` for the next tick, which launches it unless its execution
+        runs already (a bridge restarted under it)."""
+        self._register(replica, busy=False)
 
-def health_of(actor: ActorHandle[Any], timeout_s: float = 30) -> ReplicaHealth:
-    h = ray.get(actor.health.remote(), timeout=timeout_s)
-    return h if isinstance(h, ReplicaHealth) else ReplicaHealth.load(h)
+    def stop(self, name: str, cleanup: Callable[[], None] | None = None) -> None:
+        """Unregisters the replica, waits out a step in flight, closes it, then runs
+        `cleanup` (what removes its allocation): nothing resumes it meanwhile."""
+        with self.changed:
+            replica = self.replicas.pop(name, None)
+            self.healths.pop(name, None)
+            self.changed.wait_for(lambda: name not in self.busy)
+        if replica is not None:
+            replica.close()
+        if cleanup is not None:
+            cleanup()
 
+    def names(self) -> set[str]:
+        with self.changed:
+            return set(self.replicas)
 
-def _pg_name(actor: str) -> str:
-    # Ray keeps named placement-group records after removal. Reusing the same
-    # name on a later app restart is rejected by the GCS even when the old
-    # group is REMOVED, so each actor start needs a fresh name.
-    return f"pg-{actor}-{uuid.uuid4().hex}"
+    def health(self, name: str) -> ReplicaHealth | None:
+        with self.changed:
+            return self.healths.get(name)
 
+    def running(self, name: str) -> Replica | None:
+        with self.changed:
+            return self.replicas.get(name)
 
-def start(spec: AppReplicaSpec, ready_timeout_s: float = 900) -> ActorHandle[Any]:
-    """Start an admitted replica using this machine's Ray-granted resources."""
-    b = bundle(spec)
-    pg = placement_group([b.to_ray()], strategy="STRICT_PACK", name=_pg_name(spec.name), lifetime="detached")
-    actor_submitted = False
-    try:
-        ray.get(pg.ready(), timeout=ready_timeout_s)
-        factory = shim.ProvisionedApp if spec.app.native_access else shim.ShimApp
-        # A distinct worker environment loads the adapter in a worker of its own,
-        # without restarting Ray or any detached app during bridge upgrades.
-        adapter = "openshell-allocation-v1" if spec.app.native_access else "runtime-parity-v1" if spec.cluster.shim_daemon else "runtime-parity-recovery-v1"
-        options = factory.options(
-            name=spec.name,
-            namespace=NAMESPACE,
-            lifetime="detached",
-            max_restarts=-1,
-            max_task_retries=0,
-            num_cpus=b.cpu,
-            num_gpus=b.gpu,
-            memory=b.memory,
-            scheduling_strategy=PlacementGroupSchedulingStrategy(placement_group=pg, placement_group_bundle_index=0),
-            runtime_env={"env_vars": {"FLEET_SHIM_ADAPTER": adapter}},
-        )
-        actor: ActorHandle[Any] = options.remote(spec)
-        # Only now can a process own the group: `remote()` itself may raise,
-        # for example when the actor name is already taken.
-        actor_submitted = True
-        health_of(actor, ready_timeout_s)
-    except BaseException:
-        if not actor_submitted:
-            # No process can own this group yet. Retaining it leaks resources
-            # every time placement times out before actor submission.
-            remove_placement_group(pg)
-        # A submitted replica retains its reservation until its durable
-        # allocation has confirmed cleanup.
-        raise
-    return actor
+    def tick(self) -> None:
+        with self.changed:
+            due = [(n, r) for n, r in self.replicas.items() if n not in self.busy]
+            self.busy.update(n for n, _ in due)
+        for name, replica in due:
+            self.pool.submit(self._step, name, replica)
 
-
-def stop(name: str, *, cleanup: Callable[[], None] | None = None) -> None:
-    """Kills the actor, runs `cleanup` (what removes the replica's allocation), then
-    removes its placement groups. The kill comes first: a live actor restarts
-    (max_restarts=-1), and the restart races the cleanup."""
-    try:
-        actor = ray.get_actor(name, namespace=NAMESPACE)
-    except ValueError:
-        actor = None
-    if actor is not None:
-        ray.kill(actor, no_restart=True)
-    if cleanup is not None:
-        cleanup()
-    # Find all generations because an actor can have been restarted several
-    # times. Only remove live groups; Ray retains removed group names forever.
-    prefix = f"pg-{name}-"
-    for pg_id, info in ray.util.placement_group_table().items():
-        group_name = info.get("name", "")
-        if group_name.startswith(prefix) and info.get("state") != "REMOVED":
+    def run(self, stop: threading.Event) -> None:
+        while not stop.wait(self.interval):
             try:
-                # By id: a name lookup only sees groups of the caller's Ray namespace.
-                remove_placement_group(PlacementGroup(PlacementGroupID.from_hex(pg_id)))
+                self.tick()
             except Exception:
-                logging.getLogger(__name__).exception("could not remove placement group %s", group_name)
+                log.exception("supervisor tick failed")
+
+    def _register(self, replica: Replica, *, busy: bool) -> None:
+        name = replica.spec.name
+        with self.changed:
+            if name in self.replicas:
+                raise ValueError(f"{name} is already supervised")
+            self.replicas[name] = replica
+            if busy:
+                self.busy.add(name)
+
+    def _step(self, name: str, replica: Replica) -> None:
+        try:
+            self._record(name, replica, replica.step())
+        except Exception:
+            log.exception("stepping %s failed", name)
+        finally:
+            self._idle(name)
+
+    def _record(self, name: str, replica: Replica, health: ReplicaHealth) -> ReplicaHealth:
+        with self.changed:
+            # A replica stopped meanwhile has no health any more.
+            if self.replicas.get(name) is replica:
+                self.healths[name] = health
+        return health
+
+    def _idle(self, name: str) -> None:
+        with self.changed:
+            self.busy.discard(name)
+            self.changed.notify_all()
