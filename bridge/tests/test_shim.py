@@ -1343,13 +1343,50 @@ def test_dcap_guest_configuration_reaches_shim_without_as(tmp_path):
             reconcile.load_apps({**raw, "shim_tee": {**tee, **changes}})
 
 
-def test_persisted_binding_digest_is_unchanged_and_shares_the_spec_hash(tmp_path):
-    # Allocations already on disk compare against this exact full digest.
-    spec = reconcile.replica_specs(reconcile.load_apps(config(tmp_path)))["web-0"]
-    digest = shim.hashlib.sha256(shim.json.dumps({k: v for k, v in spec.config.items() if k != "priority"},
+def served(tmp_path, binary, tunnel, **app):
+    """The replica of an app with a service, as a node with these shim and tunnel programs has it."""
+    raw = config(tmp_path)
+    raw["apps"][0].update(services=["http"], port_base=0, container_port=8080, **app)
+    raw.update(shim_binary=binary, shim_network={**NETWORK, "tunnel_binary": tunnel})
+    return reconcile.replica_specs(reconcile.load_apps(raw))["web-0"]
+
+
+def test_the_binding_digest_leaves_out_the_node_programs_and_shares_the_spec_hash(tmp_path):
+    old = served(tmp_path, "/opt/shim-1/trusted-shim-runtime", "/opt/tunnel-1/trusted-router-tunnel")
+    new = served(tmp_path, "/opt/shim-2/trusted-shim-runtime", "/opt/tunnel-2/trusted-router-tunnel")
+    assert shim.binding_hash(old) == shim.binding_hash(new) and shim.spec_hash(new) == shim.binding_hash(new)[:16]
+    assert shim.binding_hash(served(tmp_path, "/opt/shim-1/trusted-shim-runtime", "/opt/tunnel-1/trusted-router-tunnel",
+                                   image="web:2")) != shim.binding_hash(old)
+
+
+def test_a_new_shim_and_tunnel_take_over_a_running_allocation(tmp_path):
+    old = served(tmp_path, "/opt/shim-1/trusted-shim-runtime", "/opt/tunnel-1/trusted-router-tunnel")
+    book = shim.RuntimeBook(tmp_path / "book")
+    bound = book.bind(old, "launch")
+    # A record from before the ledger and this digest: the whole entry, programs included.
+    record = book.read(old.name)
+    record.spec = shim.hashlib.sha256(shim.json.dumps({k: v for k, v in old.config.items() if k != "priority"},
         sort_keys=True).encode()).hexdigest()
-    assert shim.binding_hash(spec) == digest
-    assert shim.spec_hash(spec) == digest[:16]
+    record.replica, record.request = None, None
+    book.write(old.name, record)
+    # It matches while the apps file names the programs it was bound with ...
+    assert shim.same_generation(record, old)
+    new = served(tmp_path, "/opt/shim-2/trusted-shim-runtime", "/opt/tunnel-2/trusted-router-tunnel")
+    assert not shim.same_generation(record, new)
+    # ... and a rebind there moves it to the current digest, which the next programs share.
+    assert book.bind(old, "replay").execution == bound.execution
+    assert book.read(old.name).spec == shim.binding_hash(old)
+    again = book.bind(new, "replay-2")
+    assert again.execution == bound.execution and again.cluster.shim_binary == "/opt/shim-2/trusted-shim-runtime"
+    moved = book.read(old.name)
+    assert moved.binary == "/opt/shim-2/trusted-shim-runtime" and moved.spec == shim.binding_hash(new)
+    assert again.cluster.shim_network.tunnel_binary == "/opt/tunnel-2/trusted-router-tunnel"
+    # Another entry, state directory or mode is another generation.
+    for other in (served(tmp_path, "/opt/shim-2/trusted-shim-runtime", "/opt/tunnel-2/trusted-router-tunnel", image="web:2"),
+                  replace(new, cluster=replace(new.cluster, shim_state_dir=str(tmp_path / "elsewhere"))),
+                  replace(new, cluster=replace(new.cluster, shim_daemon=not new.cluster.shim_daemon))):
+        with pytest.raises(ValueError, match="allocation differs"):
+            book.bind(other, "replay-3")
 
 
 def bound_spec(tmp_path, daemon=True, **app):
@@ -1426,9 +1463,12 @@ def test_an_entry_without_hard_limits_keeps_its_digest_and_its_launch_request(tm
     raw = {"shim_binary": "/opt/trusted-shim-runtime", "shim_state_dir": "/srv/fleet-shim", "apps": [entry]}
     s = reconcile.replica_specs(reconcile.load_apps(raw))["web-0"]
     assert "cpu_limit" not in s.config and "memory_limit_gb" not in s.config
-    assert shim.binding_hash(s) == "1d9ef2c57b88c6f8bc19d1f14bc3109dc793838ed919b1524bbcb516efe089e4"
     # Its limits, at each revision and on TEE, are the ones it had: no CPU weight either.
-    bound = shim.RuntimeBook(tmp_path / "book").bind(s, "launch")
+    book = shim.RuntimeBook(tmp_path / "book")
+    bound = book.bind(s, "launch")
+    record = book.read(s.name)
+    record.spec = "1d9ef2c57b88c6f8bc19d1f14bc3109dc793838ed919b1524bbcb516efe089e4"
+    assert shim.same_generation(record, s)
     assert shim.launch_request(bound)["limits"] == {"cpu_millicores": None, "memory_bytes": None}
     first = replace(bound, launch_revision=1)
     assert shim.launch_request(first)["limits"] == {"cpu_millicores": 2000, "memory_bytes": 4 * 2**30}
