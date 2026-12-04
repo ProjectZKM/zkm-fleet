@@ -9263,7 +9263,7 @@ dependencies = [
 [[package]]
 name = "trusted-attestation-types"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?rev=a94c5075f8ed46eddac4f2403946f699941cc164#a94c5075f8ed46eddac4f2403946f699941cc164"
+source = "git+https://github.com/attestx/trusted-shim?rev=68530487ef576cd0466af82d2792fd1ec5e00dbd#68530487ef576cd0466af82d2792fd1ec5e00dbd"
 dependencies = [
  "anyhow",
  "hex",
@@ -9346,7 +9346,7 @@ dependencies = [
 [[package]]
 name = "trusted-router-transport"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-data-router?rev=d489e4156255075d1c7863040507398055fea270#d489e4156255075d1c7863040507398055fea270"
+source = "git+https://github.com/attestx/trusted-data-router?rev=9ca1dd7bb2292deb9eedad219c2ea72568b85fbd#9ca1dd7bb2292deb9eedad219c2ea72568b85fbd"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -9377,7 +9377,7 @@ dependencies = [
 [[package]]
 name = "trusted-shim"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?rev=a94c5075f8ed46eddac4f2403946f699941cc164#a94c5075f8ed46eddac4f2403946f699941cc164"
+source = "git+https://github.com/attestx/trusted-shim?rev=68530487ef576cd0466af82d2792fd1ec5e00dbd#68530487ef576cd0466af82d2792fd1ec5e00dbd"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",

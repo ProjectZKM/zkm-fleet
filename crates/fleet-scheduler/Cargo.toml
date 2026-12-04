@@ -35,7 +35,7 @@ fs2 = "0.4"
 prost-native = { package = "prost", version = "0.14" }
 tonic-native = { package = "tonic", version = "0.14", features = ["transport", "tls-ring"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-trusted-shim = { git = "https://github.com/attestx/trusted-shim", rev = "a94c5075f8ed46eddac4f2403946f699941cc164", features = ["ziren"] }
+trusted-shim = { git = "https://github.com/attestx/trusted-shim", rev = "68530487ef576cd0466af82d2792fd1ec5e00dbd", features = ["ziren"] }
 
 [dev-dependencies]
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -49,6 +49,6 @@ fleet-ziren-node = { path = "../fleet-ziren-node", default-features = false }
 k256 = { version = "0.13", features = ["ecdsa"] }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
-trusted-router-transport = { git = "https://github.com/attestx/trusted-data-router", rev = "d489e4156255075d1c7863040507398055fea270" }
+trusted-router-transport = { git = "https://github.com/attestx/trusted-data-router", rev = "9ca1dd7bb2292deb9eedad219c2ea72568b85fbd" }
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
