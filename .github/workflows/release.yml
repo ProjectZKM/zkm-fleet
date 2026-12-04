@@ -103,7 +103,8 @@ jobs:
       # install --git` cannot be used: it scans the whole repository and stops
       # at shim's nested workspaces. The helper is built by the pinned shim's
       # own script from the Router revision shim locks, so it always matches
-      # the shim binary bundled beside it.
+      # the shim binary bundled beside it. Fleet's own Router dependency is
+      # for tests only and does not ship.
       - name: Build the pinned node runtime companion and Chisel tunnel helper
         shell: bash
         run: |
@@ -118,9 +119,7 @@ jobs:
             --features ziren --bin trusted-shim-runtime --bin trusted-shim-disk --root target/shim
           locked() { awk -v n="name = \"$1\"" '$0 == n { f = 1; next } f && /^source = / { sub(/.*#/, ""); sub(/"$/, ""); print; exit }' "$2"; }
           SHIM_ROUTER=$(locked trusted-router-transport "$SRC/Cargo.lock")
-          FLEET_ROUTER=$(locked trusted-router-transport Cargo.lock)
-          [ -n "$SHIM_ROUTER" ] && [ "$SHIM_ROUTER" = "$FLEET_ROUTER" ] \
-            || { echo "Fleet locks router $FLEET_ROUTER but shim $TRUSTED_SHIM_REV locks $SHIM_ROUTER" >&2; exit 1; }
+          [ -n "$SHIM_ROUTER" ] || { echo "shim $TRUSTED_SHIM_REV locks no router transport" >&2; exit 1; }
           "$SRC/scripts/build_tunnel_helper.sh" "$PWD/target/shim/bin/trusted-router-tunnel"
           echo "TRUSTED_SHIM_REV=$TRUSTED_SHIM_REV" >> "$GITHUB_ENV"
           echo "TRUSTED_ROUTER_REV=$SHIM_ROUTER" >> "$GITHUB_ENV"

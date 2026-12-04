@@ -49,6 +49,6 @@ fleet-ziren-node = { path = "../fleet-ziren-node", default-features = false }
 k256 = { version = "0.13", features = ["ecdsa"] }
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }
-trusted-router-transport = { git = "https://github.com/attestx/trusted-data-router", rev = "9ca1dd7bb2292deb9eedad219c2ea72568b85fbd" }
+trusted-router-transport = { git = "https://github.com/attestx/trusted-data-router", branch = "main" }
 tokio-tungstenite = "0.29"
 futures-util = "0.3"

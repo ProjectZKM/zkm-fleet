@@ -3000,7 +3000,7 @@ dependencies = [
  "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
- "trusted-router-transport",
+ "trusted-router-transport 0.1.0 (git+https://github.com/attestx/trusted-data-router?branch=main)",
  "trusted-shim",
  "uuid",
 ]
@@ -9346,6 +9346,37 @@ dependencies = [
 [[package]]
 name = "trusted-router-transport"
 version = "0.1.0"
+source = "git+https://github.com/attestx/trusted-data-router?branch=main#9ca1dd7bb2292deb9eedad219c2ea72568b85fbd"
+dependencies = [
+ "async-trait",
+ "axum 0.8.9",
+ "bytes",
+ "futures",
+ "getrandom 0.2.17",
+ "hex",
+ "hyper 1.11.1",
+ "hyper-util",
+ "jsonwebtoken 9.3.1",
+ "libc",
+ "pem 3.0.6",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tower-http",
+ "trusted-contracts",
+ "trusted-data-router",
+ "yamux",
+]
+
+[[package]]
+name = "trusted-router-transport"
+version = "0.1.0"
 source = "git+https://github.com/attestx/trusted-data-router?rev=9ca1dd7bb2292deb9eedad219c2ea72568b85fbd#9ca1dd7bb2292deb9eedad219c2ea72568b85fbd"
 dependencies = [
  "async-trait",
@@ -9419,7 +9450,7 @@ dependencies = [
  "trusted-rail",
  "trusted-rail-enforce",
  "trusted-rail-execution",
- "trusted-router-transport",
+ "trusted-router-transport 0.1.0 (git+https://github.com/attestx/trusted-data-router?rev=9ca1dd7bb2292deb9eedad219c2ea72568b85fbd)",
  "zkm-verifier",
 ]
 
