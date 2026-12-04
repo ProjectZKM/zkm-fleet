@@ -45,6 +45,18 @@ pub(super) struct Member {
     pub created_at: f64,
 }
 
+/// A revision of a member-mode app's template: its app, and when a member last moved to it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Revision {
+    pub app: String,
+    pub pinned_at: f64,
+    pub template: Value,
+}
+
+/// How many revisions an app keeps: the newest, by when a member last moved to each.
+pub(super) const KEPT_REVISIONS: usize = 2;
+
 /// A member's record id, unique as app names are.
 pub(super) fn member_id(app: &str, key: &str) -> String {
     format!("{app}.{key}")
@@ -130,14 +142,14 @@ impl WorkloadController {
         Ok(())
     }
 
-    /// Forgets a deleted member, its last command and any revision no member runs now.
+    /// Forgets a deleted member and its last command.
     fn forget_member(&self, m: &Member) -> anyhow::Result<()> {
         self.inner.lock().members.remove(&m.id());
         gone(fs::remove_file(self.dir.join("members").join(format!("{}.json", m.id()))))?;
         if let Some(id) = &m.command {
             self.forget_command(id)?;
         }
-        self.forget_unpinned()
+        Ok(())
     }
 
     /// Forgets a done command nothing reads any more.
@@ -150,29 +162,43 @@ impl WorkloadController {
         Ok(())
     }
 
-    /// Keeps `template` as a revision and names it.
-    fn pin(&self, template: &WorkloadTemplate) -> anyhow::Result<String> {
-        let template = member_template(&template.spec);
+    /// Keeps `app`'s template as its newest revision and names it; of its older revisions,
+    /// it keeps KEPT_REVISIONS - 1.
+    pub(super) fn pin(&self, app: &WorkloadTemplate) -> anyhow::Result<String> {
+        let template = member_template(&app.spec);
         let name = revision(&template);
-        if !self.inner.lock().revisions.contains_key(&name) {
-            self.save("revisions", &name, &template)?;
-            self.inner.lock().revisions.insert(name.clone(), template);
+        let newest = {
+            let i = self.inner.lock();
+            i.revisions.iter().filter(|(_, r)| r.app == app.name)
+                .max_by(|a, b| a.1.pinned_at.total_cmp(&b.1.pinned_at)).map(|(n, _)| n.clone())
+        };
+        if newest.as_deref() != Some(name.as_str()) {
+            let r = Revision { app: app.name.clone(), pinned_at: now(), template };
+            self.save("revisions", &name, &r)?;
+            self.inner.lock().revisions.insert(name.clone(), r);
+            self.forget_revisions(&app.name, KEPT_REVISIONS)?;
         }
         Ok(name)
     }
 
-    /// Drops the revisions no member runs.
-    fn forget_unpinned(&self) -> anyhow::Result<()> {
-        let unpinned: Vec<String> = {
+    /// Drops app `app`'s revisions but the newest `kept`, whichever members run them.
+    pub(super) fn forget_revisions(&self, app: &str, kept: usize) -> anyhow::Result<()> {
+        let old: Vec<String> = {
             let i = self.inner.lock();
-            let pinned: HashSet<&str> = i.members.values().map(|m| m.revision.as_str()).collect();
-            i.revisions.keys().filter(|r| !pinned.contains(r.as_str())).cloned().collect()
+            let mut mine: Vec<(&String, &Revision)> = i.revisions.iter().filter(|(_, r)| r.app == app).collect();
+            mine.sort_by(|a, b| b.1.pinned_at.total_cmp(&a.1.pinned_at));
+            mine.into_iter().skip(kept).map(|(n, _)| n.clone()).collect()
         };
-        for name in unpinned {
+        for name in old {
             self.inner.lock().revisions.remove(&name);
             gone(fs::remove_file(self.dir.join("revisions").join(format!("{name}.json"))))?;
         }
         Ok(())
+    }
+
+    /// The template of revision `name`, if it is kept.
+    fn template_of(&self, name: &str) -> Option<Value> {
+        self.inner.lock().revisions.get(name).map(|r| r.template.clone())
     }
 
     /// The node a new member of `app` in `shape` goes to, for good: a live, ready node that runs
@@ -252,7 +278,12 @@ impl WorkloadController {
         }
         // A new member's shape is its app's latest template's; a member's, its revision's.
         let template = if created { member_template(&app.spec) } else {
-            self.inner.lock().revisions.get(&m.revision).cloned().unwrap_or_else(|| member_template(&app.spec))
+            match self.template_of(&m.revision) {
+                Some(t) => t,
+                None if m.desired == "running" => return Err(fail(409,
+                    "the member runs a revision the app no longer keeps: start it with revision latest first")),
+                None => member_template(&app.spec),
+            }
         };
         let shape = Entry(&template).members().and_then(|s| s.shape(&m.shape))
             .ok_or_else(|| fail(400, format!("shape: one of the app's shapes, not {:?}", m.shape)))?;
@@ -286,17 +317,19 @@ impl WorkloadController {
         if !valid_env(&start.env_once) {
             return Err(fail(400, format!("env_once: at most {MAX_ENV} variables, named with letters, digits and _, 64 KiB in all")));
         }
-        match start.revision.as_deref() {
-            None => {}
-            Some("latest") => {
-                if app.entry().members().and_then(|s| s.shape(&m.shape)).is_none() {
-                    return Err(fail(409, format!("the app's latest revision has no shape {}: change the member's shape first", m.shape)));
-                }
-                m.revision = self.pin(&app)?;
-            }
+        // A member whose revision the app no longer keeps starts on its latest.
+        let latest = match start.revision.as_deref() {
+            None => self.template_of(&m.revision).is_none(),
+            Some("latest") => true,
             Some(_) => return Err(fail(400, "revision: latest, or none to keep the member's")),
+        };
+        if latest {
+            if app.entry().members().and_then(|s| s.shape(&m.shape)).is_none() {
+                return Err(fail(409, format!("the app's latest revision has no shape {}: change the member's shape first", m.shape)));
+            }
+            m.revision = self.pin(&app)?;
         }
-        let template = self.inner.lock().revisions.get(&m.revision).cloned().ok_or_else(|| fail(409, "the member's revision is gone"))?;
+        let template = self.template_of(&m.revision).ok_or_else(|| fail(409, "the member's revision is gone"))?;
         let shape = Entry(&template).members().and_then(|s| s.shape(&m.shape)).ok_or_else(|| fail(409, "the member's shape is gone"))?;
         // A member its node holds has its disk there already; one already up has its room.
         if !m.up() || m.state == "failed" {
@@ -315,8 +348,6 @@ impl WorkloadController {
         m.sent = None;
         m.error = None;
         self.save_member(&m)?;
-        // The revision it ran before may be no member's now.
-        self.forget_unpinned()?;
         self.notify.notify_waiters();
         Ok(m)
     }
@@ -373,18 +404,23 @@ impl WorkloadController {
                 let settled = i.deployments.get(&format!("{}-{}", m.node, m.app))
                     .is_some_and(|d| !d.scale.as_ref().is_some_and(ScaleStatus::pending) && !(running && d.disabled));
                 let open = m.command.as_ref().and_then(|id| i.commands.get(id)).is_some_and(|c| !c.done);
-                (reported && settled, open, i.revisions.get(&m.revision).cloned())
+                (reported && settled, open, i.revisions.get(&m.revision).map(|r| r.template.clone()))
             };
             if !ready || open {
                 continue;
             }
-            let Some(shape) = template.as_ref().and_then(|t| Entry(t).members()?.shape(&m.shape).map(|s| s.0.clone())) else {
-                tracing::warn!(member = %m.id(), "a member's revision or shape is gone");
-                continue;
-            };
             let settings = json!({"env": m.env, "labels": m.labels});
-            let template = template.unwrap_or_default();
-            let mut parameters = message::set_member(&m.app, &m.key, &m.revision, &template, &shape, &settings, &m.desired);
+            let shape = template.as_ref().and_then(|t| Entry(t).members()?.shape(&m.shape).map(|s| s.0.clone()));
+            // A stop or a delete needs no template: one whose revision is gone still goes.
+            let mut parameters = match (&template, shape) {
+                (Some(template), Some(shape)) =>
+                    message::set_member(&m.app, &m.key, &m.revision, template, &shape, &settings, &m.desired),
+                _ if !running => message::set_member(&m.app, &m.key, &m.revision, &Value::Null, &Value::Null, &settings, &m.desired),
+                _ => {
+                    tracing::warn!(member = %m.id(), "a member's revision or shape is gone");
+                    continue;
+                }
+            };
             let digest = revision(&parameters);
             if m.sent.as_deref() == Some(digest.as_str()) {
                 continue;

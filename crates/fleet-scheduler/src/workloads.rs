@@ -143,10 +143,10 @@ struct WorkloadState {
     workers: BTreeMap<String, NodeSession>,
     deployments: BTreeMap<String, AppDeployment>,
     policy_preparations: BTreeMap<String, trusted_shim::contracts::ExecutionIdentity>,
-    /// Members of member-mode apps, by `{app}.{key}`, and the revisions of their apps'
-    /// templates they run, by name.
+    /// Members of member-mode apps, by `{app}.{key}`, and the kept revisions of their apps'
+    /// templates, by name.
     members: BTreeMap<String, members::Member>,
-    revisions: BTreeMap<String, Value>,
+    revisions: BTreeMap<String, members::Revision>,
 }
 
 pub struct WorkloadController {
@@ -230,8 +230,8 @@ impl WorkloadController {
         for v in load::<members::Member>(&dir.join("members"))? {
             inner.members.insert(members::member_id(&v.app, &v.key), v);
         }
-        for v in load::<Value>(&dir.join("revisions"))? {
-            inner.revisions.insert(fleet_proto::workload::revision(&v), v);
+        for v in load::<members::Revision>(&dir.join("revisions"))? {
+            inner.revisions.insert(fleet_proto::workload::revision(&v.template), v);
         }
         for v in load::<fleet_proto::model::v1::RuntimeExecutionIdentity>(&dir.join("policy-preparations"))? {
             let v = crate::policy_gateway::identity(v);
@@ -388,6 +388,8 @@ impl WorkloadController {
             t.removed = true;
             self.save("apps", name, &t)?;
             self.inner.lock().apps.insert(name.into(), t);
+            // Its members are gone by now; so go its revisions.
+            self.forget_revisions(name, 0)?;
             // Its policy goes with it: an app created under the name later starts with none.
             if self.policy.as_ref().is_some_and(|p| p.openshell.is_some()) {
                 crate::openshell::remove_app_policy(self, namespace, name)

@@ -201,3 +201,49 @@ async fn a_member_mode_app_has_no_replicas_to_scale_and_its_settings_are_its_nex
     c.deploy(&ns, "agents").await.unwrap();
     assert!(c.inner.lock().commands.open().next().is_none());
 }
+
+#[tokio::test]
+async fn an_app_keeps_its_two_newest_revisions_and_a_member_on_an_older_one_moves_on() {
+    let (_dir, c, ns) = setup().await;
+    c.report("agents-node", "session", members_node(&ns)).await.unwrap();
+    assert_eq!(call(&c, "POST", &format!("/apps?namespace={ns}"), json!({"name":"agents","spec":agents_spec()})).await.0, StatusCode::CREATED);
+    let pin = |image: &str| {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut app = c.inner.lock().apps["agents"].clone();
+        app.spec.0["image"] = json!(image);
+        c.inner.lock().apps.insert("agents".into(), app.clone());
+        c.pin(&app).unwrap()
+    };
+    let kept = |c: &WorkloadController| c.inner.lock().revisions.iter()
+        .filter(|(_, r)| r.app == "agents").map(|(n, _)| n.clone()).collect::<std::collections::BTreeSet<_>>();
+    let (r1, r2, r3) = (pin("agent:1"), pin("agent:2"), pin("agent:3"));
+    assert_eq!(kept(&c), [r2.clone(), r3.clone()].into());
+    assert!(!c.dir.join("revisions").join(format!("{r1}.json")).exists());
+    // Moving to a kept revision again makes it the newest; nothing is dropped.
+    assert_eq!(pin("agent:2"), r2);
+    assert_eq!(kept(&c), [r2.clone(), r3.clone()].into());
+    assert_eq!(pin("agent:4").len(), r1.len());
+    assert!(kept(&c).contains(&r2) && !kept(&c).contains(&r3), "the oldest goes: {:?}", kept(&c));
+
+    // A member on a revision the app no longer keeps: running, its settings wait for a start.
+    let path = format!("/apps/agents/members/a1?namespace={ns}");
+    assert_eq!(call(&c, "PUT", &path, json!({"shape":"small"})).await.0, StatusCode::CREATED);
+    {
+        let mut i = c.inner.lock();
+        let m = i.members.get_mut("agents.a1").unwrap();
+        (m.revision, m.desired) = (r1.clone(), "running".into());
+    }
+    let (status, refused) = call(&c, "PUT", &path, json!({"shape":"small","env":{"A":"1"}})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(refused.as_str().unwrap().contains("revision latest"), "{refused}");
+    // Stopped, its settings change against the app's latest template.
+    c.inner.lock().members.get_mut("agents.a1").unwrap().desired = "stopped".into();
+    assert_eq!(call(&c, "PUT", &path, json!({"shape":"small","env":{"A":"1"}})).await.0, StatusCode::OK);
+
+    // A restarted scheduler keeps the same revisions, in the same order.
+    let restarted = WorkloadController::new(c.fleet.clone(), "cluster".into()).unwrap();
+    assert_eq!(kept(&restarted), kept(&c));
+    // Deleting the app drops them all.
+    c.forget_revisions("agents", 0).unwrap();
+    assert!(kept(&c).is_empty() && std::fs::read_dir(c.dir.join("revisions")).unwrap().next().is_none());
+}

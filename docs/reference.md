@@ -107,7 +107,8 @@ reservation `deployment:{key}`. `fleetctl app logs` asks for an entry's log with
 `{"member": {"app": entry name, "key"}, "revision", "template", "env", "labels",
 "shape", "desired", "env_once"}`: `running` (a new generation, unless it
 already runs that revision, environment and shape), `stopped` (its container goes, its
-disk stays) or `deleted` (its disk too). `env_once` comes only with `running`, for that
+disk stays) or `deleted` (its disk too). A stop may come with a null `template` and
+`shape` when the member's revision is no longer kept. `env_once` comes only with `running`, for that
 start alone. The result is `{"member", "state", "generation"}`, or `{"member",
 "deleted": true}`.
 
@@ -372,8 +373,11 @@ and enabling starts again those that are to run. `app scale` is refused. `app up
 changes its template only: a new revision, which a member runs from its next start with
 `--latest`; nothing that runs changes. A revision is the SHA-256 of its template's
 canonical JSON (the app's entry without `disabled`, `priority`, `replicas` and `machine`,
-keys sorted, no spaces, non-ASCII as it is); the scheduler keeps the revisions its
-members run. An app with members is deleted once they are.
+keys sorted, no spaces, non-ASCII as it is). The scheduler keeps an app's two newest
+revisions, by when a member last moved to each, whichever members run older ones. A
+member on a revision no longer kept runs on and can be stopped or deleted; its next
+start moves it to the app's latest revision, and while it runs its settings can't
+change (409). An app with members is deleted once they are, and its revisions with it.
 
 | Command | Route | Effect |
 |---|---|---|
