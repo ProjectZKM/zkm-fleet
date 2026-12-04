@@ -831,16 +831,16 @@ class AppSpec(Record):
         if (self.cpu_limit is not None or self.memory_limit_gb is not None) and self.native_access:
             raise ModelError("cpu_limit and memory_limit_gb don't apply to a native OpenShell app: its cpus and memory_gb are its limits")
         if self.cpu_limit is not None and not (MIN_CPU_LIMIT <= self.cpu_limit <= MAX_CPUS and self.cpu_limit >= self.cpus):
-            raise ModelError(f"cpu_limit must be at least {MIN_CPU_LIMIT} CPUs and at least cpus, which Ray reserves")
+            raise ModelError(f"cpu_limit must be at least {MIN_CPU_LIMIT} CPUs and at least cpus, which the node reserves")
         if self.memory_limit_gb is not None and not (MIN_MEMORY_LIMIT_BYTES <= self.memory_limit_gb * 2**30 < 2**63
                 and (self.memory_gb is None or self.memory_limit_gb >= self.memory_gb)):
-            raise ModelError("memory_limit_gb must be at least 6 MiB and at least memory_gb, which Ray reserves")
+            raise ModelError("memory_limit_gb must be at least 6 MiB and at least memory_gb, which the node reserves")
         if self.native_access:
             if (len(self.mounts) > MAX_NATIVE_ATTACHMENTS
                     or len({m.name for m in self.mounts}) != len(self.mounts)
                     or len({m.target for m in self.mounts}) != len(self.mounts)):
                 raise ModelError("invalid durable mounts")
-            # Whole GPUs only: shim attaches exactly the device ids Ray granted.
+            # Whole GPUs only: shim attaches exactly the device ids the node's ledger claimed.
             if (self.gpus or self.mounts) and self.runtime.driver not in ("docker", "openshell"):
                 raise ModelError("native GPUs and durable mounts require a non-TEE driver")
             if (not 0 <= self.gpus <= MAX_NATIVE_ATTACHMENTS or self.gpus != int(self.gpus) or not 0 < self.cpus <= 2**32 / 1000 or self.cpus != int(self.cpus)
@@ -978,7 +978,7 @@ class RuntimeInstance(Record):
     ready: bool
     services: list[str] = field(default_factory=list)
     native_observation_base64: str | None = None
-    # Ray's device grant to a native reservation; the launch must attach exactly these.
+    # The GPU ids the node's ledger claimed for a native reservation; the launch must attach exactly these.
     gpu_ids: list[str] = field(default_factory=list)
 
 

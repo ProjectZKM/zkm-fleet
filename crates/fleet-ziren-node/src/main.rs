@@ -21,7 +21,7 @@ use prost::Message;
 #[derive(Parser, Clone)]
 #[command(about = "zkm-fleet prover node")]
 pub struct ProverArgs {
-    /// Unique, stable name (e.g. the Ray actor name).
+    /// Unique, stable name (e.g. the replica name).
     #[arg(long, env = "FLEET_NODE_NAME")]
     name: String,
     /// "cuda", "cpu" or "mock".
@@ -68,7 +68,7 @@ pub struct ProverArgs {
     /// Seconds to wait for the GPU server's Ready at start.
     #[arg(long, env = "FLEET_READY_TIMEOUT", default_value_t = 600)]
     ready_timeout: u64,
-    /// Exit when the process that started this node goes away (a Ray actor): an orphan
+    /// Exit when the process that started this node goes away: an orphan
     /// would keep its name registered and point it at a GPU server port another node reuses.
     #[arg(long, env = "FLEET_EXIT_WITH_PARENT", default_value_t = false)]
     exit_with_parent: bool,

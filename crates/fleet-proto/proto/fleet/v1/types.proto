@@ -71,6 +71,6 @@ enum NodeOperation {
   // Puts one member of a member-mode app in its desired state: running (a new generation
   // with the member's env, shape and pinned revision's template), stopped (its container
   // deleted, its disk kept) or deleted (its disk too). Parameters: {"member": {app, key},
-  // revision, template, env, labels, extensions, shape, desired, env_once?}.
+  // revision, template, env, labels, shape, desired, env_once?}.
   NODE_OPERATION_SET_MEMBER = 8;
 }

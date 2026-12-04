@@ -1,4 +1,4 @@
-//! Native GPUs and durable volumes: Fleet fills Ray's device grant into the
+//! Native GPUs and durable volumes: Fleet fills the node's claimed devices into the
 //! prepared launch, translates both into the stock public request, and binds
 //! every later delivery to exactly that grant and the admitted manifest.
 use super::*;
@@ -70,7 +70,7 @@ fn preparation(launch: &trusted_shim::runtime::LaunchRequest) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_launch_carries_exactly_the_ray_grant_and_admitted_volumes() {
+async fn native_launch_carries_exactly_the_node_grant_and_admitted_volumes() {
     let (_dir, c, launch, _) = controller(permissive(), &["3", "5"]).await;
     assert_eq!(c.native_gpus(&launch.execution).unwrap(), ["3", "5"]);
 

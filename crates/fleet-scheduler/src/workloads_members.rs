@@ -1,5 +1,5 @@
 //! Members of member-mode apps. A member is a keyed workload of its app with its own
-//! environment, labels, extensions, shape and disk, started and stopped on its own. The
+//! environment, labels, shape and disk, started and stopped on its own. The
 //! scheduler places it once, on the node its disk then stays on, keeps what it should be, and
 //! sends that node one SET_MEMBER command whenever that changes; the node reports how it is.
 use super::*;
@@ -24,7 +24,6 @@ pub(super) struct Member {
     pub shape: String,
     pub env: BTreeMap<String, String>,
     pub labels: BTreeMap<String, String>,
-    pub extensions: serde_json::Map<String, Value>,
     /// The revision of its app's template it runs; a start with `revision: latest` moves it on.
     pub revision: String,
     /// `running`, `stopped` or `deleted`.
@@ -66,7 +65,7 @@ impl Member {
     fn value(&self, latest: &str) -> Value {
         json!({"app": self.app, "key": self.key, "namespace": self.namespace, "tag": self.tag, "node": self.node,
             "shape": self.shape, "env": self.env.keys().collect::<Vec<_>>(), "labels": self.labels,
-            "extensions": self.extensions.keys().collect::<Vec<_>>(), "revision": self.revision,
+            "revision": self.revision,
             "latest": self.revision == latest, "desired": self.desired,
             "state": if self.state.is_empty() { "pending" } else { &self.state },
             "generation": self.generation, "error": self.error, "exit": self.exit, "env_once_keys": self.env_once_keys,
@@ -82,7 +81,6 @@ struct MemberSettings {
     shape: Option<String>,
     env: Option<BTreeMap<String, String>>,
     labels: Option<BTreeMap<String, String>>,
-    extensions: Option<serde_json::Map<String, Value>>,
 }
 
 /// `POST /apps/{app}/members/{key}/start`: environment for this start only, and
@@ -248,13 +246,9 @@ impl WorkloadController {
         }
         m.env = settings.env.unwrap_or(m.env);
         m.labels = settings.labels.unwrap_or(m.labels);
-        m.extensions = settings.extensions.unwrap_or(m.extensions);
         if !valid_env(&m.env) || !valid_labels(&m.labels) {
             return Err(fail(400, format!("env: at most {MAX_ENV} variables, named with letters, digits and _, 64 KiB in all; \
                 labels: at most {MAX_LABELS}, keys of lowercase letters, digits and ._/-")));
-        }
-        if !m.extensions.is_empty() && !fleet_proto::model::v1::RegisterAppRequest::valid_extensions(&Value::Object(m.extensions.clone())) {
-            return Err(fail(400, "invalid extensions"));
         }
         // A new member's shape is its app's latest template's; a member's, its revision's.
         let template = if created { member_template(&app.spec) } else {
@@ -264,11 +258,6 @@ impl WorkloadController {
             .ok_or_else(|| fail(400, format!("shape: one of the app's shapes, not {:?}", m.shape)))?;
         if created {
             m.node = self.place_member(&app, shape)?;
-        }
-        let extension = |k: &String| self.inner.lock().workers.get(&m.node)
-            .is_some_and(|w| w.report.runtime_capabilities.contains(&format!("runtime-extension:{k}")));
-        if let Some(missing) = m.extensions.keys().find(|k| !extension(k)) {
-            return Err(fail(409, format!("node {} does not run extension {missing}", m.node)));
         }
         if reshaped && m.desired == "running" {
             self.fleet.reserve_job(&m.namespace, m.tag.as_deref(), &m.allocation(), 0.0, shape.cpus(), false).await?;
@@ -393,7 +382,7 @@ impl WorkloadController {
                 tracing::warn!(member = %m.id(), "a member's revision or shape is gone");
                 continue;
             };
-            let settings = json!({"env": m.env, "labels": m.labels, "extensions": m.extensions});
+            let settings = json!({"env": m.env, "labels": m.labels});
             let template = template.unwrap_or_default();
             let mut parameters = message::set_member(&m.app, &m.key, &m.revision, &template, &shape, &settings, &m.desired);
             let digest = revision(&parameters);

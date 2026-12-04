@@ -5,7 +5,7 @@ apps:
   - name: ethproofs                    # the namespace app (fleetctl app add ethproofs --spec ...)
     kind: app
     namespace: REPLACE_WITH_NAMESPACE_ID
-    machine: REPLACE_WITH_LOCAL_RAY_NODE_HOSTNAME_OR_IP
+    machine: REPLACE_WITH_NODE_HOSTNAME_OR_IP
     replicas: 1
     disabled: true
     gpus: 4

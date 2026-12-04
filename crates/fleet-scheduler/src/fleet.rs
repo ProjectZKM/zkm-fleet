@@ -479,7 +479,7 @@ impl Scheduler {
     }
 
     /// Decide which lower-priority jobs may be stopped to admit higher-priority work.
-    /// Ray-derived capacity/candidate facts come from the adapter; namespace and quota
+    /// Capacity and candidate facts come from the nodes' reports; namespace and quota
     /// state always come from this scheduler.
     pub fn plan_preemption(&self, request: crate::preemption::PreemptionRequest,
     ) -> anyhow::Result<crate::preemption::PreemptionPlan> {

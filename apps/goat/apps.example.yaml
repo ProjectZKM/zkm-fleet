@@ -10,7 +10,7 @@ apps:
     app: goat-proof-builder-v1 # the namespace app (fleetctl app add goat-proof-builder-v1 --spec ... --elf-id ...)
     elf_id: REPLACE_WITH_FLEET_APP_ID # the package's fleet-app-id: the bundle id, not a member ELF
     proof_storage_root: /srv/zkm-fleet/apps/goat
-    machine: REPLACE_WITH_LOCAL_RAY_NODE_HOSTNAME_OR_IP
+    machine: REPLACE_WITH_NODE_HOSTNAME_OR_IP
     replicas: 1
     disabled: true
     # The Groth16 wrap runs on the worker's CPUs; size cpus for it as well as the GPUs.

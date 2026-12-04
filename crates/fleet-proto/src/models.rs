@@ -208,7 +208,7 @@ impl NodeReport {
             let e = &instance.execution;
             let entry = self.entry(&instance.entry_name).ok_or_else(|| anyhow::anyhow!("runtime instance has no app"))?;
             anyhow::ensure!(instance.native_observation_base64.is_none() || entry.native_access(), "native observation requires an access-policy allocation");
-            // A native reservation reports exactly its Ray-granted devices.
+            // A native reservation reports exactly the devices its node claimed.
             let mut ids = std::collections::HashSet::new();
             anyhow::ensure!(instance.gpu_ids.len() == if entry.native_access() { entry.gpus().unwrap_or(0.0) as usize } else { 0 }
                 && instance.gpu_ids.iter().all(|id| !id.is_empty() && id.len() <= 64
@@ -598,7 +598,7 @@ impl RegisterAppRequest {
         if native {
             let services = spec.get("services").and_then(Value::as_array).is_some_and(|v| !v.is_empty());
             let health = spec.get("health_path").map_or(Some("/"), Value::as_str);
-            // Whole GPUs only: shim attaches exactly the device ids Ray granted.
+            // Whole GPUs only: shim attaches exactly the device ids the node claimed.
             let gpus = spec.get("gpus").and_then(Value::as_f64);
             let attached = gpus.is_some_and(|g| g > 0.0) || spec.get("mounts").is_some();
             anyhow::ensure!(!attached || matches!(spec["runtime"]["driver"].as_str(), Some("docker" | "openshell")),
@@ -681,7 +681,7 @@ impl RegisterAppRequest {
     pub const MIN_MEMORY_LIMIT_BYTES: f64 = (6 * 1024 * 1024) as f64;
 
     /// That an app's CPU and memory settings fit its runtime. `cpus` and `memory_gb` are what
-    /// Ray reserves; `cpu_limit` and `memory_limit_gb` are hard limits, which only a shim
+    /// the node reserves; `cpu_limit` and `memory_limit_gb` are hard limits, which only a shim
     /// container (driver docker, tee or tee-simulation) gets, and only when it sets them. A
     /// reservation is a positive whole number of CPUs, except that a shim `kind: app` without
     /// GPUs may reserve 0 or a fraction when it sets `cpu_limit`, `memory_gb` and
@@ -705,7 +705,7 @@ impl RegisterAppRequest {
             let limit = limit.as_f64().unwrap_or(f64::NAN);
             anyhow::ensure!(limit.is_finite() && (Self::MIN_CPU_LIMIT..=Self::MAX_CPUS).contains(&limit),
                 "cpu_limit must be at least {} CPUs", Self::MIN_CPU_LIMIT);
-            anyhow::ensure!(limit + 1e-9 >= cpus, "cpu_limit ({limit}) must be at least cpus ({cpus}), which Ray reserves");
+            anyhow::ensure!(limit + 1e-9 >= cpus, "cpu_limit ({limit}) must be at least cpus ({cpus}), which the node reserves");
         }
         if let Some(limit) = set("memory_limit_gb") {
             let limit = limit.as_f64().unwrap_or(f64::NAN);
@@ -713,7 +713,7 @@ impl RegisterAppRequest {
             anyhow::ensure!(bytes.is_finite() && bytes >= Self::MIN_MEMORY_LIMIT_BYTES && bytes < i64::MAX as f64,
                 "memory_limit_gb must be at least 6 MiB (0.005859375 GiB)");
             if let Some(memory) = entry.memory_gb() {
-                anyhow::ensure!(limit + 1e-12 >= memory, "memory_limit_gb ({limit}) must be at least memory_gb ({memory}), which Ray reserves");
+                anyhow::ensure!(limit + 1e-12 >= memory, "memory_limit_gb ({limit}) must be at least memory_gb ({memory}), which the node reserves");
             }
         }
         if cpus.fract() != 0.0 || cpus == 0.0 {

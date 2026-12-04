@@ -58,10 +58,10 @@ tags and quotas in full are in the [reference](reference.md#namespaces-tags-and-
 
 | Setting | Controls | Change it with |
 |---|---|---|
-| Node capacity | The total pool Fleet may allocate on a machine | `etc/watchdog.env`, first set by the installer's `--cuda` / `--cpus` |
+| Node capacity | The total pool Fleet may allocate on a machine | `node_cpus`, `node_gpus`, `reserved_memory_gb` and `disk_budget_gb` in the node's `apps.yaml`; the installer's `--cpus` / `--cuda` set the first two |
 | App allocation | GPUs and CPUs each replica reserves, the replica count, and a shim app's hard limits | `fleetctl app scale` |
 
-CPU units are logical CPUs, and Ray's pool can be smaller than the hardware.
+CPU units are logical CPUs, and the node's pool can be smaller than the hardware.
 `fleetctl node` shows total and free GPUs and CPUs, and apart from them the CPUs its
 enabled apps reserve (`RESERVED CPUS`) and the sum of their hard limits
 (`CPU LIMITS`, `MEMORY LIMITS GB`): limits beyond the node's CPUs mean its CPUs are
@@ -85,7 +85,7 @@ fleetctl --token-file zkm-owner.token --namespace zkm app scale agent \
   --cpus 0 --cpu-limit 2 --memory-limit-gb 2   # a shim app that reserves no CPU, capped
 ```
 
-`--cpus`, `--gpus` and `--replicas` set what Ray reserves. `--cpu-limit` (CPUs,
+`--cpus`, `--gpus` and `--replicas` set what the node reserves. `--cpu-limit` (CPUs,
 fractions allowed) and `--memory-limit-gb` (GiB) set a shim app's hard limits per
 replica; `--cpus 0` or a fraction needs both, and `memory_gb` in the app's settings
 ([reference](reference.md#apps)).
@@ -103,12 +103,11 @@ elsewhere removes it too, unless its entry is anchored to the machine (`machine`
 Resources are per replica, and the app's current allocation counts toward the room
 for its new one. Scaling never adds node capacity.
 
-A node's pool is `RAY_NUM_CPUS` and `CUDA_VISIBLE_DEVICES` in its `etc/watchdog.env`;
-empty means detect CPUs automatically, and no GPUs. Changing it restarts Ray, so
-follow the [maintenance procedure](maintenance.md#changing-a-nodes-capacity). Local
-Ray listens on ports 6379–6381, 52365, 8080 (metrics) and 10002–19999 (workers);
-where another service holds one, set `RAY_METRICS_EXPORT_PORT`,
-`RAY_MIN_WORKER_PORT` and `RAY_MAX_WORKER_PORT` there.
+A node's pool is `node_cpus` and `node_gpus` in its `apps.yaml`; left out, the node
+counts its CPUs and GPUs. Its memory is the machine's less `reserved_memory_gb`
+(default 4), and `disk_budget_gb` (default 0) is what members' disks may take. Its
+agent reads them when it starts, so follow the
+[maintenance procedure](maintenance.md#changing-a-nodes-capacity).
 
 ## Apps and batches
 
@@ -209,8 +208,8 @@ tail -f ~/app/fleet/work/logs/ethproofs-v5-gpu-0.node.log   # the EthProofs work
 ```
 
 For an offline node, check its supervisor and its logs (`watchdog.log` and `node.log`
-with cron, `journalctl -u zkm-fleet-node -u zkm-fleet-ray -u zkm-fleet-shim` with
-systemd), `ray.log`, the gateway URL, the cluster token and CA trust. For a stalled
+with cron, `journalctl -u zkm-fleet-node -u zkm-fleet-shim` with
+systemd), the gateway URL, the cluster token and CA trust. For a stalled
 app, read its worker or container logs and reporting errors. EthProofs retries failed
 blocks: diagnose the error rather than move the cursor ahead.
 [Maintenance](maintenance.md#troubleshooting) has more.

@@ -1,6 +1,6 @@
 //! Preemption planning for job and persistent-app work.
 //!
-//! Ray remains responsible for reporting free capacity and actually stopping actors.
+//! Nodes report their free capacity and stop what is preempted.
 //! Scheduler owns the namespace, priority, and quota decision so those rules have one source.
 
 use crate::quota::{Allocation, Quota};
@@ -174,7 +174,7 @@ fn validate(r: &PreemptionRequest) -> anyhow::Result<()> {
                 && n.cpus.is_finite()
                 && n.gpus >= 0.0
                 && n.cpus >= 0.0,
-            "invalid Ray capacity"
+            "invalid node capacity"
         );
     }
     for c in &r.candidates {

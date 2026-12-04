@@ -450,7 +450,7 @@ class RuntimeBook:
 def launch_limits(spec: AppReplicaSpec) -> dict[str, int | None]:
     """The container's hard CPU and memory limits; the shim sets none for a null.
     An entry's `cpu_limit` and `memory_limit_gb`, when it sets them, are those
-    limits. Otherwise a revision 2 Docker launch has none: Ray's reservation of
+    limits. Otherwise a revision 2 Docker launch has none: the node ledger's claim of
     `cpus` and `memory_gb` alone accounts for them; revision 1 and TEE launches
     set those. A replica that reserves no CPU also gets a low CPU weight; an
     entry without the new settings sends exactly the request it always has."""

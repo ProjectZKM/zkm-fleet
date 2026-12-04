@@ -70,7 +70,7 @@ impl WorkloadController {
             .collect();
         let mut gpus = 0.0;
         let mut cpus = 0.0;
-        // Ray's memory reservation and the containers' hard limits, over the replicas that set them.
+        // The memory reservation and the containers' hard limits, over the replicas that set them.
         let (mut memory, mut cpu_limit, mut memory_limit) = (None::<f64>, None::<f64>, None::<f64>);
         let mut replicas = 0u64;
         let mut nodes = std::collections::BTreeSet::new();

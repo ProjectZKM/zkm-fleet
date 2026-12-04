@@ -1938,7 +1938,7 @@ async fn app_reservations_count_against_namespace_quota() {
 }
 
 /// Machine execution commands are delivered on the authenticated control listener;
-/// a client needs no route to the machine or Ray itself.
+/// a client needs no route to the machine itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn machine_heartbeat_requires_cluster_token_and_populates_control_plane_nodes() {
     use fleet_proto::fleet::v1::{worker_service_client::WorkerServiceClient, WorkerHeartbeatRequest,

@@ -46,13 +46,14 @@ curl -fsSL https://raw.githubusercontent.com/ProjectZKM/zkm-fleet/v0.2.14/deploy
   --prefix "$HOME/app/fleet" --etc "$HOME/app/fleet/etc" --cuda 0,1,2,3 --cpus 32
 ```
 
-Omit `--cuda` for a CPU-only node and `--cpus` to let Ray detect capacity. The
-node needs outbound HTTPS (HTTP/2) to port 8905. A cron watchdog keeps Ray and
-the agent running. With `--no-cron` the installer adds no watchdog and starts neither:
-supervise both yourself, as `deploy/fleet-watchdog.sh` does (it starts Ray with
-`deploy/ray-start.sh` and the agent with `deploy/node-start.sh`). Re-running the
-installer keeps the node's settings in `etc/watchdog.env` (name, CUDA devices, CPUs,
-CA, work and jobs directories) unless you pass their flags again.
+`--cpus` and `--cuda` set `node_cpus` and `node_gpus` in `etc/apps.yaml`: the CPUs and
+GPUs the node hands out. Omit `--cuda` for a CPU-only node and `--cpus` to let the node
+count its CPUs (without `node_gpus` it uses every GPU `nvidia-smi` lists). The
+node needs outbound HTTPS (HTTP/2) to port 8905. A cron watchdog keeps
+the agent running. With `--no-cron` the installer adds no watchdog and starts nothing:
+supervise `deploy/node-start.sh` yourself, as `deploy/fleet-watchdog.sh` does. Re-running the
+installer keeps the node's settings in `etc/watchdog.env` (name, CA, work and jobs
+directories) and its `node_cpus` and `node_gpus` unless you pass their flags again.
 Configure the node's apps and batches in `etc/apps.yaml` and `etc/batches.yaml`
 (see the [app](../deploy/apps.example.yaml) and
 [batch](../deploy/batches.example.yaml) examples).
@@ -66,15 +67,14 @@ fleetctl node gpu-1
 ### Nodes with persistent shim services
 
 For a package containing `trusted-shim-runtime`, add `--with-shim` to the node
-installation command. It requires systemd and sudo access. This installs three
-independent units: `zkm-fleet-node.service`, `zkm-fleet-ray.service`, and
-`zkm-fleet-shim.service`; it does not install a new cron entry. Existing watchdog
+installation command. It requires systemd and sudo access. This installs two
+independent units, `zkm-fleet-node.service` and `zkm-fleet-shim.service`; it does not install a new cron entry. Existing watchdog
 entries read `FLEET_NODE_SUPERVISED=1` from the same `watchdog.env`.
 
 For the first supervisor conversion, comment out the node's watchdog line with
 `crontab -e` (cron would restart the agent within a minute), then stop only the
 existing control agent with SIGTERM to `fleet-node` and wait for it to exit; leave
-Ray, shim and application containers running. The installer takes `node-agent.lock`
+the shim and application containers running. The installer takes `node-agent.lock`
 before replacing files and refuses a live agent. Restore the cron line afterwards:
 with `FLEET_NODE_SUPERVISED=1` in `watchdog.env` it leaves the agent to systemd.
 After conversion, use `fleet-ctl node upgrade` for upgrades. A failed service handover
@@ -97,14 +97,34 @@ recorded in `VERSION`). The installer stages it under
 it: without `shim_network.tunnel_binary` the existing transport is kept. Selecting
 it is a [maintenance step](maintenance.md#execution-node).
 The installer preserves existing YAML text and mode, validates the pinned binary's
-hash and publishes it atomically. The Ray service runs its watchdog every 30 seconds,
-including temp-link repair, while the node waits for shim readiness before connecting.
+hash and publishes it atomically. The node waits for shim readiness before connecting.
 
 An existing stdio shim allocation keeps its
 transport and executable: the installer refuses to silently convert it to daemon
 mode. Introduce daemon mode on a new node, or explicitly drain and clean up those
-shim allocations first. Existing Ray processes are left running; moving Ray itself
-under a different service supervisor is a separate maintenance operation.
+shim allocations first.
+
+### Nodes that run members
+
+Members of [member-mode apps](reference.md#members) each get an image-file disk with a
+hard size, which a small root helper, `trusted-shim-disk` (in the release's `bin/`),
+creates, mounts and deletes under `/var/lib/trusted-shim/disks`. It needs util-linux and
+e2fsprogs. Install it root-owned, let the node's user run exactly it through sudo, and
+name it and the space members' disks may take in `etc/apps.yaml`:
+
+```bash
+sudo install -o root -g root -m 0755 bin/trusted-shim-disk /usr/local/libexec/trusted-shim-disk
+echo "$USER ALL=(root) NOPASSWD: /usr/local/libexec/trusted-shim-disk" | sudo tee /etc/sudoers.d/trusted-shim-disk
+```
+
+```yaml
+shim_disk_helper: /usr/local/libexec/trusted-shim-disk
+disk_budget_gb: 2000      # what members' disk images may take, in GiB
+```
+
+The persistent shim reads `shim_disk_helper` when `zkm-fleet-shim.service` starts. A
+node reports `shim-members-v1`, and takes members, once its shim has the disk helper
+and `disk_budget_gb` is above 0.
 
 ### Trustee Attestation Service
 

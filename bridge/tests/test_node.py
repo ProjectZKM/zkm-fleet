@@ -1065,6 +1065,17 @@ def test_removing_a_member_mode_app_stops_its_members_and_deleting_it_removes_th
     assert not list(agents.ledger.claims()) and not list(agents.members.all())
 
 
+def test_a_member_mode_entry_is_ready_and_started_and_cleaned_once_its_members_stop(agents):
+    # The scheduler starts no replicas of it: an enabled entry is as it should be.
+    set_member(agents, "s1")
+    [entry] = agents.report()["apps"]
+    assert entry["ready"] and entry["started"] and not entry["cleaned"]
+    raw = yaml.safe_load(agents.apps_file.read_text())["apps"][0]
+    agents.set_app({"app": raw, "disabled": True})
+    [entry] = agents.report()["apps"]
+    assert entry["cleaned"]
+
+
 def test_reports_carry_member_rows_and_list_every_member_now_and_then(agents, monkeypatch):
     set_member(agents, "s1")
     first = agents.report()

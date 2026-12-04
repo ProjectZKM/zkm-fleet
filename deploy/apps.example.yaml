@@ -22,7 +22,7 @@ apps:
     proof_storage_root: /srv/ethproofs # app endpoint and every eligible replica access this path
     replicas: 1
     gpus: 2
-    cpus: 48                           # Ray reserves them for the GPU server and the worker together
+    cpus: 48                           # the node reserves them for the GPU server and the worker together
     memory_gb: 256
     shm_gb: 64
     image: REGISTRY/PROOF@sha256:REPLACE
@@ -57,7 +57,7 @@ apps:
       ZIREN_FUSE_LEAVES: "1"
       ZIREN_REDUCE_OVERLAP: "1"
       TMPDIR: /dev/shm
-  # An agent that reserves no CPU: Ray reserves its memory_gb only, and its replicas
+  # An agent that reserves no CPU: the node reserves its memory_limit_gb only, and its replicas
   # share the node's CPUs with a low weight (64, against Docker's 1024). cpu_limit and
   # memory_limit_gb are each container's hard limits, which cpus 0 requires. Its node's
   # shim needs the runtime-cpu-shares-v1 feature.
