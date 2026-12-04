@@ -736,7 +736,7 @@ async fn heartbeat_fences_duplicate_sessions_and_registers_local_node_capacity()
     });
     c.report("gpu", "first", report).await.unwrap();
     assert!(c.report("gpu", "second", inventory(&ns)).await.is_err());
-    assert_eq!(c.worker_status()[0]["backend"], "ray-local");
+    assert_eq!(c.worker_status()[0]["backend"], "shim");
     assert_eq!(c.worker_status()[0]["agent_version"], "v0.1.6");
     let hardware = &c.worker_status()[0]["hardware"];
     assert_eq!((hardware["cpu_arch"].as_str(), hardware["cpu_model"].as_str()), (Some("x86_64"), Some("AMD EPYC 9654")));

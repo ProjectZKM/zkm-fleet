@@ -599,7 +599,7 @@ impl WorkloadController {
                 cpu_limits += e.cpu_limit().unwrap_or(0.0) * n;
                 memory_limits += e.memory_limit_gb().unwrap_or(0.0) * n;
             }
-            json!({"id":id,"name":id,"backend":"ray-local",
+            json!({"id":id,"name":id,"backend":"shim",
                 "reserved_cpus":reserved,"cpu_limits":cpu_limits,"memory_limits_gb":memory_limits,
                 "gpus":w.report.total_gpus,"cpus":w.report.total_cpus,"machine":w.report.machine,
                 "agent_version":w.report.agent_version,"hardware":w.report.hardware,

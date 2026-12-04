@@ -15,7 +15,7 @@ fn node_views_show_total_and_free_cpu_gpu_resources_and_the_hard_limits_apart() 
             ));
             std::fs::write(&token, "test-admin").unwrap();
             let node = serde_json::json!({
-                "id": "gpu-box", "name": "gpu-box", "backend": "ray-local",
+                "id": "gpu-box", "name": "gpu-box", "backend": "shim",
                 "gpus": 8, "cpus": 48, "free_gpus": 2, "free_cpus": 0,
                 "reserved_cpus": 40, "cpu_limits": 6.5, "memory_limits_gb": 12,
                 "machine": "gpu-machine", "ready": true, "draining": false,
@@ -131,7 +131,7 @@ fn node_views_show_total_and_free_cpu_gpu_resources_and_the_hard_limits_apart() 
                         .collect();
                     assert_eq!(
                         cells,
-                        ["gpu-box", "ray-local", "v0.1.6", "8", "48", "2", "0", "40", "6.5", "12"],
+                        ["gpu-box", "shim", "v0.1.6", "8", "48", "2", "0", "40", "6.5", "12"],
                         "{text}"
                     );
                 }

@@ -1961,7 +1961,7 @@ async fn machine_heartbeat_requires_cluster_token_and_populates_control_plane_no
     assert_eq!(worker.heartbeat(request).await.unwrap().into_inner().heartbeat_secs,2);
     let status = admin_curl(&h,&[&format!("{}/status",h.http)]);
     let status: serde_json::Value = serde_json::from_str(&status).unwrap();
-    assert!(status["nodes"].as_array().unwrap().iter().any(|n| n["name"]=="gpu-1" && n["backend"]=="ray-local"));
+    assert!(status["nodes"].as_array().unwrap().iter().any(|n| n["name"]=="gpu-1" && n["backend"]=="shim"));
 }
 
 /// One agent session at a time drives a worker. An agent that stops ends its own session, and
