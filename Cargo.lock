@@ -9263,7 +9263,7 @@ dependencies = [
 [[package]]
 name = "trusted-attestation-types"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#7481695b9319be73c8f499c39add76ab2ad85ddf"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#00e67ad207cfd9049b2bf9fb83e163031424a406"
 dependencies = [
  "anyhow",
  "hex",
@@ -9408,7 +9408,7 @@ dependencies = [
 [[package]]
 name = "trusted-shim"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#7481695b9319be73c8f499c39add76ab2ad85ddf"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#00e67ad207cfd9049b2bf9fb83e163031424a406"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
