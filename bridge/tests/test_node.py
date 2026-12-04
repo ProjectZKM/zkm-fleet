@@ -952,13 +952,13 @@ def step(executor, name):
 def test_a_member_start_claims_its_disk_and_run_and_binds_a_generation(agents):
     assert set_member(agents, "s1", env={"A": "1"}) == ({"member": "m1", "state": "starting", "generation": 1}, None)
     disk, run = agents.ledger.get("disk:agents@m1"), agents.ledger.get("member:agents@m1")
-    assert disk.disk_bytes == disk_image_bytes(1) and (disk.cpus, disk.memory_bytes) == (0, 0)
+    assert disk.disk_bytes == disk_image_bytes(1, 8192) and (disk.cpus, disk.memory_bytes) == (0, 0)
     assert (run.cpus, run.memory_bytes, run.disk_bytes) == (0, GIB, 0)
     assert agents.supervisor.names() == {"agents@m1"}
     record = agents.runtimes.read("agents@m1")
     assert (record.execution.workload, record.execution.allocation_id, record.execution.generation) == ("agents", "m1", 1)
     options = record.request["driver_options"]
-    assert options["disks"] == [{"name": "home", "target": "/home/agent", "bytes": disk_image_bytes(1)}]
+    assert options["disks"] == [{"name": "home", "target": "/home/agent", "bytes": disk_image_bytes(1, 8192), "bytes_per_inode": 8192}]
     assert options["network"] == "isolated" and options["isolation"]["read_only_root"]
     assert record.request["environment"]["A"] == "1" and record.request["environment"]["HOME"] == "/home/agent"
     member = agents.members.read("agents", "m1")
@@ -1038,10 +1038,10 @@ def test_a_members_disk_does_not_shrink(agents):
     set_member(agents, "s1", shape={**SMALL, "disk_gb": 2})
     result, error = set_member(agents, "s2", shape=SMALL)
     assert "does not shrink" in error
-    assert agents.ledger.get("disk:agents@m1").disk_bytes == disk_image_bytes(2)
+    assert agents.ledger.get("disk:agents@m1").disk_bytes == disk_image_bytes(2, 8192)
     # It grows in place.
     assert set_member(agents, "s3", shape={**SMALL, "disk_gb": 3})[1] is None
-    assert agents.ledger.get("disk:agents@m1").disk_bytes == disk_image_bytes(3)
+    assert agents.ledger.get("disk:agents@m1").disk_bytes == disk_image_bytes(3, 8192)
 
 
 def test_a_member_the_node_has_no_room_for_claims_no_run(agents):

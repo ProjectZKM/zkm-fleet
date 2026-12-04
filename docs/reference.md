@@ -362,7 +362,9 @@ Its spec sets `members`, and no `replicas` (or 0) and no `gpus` (or 0):
   it unless the app's `env` sets them.
 - Each shape sets `memory_limit_gb` and `disk_gb` (more than 0, at most 16384), and may set
   `cpus` (default 0), `cpu_limit` (required with `cpus: 0`, at least `cpus`) and
-  `memory_gb` (at most its limit). Shape names are lowercase letters, digits and `-`.
+  `memory_gb` (at most its limit), and `bytes_per_inode` (a power of two from 1024 to
+  65536, default 8192): its disk has one file slot per that many bytes, so 8192 gives a
+  5 GiB disk about 655000 files. Shape names are lowercase letters, digits and `-`.
 - It runs on shim Docker as `kind: app`, without extensions or a native policy, on
   `port_base: 0` with a `container_port`, as a numeric `user` (`uid:gid`) that owns its
   members' disks. `user` is an administrator's setting, so an administrator creates it.
@@ -400,8 +402,9 @@ member it held marks the member `failed`; starting it creates it anew.
 **Placement and room.** A new member goes, for good, to the live, ready node that
 reports `shim-members-v1` and the app's runtime, is not draining, has room for its disk,
 and has room for the most members of its shape running. Its node creates the app's
-entry the first time. A member's disk claims `disk_image_bytes(disk_gb)` of its node's
-disk budget, `ceil(disk_gb × 2³⁰ × 1.08 / 2²⁰)` MiB plus 64 MiB, from its creation to
+entry the first time. A member's disk claims `disk_image_bytes(disk_gb, bytes_per_inode)`
+of its node's disk budget, `ceil(disk_gb × 2³⁰ × (1 + 256 / bytes_per_inode + 0.0175) / 2²⁰)`
+MiB plus 64 MiB (the 256-byte file slots and the journal), from its creation to
 its deletion; while it runs it also claims its shape's `cpus` and `memory_limit_gb` (its
 `memory_gb` on a node with `memory_overcommit: true`). A start needs that room free on its
 node.

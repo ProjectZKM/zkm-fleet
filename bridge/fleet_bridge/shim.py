@@ -26,7 +26,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
-from .model import (MEMBER_ISOLATION, AppReplicaSpec, AppRuntime, ControlPlaneConfig, ExecutorKind, Record,
+from .model import (MEMBER_ISOLATION, AppReplicaSpec, AppRuntime, ControlPlaneConfig, ExecutorKind, MemberShape, Record,
                     ReplicaHealth, RuntimeIdentity, ServiceProtocol, to_dict)
 
 CAPABILITY = "shim-docker-v1"
@@ -236,7 +236,8 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
             (HOST_NETWORK_CAPABILITY, "docker" in value.get("drivers", []) and "runtime-network-v1" in features),
             (BATCH_CAPABILITY, "docker" in value.get("drivers", []) and all(f in features for f in BATCH_FEATURES)),
             (ISOLATION_CAPABILITY, isolating),
-            (MEMBERS_CAPABILITY, isolating and "runtime-disks-v1" in features and config.disk_budget_gb > 0),
+            (MEMBERS_CAPABILITY, isolating and "runtime-disks-v1" in features
+             and "runtime-disk-inode-ratio-v1" in features and config.disk_budget_gb > 0),
         ) if supported and local]
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return []
@@ -545,7 +546,9 @@ def launch_request(spec: AppReplicaSpec) -> dict[str, Any]:
         if spec.disk_bytes is None:
             raise ValueError("a member launches with its disk")
         target = app.members.disk_target
-        revised["disks"] = [{"name": "home", "target": target, "bytes": spec.disk_bytes}]
+        shape = MemberShape.load(spec.config["shape"])
+        revised["disks"] = [{"name": "home", "target": target, "bytes": spec.disk_bytes,
+                             "bytes_per_inode": shape.inode_ratio}]
         # Its home and temporary files are on its disk: a rename from /tmp, a tmpfs, would cross filesystems.
         environment.setdefault("HOME", target)
         environment.setdefault("TMPDIR", target)

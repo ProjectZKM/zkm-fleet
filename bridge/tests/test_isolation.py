@@ -74,7 +74,7 @@ def test_a_member_launch_is_isolated_on_the_isolated_network_with_its_disk_as_ho
         "agents@alice", "agents", "alice", 1)
     assert options["isolation"] == MEMBER_ISOLATION.to_shim()
     assert options["network"] == "isolated" and options["log"] == shim.LOG_LIMIT
-    assert options["disks"] == [{"name": "home", "target": "/home/agent", "bytes": disk_image_bytes(5)}]
+    assert options["disks"] == [{"name": "home", "target": "/home/agent", "bytes": disk_image_bytes(5, 8192), "bytes_per_inode": 8192}]
     assert (options["port"], options["container_port"], options["user"], options["gpus"]) == (0, 8080, "1000:1000", [])
     # Its home and temporary files are on its disk; its own variables over the app's.
     assert request["environment"] == {"MODE": "agent", "TOKEN": "member", "HOME": "/home/agent", "TMPDIR": "/home/agent"}
@@ -133,6 +133,9 @@ def test_a_node_isolates_and_runs_members_only_as_its_daemon_says(monkeypatch):
     assert shim.ISOLATION_CAPABILITY in shim.capabilities(config)
     assert shim.MEMBERS_CAPABILITY not in shim.capabilities(config)
     reply["features"].append("runtime-disks-v1")
+    # Its disks also need their file-slot ratio set when they are created.
+    assert shim.MEMBERS_CAPABILITY not in shim.capabilities(config)
+    reply["features"].append("runtime-disk-inode-ratio-v1")
     assert shim.MEMBERS_CAPABILITY in shim.capabilities(config)
     # Without a disk budget the node takes no members' disks.
     assert shim.MEMBERS_CAPABILITY not in shim.capabilities(replace(config, disk_budget_gb=0))

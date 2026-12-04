@@ -117,7 +117,7 @@ def launch_spec(member: Member, template: dict[str, Any], cluster: ControlPlaneC
     config = {"member": member.key, "revision": member.revision, "env": member.env, "shape": shape.dump(),
               "env_once": sorted(env_once or {}), "shim_binary": cluster.shim_binary, "shim_state_dir": cluster.shim_state_dir}
     return AppReplicaSpec(name=member.name, index=0, app=app, cluster=cluster, config=config,
-                          member=member.key, disk_bytes=disk_image_bytes(shape.disk_gb))
+                          member=member.key, disk_bytes=disk_image_bytes(shape.disk_gb, shape.inode_ratio))
 
 
 class Members:
