@@ -65,10 +65,6 @@ BATCH_FEATURES = ("runtime-run-to-completion-v1", "runtime-exit-status-v1", "run
                   "runtime-network-v1", "runtime-long-stop-v1")
 
 
-def _digest(config: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
-
-
 def binding_hash(spec: AppReplicaSpec) -> str:
     """The full digest of the replica's own mapping from the apps file, which persisted
     allocations compare against: a bridge upgrade never replaces a running app by
@@ -77,17 +73,14 @@ def binding_hash(spec: AppReplicaSpec) -> str:
     config = {k: v for k, v in spec.config.items() if k not in ("priority", "shim_binary")}
     if isinstance(network := config.get("shim_network"), dict):
         config["shim_network"] = {k: v for k, v in network.items() if k != "tunnel_binary"}
-    return _digest(config)
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
 def same_generation(record: "Allocation", spec: AppReplicaSpec) -> bool:
     """Whether `record`'s allocation is the generation `spec` describes. A newer shim over
-    the same state directory, in the same mode, takes over its predecessor's executions.
-    A record bound before the digest left the programs out matches while the apps file
-    still names the ones it was bound with."""
-    if record.state_dir != spec.cluster.shim_state_dir or record.daemon != spec.cluster.shim_daemon:
-        return False
-    return record.spec in (binding_hash(spec), _digest({k: v for k, v in spec.config.items() if k != "priority"}))
+    the same state directory, in the same mode, takes over its predecessor's executions."""
+    return (record.replica is not None and record.spec == binding_hash(spec)
+            and record.state_dir == spec.cluster.shim_state_dir and record.daemon == spec.cluster.shim_daemon)
 
 
 def spec_hash(spec: AppReplicaSpec) -> str:
@@ -175,7 +168,6 @@ def _helper_problem(path: str) -> str | None:
     if not mode & 0o111:
         return "not executable"
     return None
-
 
 
 def capabilities(config: ControlPlaneConfig) -> list[str]:
@@ -373,7 +365,7 @@ class Allocation(Record):
     stop_timeout_s: int = 30
     # The replica as bound (its spec, with execution, revision and GPU ids) and the launch
     # request sent for it: what a restarted node adopts and replays, whatever apps.yaml
-    # says by then. Records written before the node ledger have neither.
+    # says by then. A native-access app's has no request.
     replica: dict[str, Any] | None = None
     request: dict[str, Any] | None = None
 
@@ -421,9 +413,11 @@ class RuntimeBook:
         if previous and not previous.cleaned:
             if not same_generation(previous, spec):
                 raise ValueError("active shim allocation differs; drain and clean it before changing settings")
-            if previous.binary != spec.cluster.shim_binary or previous.spec != binding_hash(spec):
+            if previous.binary != spec.cluster.shim_binary:
                 previous = self.follow(spec.name, previous, spec)
-            return previous.bound() or replace(spec, execution=previous.execution, launch_revision=previous.launch_revision)
+            bound = previous.bound()
+            assert bound is not None  # same_generation holds only a bound record
+            return bound
         if previous and previous.execution.lease_id == command_id:
             raise ValueError("completed allocation cannot be relaunched by replay")
         execution = RuntimeIdentity(namespace=spec.app.namespace, workload=spec.app.app,
@@ -441,11 +435,12 @@ class RuntimeBook:
         return bound
 
     def follow(self, name: str, record: Allocation, spec: AppReplicaSpec) -> Allocation:
-        """`record`, of the generation `spec` describes, as `spec` has it now: its shim
-        binary and digest, and the replica it binds with the node's current programs."""
+        """`record`, of the generation `spec` describes, served from now on by `spec`'s shim
+        binary: the replica it binds names the node's current programs."""
         bound = record.bound()
-        moved = replace(record, binary=spec.cluster.shim_binary, spec=binding_hash(spec),
-                        replica=None if bound is None else replace(bound, cluster=spec.cluster, config=spec.config).dump())
+        assert bound is not None
+        moved = replace(record, binary=spec.cluster.shim_binary,
+                        replica=replace(bound, cluster=spec.cluster, config=spec.config).dump())
         self.write(name, moved)
         return moved
 
@@ -921,21 +916,6 @@ def permanent_refusal(refusal: ShimRejected) -> bool:
     return any(reason in str(refusal) for reason in PERMANENT_REFUSALS)
 
 
-def container_gpus(runtime_id: str) -> list[str] | None:
-    """The GPU ids a shim container was created with, sorted; None if Docker cannot tell."""
-    if not CONTAINER_NAME.fullmatch(runtime_id):
-        return None
-    try:
-        result = subprocess.run([*DOCKER, "container", "inspect", "--format", "{{json .HostConfig.DeviceRequests}}",
-            "--", runtime_id], capture_output=True, text=True, env=_docker_env(), timeout=IMAGE_CHECK_TIMEOUT_S)
-        if result.returncode != 0:
-            return None
-        requests = json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-    return sorted(str(d) for r in requests or [] for d in r.get("DeviceIDs") or [])
-
-
 class Replica:
     """One bound app replica or member under the node's supervision (reconcile.Supervisor).
 
@@ -1009,16 +989,7 @@ class ShimReplica(Replica):
         spec, docker = self.spec, self.spec.app.runtime.driver == "docker"
         if missing := required_capabilities(spec) - set(self.capabilities):
             raise RuntimeError(f"shim no longer supports the admitted runtime: it lacks {', '.join(sorted(missing))}")
-        try:
-            status = self.start(pull=docker)
-        except ShimRejected as refusal:
-            if OWNERSHIP_REFUSAL not in str(refusal):
-                raise
-            # A record from before the node ledger replays a request formed again, which
-            # the shim refuses if it differs from the one it runs. The execution is still
-            # this allocation's: adopt it as it runs.
-            status = self.call({"operation": "inspect", "execution": spec.execution})
-            logging.getLogger(__name__).info("adopted the running execution of %s", spec.name)
+        status = self.start(pull=docker)
         if status.get("state") == "stopped" and self.resumable:
             # Its container exited while nothing watched it (a restart, a reboot): the
             # replayed launch starts nothing, so start that same container again.

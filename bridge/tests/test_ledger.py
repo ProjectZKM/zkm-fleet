@@ -123,18 +123,3 @@ def test_a_disk_counts_its_whole_image():
     assert disk_image_bytes(5) == (5530 + 64) * 2**20
     assert disk_image_bytes(1) == (1106 + 64) * 2**20
     assert disk_image_bytes(0.5) % 2**20 == 0 and disk_image_bytes(0.5) > 0.5 * 1.08 * GiB
-
-
-def test_a_container_s_gpus_are_read_from_docker(monkeypatch):
-    run = Mock(return_value=Mock(returncode=0, stdout='[{"Driver":"nvidia","DeviceIDs":["5","3"]}]'))
-    monkeypatch.setattr(shim.subprocess, "run", run)
-    name = "trusted-shim-" + "a" * 64
-    assert shim.container_gpus(name) == ["3", "5"]
-    assert run.call_args.args[0][-2:] == ["--", name]
-    run.return_value = Mock(returncode=0, stdout="null")
-    assert shim.container_gpus(name) == []
-    run.return_value = Mock(returncode=1, stdout="")
-    assert shim.container_gpus(name) is None
-    # Only the shim's own containers are asked about.
-    run.reset_mock()
-    assert shim.container_gpus("../other") is None and not run.called

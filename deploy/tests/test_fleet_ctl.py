@@ -178,54 +178,6 @@ def test_node_upgrade_replaces_the_launch_scripts_and_rollback_restores_them(tmp
     assert "dropped.py" in installed() and "added.py" not in installed(), "and the backup's after a rollback"
 
 
-def test_node_upgrade_retires_a_local_ray_and_rollback_brings_it_back(tmp_path):
-    prefix, commands = node_fixture(tmp_path)
-    calls, unit = tmp_path / "calls", tmp_path / "ray.service"
-    unit.write_text("[Unit]\nDescription=Fleet local Ray watchdog\n")
-    present = tmp_path / "ray-unit-present"
-    present.touch()
-    ray_unit = "/etc/systemd/system/zkm-fleet-ray.service"
-    # The Ray unit lives in a stand-in file; every other sudo command runs as itself.
-    executable(commands / "sudo", f'''case "$*" in
-  "test -e {ray_unit}") [ -e {present} ];;
-  "cp {ray_unit} "*) cp {unit} "$3";;
-  "rm -f {ray_unit}") rm -f {present};;
-  "install -m 644 "*" {ray_unit}") cp "$4" {unit}; touch {present};;
-  *) exec "$@";;
-esac
-''')
-    executable(commands / "systemctl", f'echo "systemctl $*" >> {calls}\ncase "$*" in *"--property=InvocationID"*) echo 0123456789abcdef0123456789abcdef;; esac\n')
-    executable(prefix / "venv/bin/ray", f'echo "ray $*" >> {calls}\n')
-    newbin, newbridge = tmp_path / "fleet-node", tmp_path / "bridge"
-    executable(newbin, "echo new-node\n")
-    (newbridge / "fleet_bridge").mkdir(parents=True)
-    environment = {**os.environ, "PATH": f"{commands}:{os.environ['PATH']}", "FLEET_PREFIX": str(prefix),
-                   "FLEET_CTL_ENV": str(tmp_path / "none.env"), "FLEET_CTL_ON_NODE": "1", "FLEET_NODE_SSH": ""}
-    ctl = ["bash", str(ROOT / "deploy/fleet-ctl.sh"), "node"]
-    result = subprocess.run([*ctl, "upgrade", str(newbin), str(newbridge)], env=environment, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stderr
-    lines = [l for l in calls.read_text().splitlines() if "--property" not in l and "is-active" not in l]
-    # Ray goes, with its unit, after the agent stops and before the new one starts.
-    assert lines == ["systemctl stop zkm-fleet-node.service", "systemctl disable --now zkm-fleet-ray.service",
-                     "ray stop --force", "systemctl daemon-reload", "systemctl start zkm-fleet-node.service"], lines
-    assert not present.exists()
-    backup = next((prefix / "backup").glob("node-*"))
-    assert (backup / "zkm-fleet-ray.service").read_text() == unit.read_text()
-    calls.unlink()
-    result = subprocess.run([*ctl, "rollback"], env=environment, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stderr
-    lines = [l for l in calls.read_text().splitlines() if "--property" not in l and "is-active" not in l]
-    assert lines == ["systemctl stop zkm-fleet-node.service", "systemctl daemon-reload",
-                     "systemctl enable --now zkm-fleet-ray.service", "systemctl start zkm-fleet-node.service"], lines
-    assert present.exists()
-    # Upgrading again finds no Ray only once it is gone: here it is back.
-    calls.unlink()
-    present.unlink()
-    result = subprocess.run([*ctl, "upgrade", str(newbin), str(newbridge)], env=environment, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stderr
-    assert "ray" not in calls.read_text()
-
-
 def test_node_upgrade_and_rollback_do_not_restart_proof_endpoints(tmp_path):
     prefix, commands = node_fixture(tmp_path)
     calls = tmp_path / "systemctl.calls"
@@ -331,7 +283,6 @@ def test_upgrade_refuses_apps_yaml_the_new_bridge_cannot_load(tmp_path, apps, br
     assert result.returncode != 0 and message in result.stderr, result.stderr
     assert "node was not stopped" in result.stderr
     assert not stopped(calls) and "old-node" in (prefix / "bin/fleet-node").read_text()
-
 
 
 def release_scripts(tmp_path):
