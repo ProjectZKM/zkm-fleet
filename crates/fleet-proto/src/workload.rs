@@ -54,10 +54,15 @@ impl Resources {
     }
 }
 
-/// The image a member's disk of `disk_gb` usable GiB takes: its filesystem's overhead and
-/// slack included. The node's ledger counts the same.
-pub fn disk_image_bytes(disk_gb: f64) -> u64 {
-    (disk_gb * GIB * 1.08 / MIB).ceil() as u64 * (1 << 20) + (64 << 20)
+/// A member disk's bytes per file slot (ext4 inode) unless its shape sets another.
+pub const DEFAULT_BYTES_PER_INODE: u64 = 8192;
+
+/// The image a member's disk of `disk_gb` usable GiB, with a file slot per `bytes_per_inode`,
+/// takes: its filesystem's overhead (a 256-byte inode per slot, and the journal) and slack
+/// included. The node's ledger counts the same.
+pub fn disk_image_bytes(disk_gb: f64, bytes_per_inode: u64) -> u64 {
+    let overhead = 1.0 + 256.0 / bytes_per_inode as f64 + 0.0175;
+    (disk_gb * GIB * overhead / MIB).ceil() as u64 * (1 << 20) + (64 << 20)
 }
 
 /// A node's `apps.yaml` entry for one app, as a deployment, an app's template, a change's
@@ -276,11 +281,15 @@ impl Shape<'_> {
     pub fn disk_gb(self) -> f64 {
         self.0["disk_gb"].as_f64().unwrap_or(0.0)
     }
+    /// One file slot of its disk per this many bytes.
+    pub fn bytes_per_inode(self) -> u64 {
+        self.0["bytes_per_inode"].as_u64().unwrap_or(DEFAULT_BYTES_PER_INODE)
+    }
     /// What a member of this shape claims of its node: its disk image, and while it runs its
     /// CPUs and its hard memory limit. A node that overcommits memory counts less, its
     /// request; this is the most a member takes.
     pub fn claim(self, running: bool) -> Resources {
-        let disk = disk_image_bytes(self.disk_gb()) as f64;
+        let disk = disk_image_bytes(self.disk_gb(), self.bytes_per_inode()) as f64;
         if !running {
             return Resources { disk, ..Resources::default() };
         }
@@ -946,11 +955,15 @@ mod tests {
 
     #[test]
     fn a_members_disk_counts_its_image_and_a_running_member_its_cpus_and_memory_limit() {
-        // The node's ledger counts the same: ceil_MiB(disk_gb * 2^30 * 1.08) + 64 MiB.
-        assert_eq!([1.0, 5.0, 0.5, 10.3].map(disk_image_bytes), [1226833920, 5865734144, 646971392, 12011438080]);
-        let shape = json!({"cpus": 0.5, "cpu_limit": 1, "memory_limit_gb": 2, "memory_gb": 1, "disk_gb": 1});
-        let disk = 1226833920.0;
+        // The node's ledger counts the same: ceil_MiB(disk_gb * 2^30 * (1 + 256/ratio + 0.0175)) + 64 MiB.
+        assert_eq!([1.0, 5.0, 0.5, 10.3].map(|gb| disk_image_bytes(gb, 8192)), [1193279488, 5697961984, 630194176, 11666456576]);
+        assert_eq!([1.0, 5.0, 0.5, 10.3].map(|gb| disk_image_bytes(gb, 4096)), [1226833920, 5865734144, 646971392, 12011438080]);
+        let mut shape = json!({"cpus": 0.5, "cpu_limit": 1, "memory_limit_gb": 2, "memory_gb": 1, "disk_gb": 1});
+        let disk = 1193279488.0;
         assert_eq!(Shape(&shape).claim(false), Resources { disk, ..Default::default() });
+        shape["bytes_per_inode"] = json!(4096);
+        assert_eq!(Shape(&shape).claim(false), Resources { disk: 1226833920.0, ..Default::default() });
+        shape.as_object_mut().unwrap().remove("bytes_per_inode");
         assert_eq!(Shape(&shape).claim(true), Resources { gpus: 0.0, cpus: 0.5, memory: 2.0 * GIB, disk });
         let app = json!({"kind": "app", "replicas": 0, "gpus": 0, "members": {"max": 3, "disk_target": "/home/agent", "shapes": {"small": shape}}});
         let members = Entry(&app).members().unwrap();

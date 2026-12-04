@@ -120,6 +120,8 @@ def test_adopting_records_what_runs_without_checking_and_keeps_an_existing_claim
 
 def test_a_disk_counts_its_whole_image():
     # ext4's inodes and journal: 8 % more, rounded up to a MiB, and 64 MiB beside.
-    assert disk_image_bytes(5) == (5530 + 64) * 2**20
-    assert disk_image_bytes(1) == (1106 + 64) * 2**20
-    assert disk_image_bytes(0.5) % 2**20 == 0 and disk_image_bytes(0.5) > 0.5 * 1.08 * GiB
+    assert disk_image_bytes(5, 4096) == (5530 + 64) * 2**20
+    assert disk_image_bytes(1, 4096) == (1106 + 64) * 2**20
+    assert disk_image_bytes(0.5, 4096) % 2**20 == 0 and disk_image_bytes(0.5, 4096) > 0.5 * 1.08 * GiB
+    # Half the file slots, half their overhead.
+    assert disk_image_bytes(1, 8192) == (1074 + 64) * 2**20

@@ -523,9 +523,11 @@ impl RegisterAppRequest {
                 && n.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-'),
                 "members: a shape's name is lowercase letters, digits and -, at most 32");
             let fields = shape.0.as_object().ok_or_else(|| anyhow::anyhow!("members: shape {name} must be an object"))?;
-            anyhow::ensure!(fields.keys().all(|k| ["cpus", "cpu_limit", "memory_gb", "memory_limit_gb", "disk_gb"].contains(&k.as_str()))
+            anyhow::ensure!(fields.keys().all(|k| ["cpus", "cpu_limit", "memory_gb", "memory_limit_gb", "disk_gb", "bytes_per_inode"].contains(&k.as_str()))
                 && fields.values().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0)),
-                "members: shape {name} takes cpus, cpu_limit, memory_gb, memory_limit_gb and disk_gb, each a number");
+                "members: shape {name} takes cpus, cpu_limit, memory_gb, memory_limit_gb, disk_gb and bytes_per_inode, each a number");
+            anyhow::ensure!(fields.get("bytes_per_inode").is_none_or(|v| v.as_u64().is_some_and(|v| v.is_power_of_two() && (1024..=65536).contains(&v))),
+                "members: shape {name}'s bytes_per_inode is a power of two from 1024 to 65536");
             let (cpus, limit) = (shape.cpus(), fields.get("cpu_limit").and_then(Value::as_f64));
             let (memory, memory_limit) = (fields.get("memory_gb").and_then(Value::as_f64), shape.memory_limit_gb());
             anyhow::ensure!(cpus <= Self::MAX_CPUS && limit.is_none_or(|l| (Self::MIN_CPU_LIMIT..=Self::MAX_CPUS).contains(&l) && l + 1e-9 >= cpus)
@@ -1248,7 +1250,8 @@ mod tests {
             ("members/shapes", json!({})), ("members/other", json!(1)), ("members/shapes/Big", json!({"cpus":1,"memory_limit_gb":1,"disk_gb":1})),
             ("members/shapes/small/cpu_limit", Value::Null), ("members/shapes/small/memory_gb", json!(2)),
             ("members/shapes/small/disk_gb", json!(0)), ("members/shapes/small/memory_limit_gb", Value::Null),
-            ("members/shapes/small/swap", json!(1))] {
+            ("members/shapes/small/swap", json!(1)), ("members/shapes/small/bytes_per_inode", json!(3000)),
+            ("members/shapes/small/bytes_per_inode", json!(512)), ("members/shapes/small/bytes_per_inode", json!(131072))] {
             let mut spec = agents.clone();
             let (parent, key) = path.rsplit_once('/').map_or(("", path), |(p, k)| (p, k));
             let target = if parent.is_empty() { &mut spec } else { spec.pointer_mut(&format!("/{parent}")).unwrap() };

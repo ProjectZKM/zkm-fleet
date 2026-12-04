@@ -1,6 +1,7 @@
 """Member records, the revisions they run, and what a start launches."""
 import json
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -118,13 +119,21 @@ def test_a_start_launches_the_template_with_the_members_environment_shape_and_di
     assert spec.name == "agents@m1" and spec.allocation_id == "m1" and spec.member == "m1"
     assert spec.app.env == {"A": "template", "B": "member", "C": "once"}
     assert (spec.app.cpus, spec.app.cpu_limit, spec.app.memory_limit_gb, spec.app.replicas) == (0, 1, 1, 0)
-    assert spec.disk_bytes == disk_image_bytes(SHAPE.disk_gb)
+    assert spec.disk_bytes == disk_image_bytes(SHAPE.disk_gb, 8192)
     bound = spec.__class__(**{**spec.__dict__, "execution": RuntimeIdentity(
         namespace="0" * 32, workload="agents", allocation_id="m1", lease_id="c1", generation=1, node_id="n"),
         "launch_revision": shim.LAUNCH_REVISION})
     request = shim.launch_request(bound)
     assert request["environment"]["HOME"] == request["environment"]["TMPDIR"] == "/home/agent"
-    assert request["driver_options"]["disks"] == [{"name": "home", "target": "/home/agent", "bytes": spec.disk_bytes}]
+    assert request["driver_options"]["disks"] == [{"name": "home", "target": "/home/agent", "bytes": spec.disk_bytes,
+                                                   "bytes_per_inode": 8192}]
+    # A shape may set its own ratio, a power of two from 1 KiB to 64 KiB.
+    dense = replace(m, shape=MemberShape.load({**SHAPE.dump(), "bytes_per_inode": 4096}))
+    assert launch_spec(dense, TEMPLATE, CLUSTER).disk_bytes == disk_image_bytes(SHAPE.disk_gb, 4096) > spec.disk_bytes
+    for bad in (3000, 512, 131072):
+        with pytest.raises(ModelError):
+            MemberShape.load({**SHAPE.dump(), "bytes_per_inode": bad})
+    assert "bytes_per_inode" not in SHAPE.dump(), "a shape without it dumps as before"
 
 
 def test_a_generation_differs_with_what_it_runs_and_its_one_time_environment():

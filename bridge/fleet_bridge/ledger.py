@@ -112,15 +112,19 @@ class NoRoom(RuntimeError):
     """The node can't hold a claim; the message says what is short."""
 
 
-# ext4's metadata in a disk image: an inode per 4 KiB is 6.25%, and the journal.
-DISK_OVERHEAD = 1.08
+# ext4's metadata in a disk image: a 256-byte inode per `bytes_per_inode` (6.25% at
+# 4 KiB, 3.125% at 8 KiB), and the journal.
+INODE_BYTES = 256
+JOURNAL_OVERHEAD = 0.0175
 DISK_SLACK_BYTES = 64 * 2**20
 
 
-def disk_image_bytes(disk_gb: float) -> int:
-    """The image a disk of `disk_gb` usable GiB needs: what the ledger counts for it."""
+def disk_image_bytes(disk_gb: float, bytes_per_inode: int) -> int:
+    """The image a disk of `disk_gb` usable GiB, with a file slot per `bytes_per_inode`,
+    needs: what the ledger counts for it."""
     mib = 2**20
-    return math.ceil(disk_gb * 2**30 * DISK_OVERHEAD / mib) * mib + DISK_SLACK_BYTES
+    overhead = 1 + INODE_BYTES / bytes_per_inode + JOURNAL_OVERHEAD
+    return math.ceil(disk_gb * 2**30 * overhead / mib) * mib + DISK_SLACK_BYTES
 
 
 class Ledger:

@@ -709,6 +709,10 @@ class Isolation(Record):
 MEMBER_ISOLATION = Isolation(read_only_root=True, tmpfs_mb={"/tmp": 64})
 
 
+# A member disk's bytes per file slot (ext4 inode) unless its shape sets another.
+DEFAULT_BYTES_PER_INODE = 8192
+
+
 @dataclass(kw_only=True)
 class MemberShape(Record):
     """What one member of a member-mode app reserves and may use."""
@@ -719,15 +723,25 @@ class MemberShape(Record):
     memory_limit_gb: float
     # The space its disk gives it, in GiB; the image holds the filesystem's overhead too.
     disk_gb: float
+    # One file slot per this many bytes of its disk, set when the disk is created.
+    bytes_per_inode: int | None = field(default=None, metadata={"omit_none": True})
+
+    @property
+    def inode_ratio(self) -> int:
+        return self.bytes_per_inode or DEFAULT_BYTES_PER_INODE
 
     def __post_init__(self) -> None:
         if (not 0 <= self.cpus <= MAX_CPUS or self.cpu_limit is not None and not MIN_CPU_LIMIT <= self.cpu_limit <= MAX_CPUS
                 or self.cpus == 0 and self.cpu_limit is None
                 or not MIN_MEMORY_LIMIT_BYTES <= self.memory_limit_gb * 2**30 < 2**63
                 or self.memory_gb is not None and not 0 < self.memory_gb <= self.memory_limit_gb
-                or not 0 < self.disk_gb <= 16 * 1024):
+                or not 0 < self.disk_gb <= 16 * 1024
+                or self.bytes_per_inode is not None and not (
+                    isinstance(self.bytes_per_inode, int) and 1024 <= self.bytes_per_inode <= 65536
+                    and self.bytes_per_inode & (self.bytes_per_inode - 1) == 0)):
             raise ModelError("a member shape sets memory_limit_gb and disk_gb (at most 16 TiB), memory_gb no more "
-                             "than its limit, and cpu_limit when it reserves no cpus")
+                             "than its limit, cpu_limit when it reserves no cpus, and bytes_per_inode, if any, "
+                             "a power of two from 1024 to 65536")
 
 
 @dataclass(kw_only=True)
