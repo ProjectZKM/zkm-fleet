@@ -354,6 +354,7 @@ async fn startup(forged: bool, stock: bool, driver: &str) {
                     ledger_ca_file: None,
                     supervisor_image: None,
                 }),
+                disks: None,
             },
             stop2,
         )
