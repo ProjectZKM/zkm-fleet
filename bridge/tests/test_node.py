@@ -1088,6 +1088,18 @@ def test_a_member_mode_entry_is_ready_and_started_and_cleaned_once_its_members_s
     assert entry["cleaned"]
 
 
+def test_a_member_whose_revision_is_gone_stops_without_its_template(agents):
+    set_member(agents, "s1")
+    gone = {**member_params(agents, "stopped"), "template": None, "shape": None}
+    agents.execute({"id": "s2", "operation": 8, "parameters": gone})
+    done = node.read_json(agents.journal / "s2.json")
+    assert done["error"] is None and done["result"]["state"] == "stopped"
+    # A start needs its revision's template.
+    start = {**gone, "desired": "running"}
+    agents.execute({"id": "s3", "operation": 8, "parameters": start})
+    assert "needs its revision's template" in node.read_json(agents.journal / "s3.json")["error"]
+
+
 def test_reports_carry_member_rows_and_list_every_member_now_and_then(agents, monkeypatch):
     set_member(agents, "s1")
     first = agents.report()

@@ -579,9 +579,13 @@ class NodeExecutor:
             raise ValueError(f"{app} is not a member-mode app on this node")
         if p.get("extensions"):
             raise ValueError("members run no runtime extensions")
-        revision, template, env = p["revision"], p["template"], p.get("env") or {}
-        shape = MemberShape.load(p["shape"])
-        self.members.put_revision(revision, template)
+        revision, template, env = p["revision"], p.get("template"), p.get("env") or {}
+        # A stop may come without a template: its member's revision may be no longer kept.
+        if template is None and (desired != "stopped" or member is None):
+            raise ValueError("a member's start, or a new member, needs its revision's template")
+        shape = MemberShape.load(p["shape"]) if template is not None else member.shape
+        if template is not None:
+            self.members.put_revision(revision, template)
         if member is None:
             if sum(1 for _ in self.members.all(app)) >= entry.members.max:
                 raise ValueError(f"{app} has its most members ({entry.members.max}) on this node")
