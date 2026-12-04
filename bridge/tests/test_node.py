@@ -861,6 +861,38 @@ def test_a_record_from_before_the_ledger_is_adopted_from_apps_yaml(executor,monk
     assert [c["operation"] for c in executor.invoked]==["inspect"]
 
 
+def switch_shim(executor, **settings):
+    raw=yaml.safe_load(executor.apps_file.read_text())
+    raw.update(settings)
+    executor.apps_file.write_text(yaml.safe_dump(raw))
+
+
+def test_a_new_shim_binary_takes_over_running_replicas(executor,monkeypatch):
+    # proof-0 bound before the ledger, proof-1 after: both keep running under a new shim
+    # binary over the same state directory, and a replayed start moves their records to it.
+    app=enable(executor)
+    executor.set_app({"app":app,"disabled":False},"start")
+    record=executor.runtimes.read("proof-0")
+    record.replica,record.request=None,None
+    executor.runtimes.write("proof-0",record)
+    monkeypatch.setattr(shim,"container_gpus",lambda runtime_id:[])
+    switch_shim(executor,shim_binary="/opt/shim-2/trusted-shim-runtime")
+    restarted=new_executor(executor.apps_file.parent)
+    restarted.adopt()
+    assert restarted.supervisor.names()=={"proof-0","proof-1"}
+    assert restarted.set_app({"app":app,"disabled":False},"start-again")["ready"]
+    for name in ("proof-0","proof-1"):
+        moved=restarted.runtimes.read(name)
+        assert moved.execution.lease_id=="start" and moved.binary=="/opt/shim-2/trusted-shim-runtime"
+        assert moved.spec==shim.binding_hash(specs(restarted)[name])
+    assert restarted.runtimes.read("proof-1").bound().cluster.shim_binary=="/opt/shim-2/trusted-shim-runtime"
+    # Another state directory is another shim's executions: nothing is taken over.
+    switch_shim(executor,shim_state_dir=str(executor.apps_file.parent/"other-shim"))
+    elsewhere=new_executor(executor.apps_file.parent)
+    with pytest.raises(ValueError, match="allocation differs"):
+        elsewhere.runtimes.bind(specs(elsewhere)["proof-1"],"start-3")
+
+
 def test_a_record_apps_yaml_no_longer_describes_waits_for_cleanup(executor):
     enable(executor,replicas=1)
     executor.runtimes.bind(specs(executor)["proof-0"],"old")

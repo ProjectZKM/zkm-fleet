@@ -898,10 +898,13 @@ class NodeExecutor:
         record = self.runtimes.read(name)
         if record is None or record.cleaned:
             return
+        if (configured is not None and shim.same_generation(record, configured)
+                and (record.binary != configured.cluster.shim_binary or record.spec != shim.binding_hash(configured))):
+            record = self.runtimes.follow(name, record, configured)
         spec = record.bound()
         if spec is None:
             # Bound before the ledger: the replica as apps.yaml has it, with the GPUs its container got.
-            if configured is None or record.spec != shim.binding_hash(configured):
+            if configured is None or not shim.same_generation(record, configured):
                 log.warning("%s runs an allocation apps.yaml no longer describes; it waits for cleanup", name)
                 return
             gpus: list[str] = []

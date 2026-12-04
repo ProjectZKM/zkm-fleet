@@ -65,11 +65,29 @@ BATCH_FEATURES = ("runtime-run-to-completion-v1", "runtime-exit-status-v1", "run
                   "runtime-network-v1", "runtime-long-stop-v1")
 
 
+def _digest(config: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
 def binding_hash(spec: AppReplicaSpec) -> str:
     """The full digest of the replica's own mapping from the apps file, which persisted
     allocations compare against: a bridge upgrade never replaces a running app by
-    itself. Priority is scheduling metadata and does not require restarting a container."""
-    return hashlib.sha256(json.dumps({k: v for k, v in spec.config.items() if k != "priority"}, sort_keys=True).encode()).hexdigest()
+    itself. Priority is scheduling metadata, and the node's shim and tunnel programs
+    serve a generation without being part of it: none of them restarts a container."""
+    config = {k: v for k, v in spec.config.items() if k not in ("priority", "shim_binary")}
+    if isinstance(network := config.get("shim_network"), dict):
+        config["shim_network"] = {k: v for k, v in network.items() if k != "tunnel_binary"}
+    return _digest(config)
+
+
+def same_generation(record: "Allocation", spec: AppReplicaSpec) -> bool:
+    """Whether `record`'s allocation is the generation `spec` describes. A newer shim over
+    the same state directory, in the same mode, takes over its predecessor's executions.
+    A record bound before the digest left the programs out matches while the apps file
+    still names the ones it was bound with."""
+    if record.state_dir != spec.cluster.shim_state_dir or record.daemon != spec.cluster.shim_daemon:
+        return False
+    return record.spec in (binding_hash(spec), _digest({k: v for k, v in spec.config.items() if k != "priority"}))
 
 
 def spec_hash(spec: AppReplicaSpec) -> str:
@@ -401,9 +419,10 @@ class RuntimeBook:
         if not command_id:
             raise ValueError("shim launch requires a durable command id")
         if previous and not previous.cleaned:
-            if (previous.spec != binding_hash(spec) or previous.binary != spec.cluster.shim_binary
-                    or previous.state_dir != spec.cluster.shim_state_dir or previous.daemon != spec.cluster.shim_daemon):
+            if not same_generation(previous, spec):
                 raise ValueError("active shim allocation differs; drain and clean it before changing settings")
+            if previous.binary != spec.cluster.shim_binary or previous.spec != binding_hash(spec):
+                previous = self.follow(spec.name, previous, spec)
             return previous.bound() or replace(spec, execution=previous.execution, launch_revision=previous.launch_revision)
         if previous and previous.execution.lease_id == command_id:
             raise ValueError("completed allocation cannot be relaunched by replay")
@@ -420,6 +439,15 @@ class RuntimeBook:
             launch_revision=revision, stop_timeout_s=spec.app.stop_timeout_s, replica=bound.dump(),
             request=None if spec.app.native_access else launch_request(bound)))
         return bound
+
+    def follow(self, name: str, record: Allocation, spec: AppReplicaSpec) -> Allocation:
+        """`record`, of the generation `spec` describes, as `spec` has it now: its shim
+        binary and digest, and the replica it binds with the node's current programs."""
+        bound = record.bound()
+        moved = replace(record, binary=spec.cluster.shim_binary, spec=binding_hash(spec),
+                        replica=None if bound is None else replace(bound, cluster=spec.cluster, config=spec.config).dump())
+        self.write(name, moved)
+        return moved
 
     def cleanup(self, name: str) -> None:
         record = self.read(name)

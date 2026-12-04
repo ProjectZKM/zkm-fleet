@@ -167,11 +167,17 @@ operations and must not be bundled into this restart.
 ClawUp's Fleet adapter requires shim's authenticated `GET /logs?tail=N`
 management endpoint. The release bundle includes that implementation. `node upgrade`
 and a re-install only stage a new shim binary under `libexec/trusted-shim/<sha256>/`
-and print its path; neither switches an already running shim. For an older shim,
-schedule a separate maintenance window: drain the node, finish/stop affected
-workloads and confirm their cleanup; stop `zkm-fleet-shim.service`, update
-`shim_binary` in the existing `apps.yaml` to the staged executable, then start the
-service and run the shim check before resuming workloads, from the bridge directory
+and print its path; neither switches an already running shim. Switching to it, with
+the tunnel helper staged beside it, keeps running workloads up: stop
+`zkm-fleet-node.service` and `zkm-fleet-shim.service`, set `shim_binary` and
+`shim_network.tunnel_binary` in the existing `apps.yaml` to the staged executables,
+start the shim service, run the shim check, then start the agent. The new shim takes
+over the executions in the same `shim_state_dir` and `shim_daemon` mode, the agent
+moves each allocation record to it, and routes return once the shim reconnects. A
+record bound by a bridge before 0.2.16 matches only while `apps.yaml` names the
+programs it was bound with: upgrade the node first, switch after. Another
+`shim_state_dir` or `shim_daemon` mode is another shim's executions: drain the node
+and confirm cleanup before changing either. Run the check from the bridge directory
 so the current bridge code runs:
 
 ```bash
