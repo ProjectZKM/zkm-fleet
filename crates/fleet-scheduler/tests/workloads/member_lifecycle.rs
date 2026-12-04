@@ -60,7 +60,7 @@ async fn a_member_is_placed_once_started_against_its_nodes_room_and_quota_and_re
         (&json!("agents-node"), &json!("pending"), &json!("stopped"), &json!(["A"]), &json!(true)));
     for (body, code) in [(json!({"shape":"medium"}), StatusCode::BAD_REQUEST), (json!({}), StatusCode::BAD_REQUEST),
         (json!({"shape":"small","env":{"1A":"x"}}), StatusCode::BAD_REQUEST), (json!({"shape":"small","other":1}), StatusCode::BAD_REQUEST),
-        (json!({"shape":"small","extensions":{"other-v1":{}}}), StatusCode::CONFLICT)] {
+        (json!({"shape":"small","extensions":{"other-v1":{}}}), StatusCode::BAD_REQUEST)] {
         assert_eq!(call(&c, "PUT", &path("a2", ""), body.clone()).await.0, code, "{body}");
     }
     assert_eq!(call(&c, "PUT", &path("A_1", ""), json!({"shape":"small"})).await.0, StatusCode::BAD_REQUEST);

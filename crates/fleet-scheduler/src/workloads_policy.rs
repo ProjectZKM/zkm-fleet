@@ -203,7 +203,7 @@ impl WorkloadController {
             Ok(instance.native_observation_base64.clone())
         })
     }
-    /// Ray's device grant for a native reservation, as its owning node reports it.
+    /// The devices a native reservation's owning node claimed for it, as that node reports them.
     pub(crate) fn native_gpus(&self, e: &ExecutionIdentity) -> Result<Vec<String>> {
         self.with_runtime_delivery_info(e, None, None, |_, instance, _| Ok(instance.gpu_ids.clone()))
     }
@@ -313,7 +313,7 @@ impl WorkloadController {
                     _ => false,
                 }
                 || r.trust.policy_proof != trusted_shim::proof::ProofRequirement::NotRequired
-                // Exactly the devices Ray granted this reservation on its node,
+                // Exactly the devices its node claimed for this reservation,
                 // and exactly the admitted durable volumes.
                 || r.gpus != instance.gpu_ids
                 || r.gpus.len() as f64 != spec["gpus"].as_f64().unwrap_or(0.0)

@@ -292,7 +292,7 @@ fn app_scale_takes_no_node_and_inspects_one_nodes_part() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("on gpu-box"), "{}", String::from_utf8_lossy(&output.stdout));
 }
 
-/// A scale prints what Ray reserves and, apart, the hard limits an app sets.
+/// A scale prints what the node reserves and, apart, the hard limits an app sets.
 #[test]
 fn app_scale_shows_the_reservation_and_the_hard_limits_apart() {
     for (reply, expected) in [

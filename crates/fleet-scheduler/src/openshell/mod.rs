@@ -335,7 +335,7 @@ fn prepare_record(
         instance_id: None,
     };
     // Callers never learn node-local device ids: an omitted GPU list is
-    // filled from the owning node's Ray grant, which delivery then requires.
+    // filled from the GPUs the owning node's ledger claimed, which delivery then requires.
     let mut launch = record.launch()?;
     if launch.gpus.is_empty() {
         launch.gpus = c.native_gpus(&launch.execution)?;
@@ -752,7 +752,7 @@ impl compute_driver_server::ComputeDriver for Compute {
                 memory: Some(MemoryResourceCapabilities {
                     limit_supported: true,
                 }),
-                // Only an exact count: Fleet binds it to the Ray-granted devices.
+                // Only an exact count: Fleet binds it to the devices the node claimed.
                 gpu: Some(GpuResourceCapabilities {
                     default_selection_supported: false,
                     count_selection_supported: true,

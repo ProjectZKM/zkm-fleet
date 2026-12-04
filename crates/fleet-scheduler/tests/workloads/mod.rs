@@ -1047,7 +1047,7 @@ async fn submissions_and_new_batches_are_checked_field_by_field() {
         (json!({"name":3,"after":4}), 400, "name: expected string"),
         (json!({"workdir":["/"]}), 400, "workdir: expected string"),
         (json!({"command":[]}), 400, "command: a non-empty list of strings"),
-        (json!({"command":["true"],"nodes":2}), 422, "cross-machine jobs are not supported by local Ray; use one node"),
+        (json!({"command":["true"],"nodes":2}), 422, "a job runs on one machine; use one node"),
         (json!({"command":["true"],"gpus":0.5,"cpus":1}), 400, "fractional GPUs require a VRAM limit"),
     ] {
         let response = scale_call(c.clone(), "admin", "POST", &path, body.clone()).await;

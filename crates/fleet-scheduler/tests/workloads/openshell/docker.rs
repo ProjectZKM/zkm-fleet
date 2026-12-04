@@ -765,7 +765,7 @@ async fn startup(mode: Mode) {
         .send()
         .await
         .unwrap();
-    // Health recovery is owned by the daemon; no Ray/client restart is needed.
+    // Health recovery is owned by the daemon; no client restart is needed.
     managed.wait_ready().await;
     // Only the shim companion restarts. Neither proof, launch credentials nor
     // another native Create are needed to recover its stored service binding.

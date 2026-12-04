@@ -98,9 +98,8 @@ deploy/fleet-ctl.sh node upgrade target/release/fleet-node bridge \
 ```
 
 It installs the release's `fleet-node`, bridge, `fleet-proof-app` and launch scripts
-(`node-start.sh`, `ray-start.sh`, `fleet-watchdog.sh`, `shim-start.sh`,
-`ray-watch.sh`, `install-node-services.sh`) around a short stop and start
-of the agent's unit, after checking that the new bridge imports in the node's venv
+(`node-start.sh`, `fleet-watchdog.sh`, `shim-start.sh`, `install-node-services.sh`)
+around a short stop and start of the agent's unit, after checking that the new bridge imports in the node's venv
 and parses the node's `apps.yaml`, and waits until the scheduler reports the node
 READY with a heartbeat newer than the restart (a drained node never reports READY, so
 for it a newer heartbeat is enough; check READY once it's undrained). Without the
@@ -113,28 +112,36 @@ upgrade replaced. In the local form, the last two arguments are optional: the pr
 app binary staged for its next explicit endpoint restart, and the launch scripts'
 directory. Running proof endpoints keep their current processes.
 
+The bridge holds the node's resources itself, in its ledger. On a node set up with a
+local Ray (`zkm-fleet-ray.service`), `node upgrade` stops that unit and Ray with it
+(`ray stop --force`) once the old agent has stopped and before the new one starts, so
+nothing else watches the same containers; the unit file goes into the upgrade's backup,
+and `node rollback` puts it back and starts it before the restored agent. Apps keep
+running throughout: their containers are the shim's. On a node whose agent the cron
+watchdog supervises, stop Ray yourself before the upgraded agent starts: comment out
+the watchdog line, stop `fleet-node`, run `ray stop` with the node's venv, upgrade,
+then restore the line.
+
 The companion installer refreshes only recognized generated units, preserving
-operator edits and drop-ins. Ray uses `KillMode=process`: losing its watchdog does
-not kill the Ray processes. The installer hands the agent to systemd only once Ray
-and the shim run, the shim check passes, the units are enabled and
+operator edits and drop-ins. The installer hands the agent to systemd only once
+the shim runs, the shim check passes, the units are enabled and
 `zkm-fleet-node.service` is active. A failure before that restores `apps.yaml`,
 `watchdog.env` and the units it changed, and disables the units it enabled, so the
 previous supervision resumes; repair the reported failure and rerun the installer.
-A former oneshot Ray unit needs a watchdog restart after unit conversion; schedule
-this during the maintenance window after checking that `KillMode=process` is loaded.
 Re-running `install.sh node` changes an install-owned `watchdog.env` setting
-(`FLEET_NODE_NAME`, `CUDA_VISIBLE_DEVICES`, `RAY_NUM_CPUS`, `FLEET_SCHEDULER_CA`,
-`FLEET_WORKDIR`, `FLEET_JOBS_DIR` and the like) only when you pass its flag, and
-retains custom settings and supervision ownership. A `--scheduler` that differs from
-`apps.yaml`'s `scheduler` updates it there too.
+(`FLEET_NODE_NAME`, `FLEET_SCHEDULER_CA`, `FLEET_WORKDIR`, `FLEET_JOBS_DIR` and the
+like) only when you pass its flag, and retains custom settings and supervision
+ownership. A `--scheduler` that differs from `apps.yaml`'s `scheduler` updates it there
+too, and `--cpus` and `--cuda` set `node_cpus` and `node_gpus` there.
 
 
-Ray keeps running, and so do apps and batches, through the agent restart. The upgrade
+Apps, members and batch jobs keep running through the agent restart: the restarted
+bridge takes them up from its records, with the resources its ledger holds for them. The upgrade
 touches neither `etc/` (watchdog.env, apps.yaml, batches.yaml, tokens) nor `work/`;
 leave app endpoints running when their programs are unchanged.
 
 On a node installed with `--with-shim`, shim and its connectors are supervised by
-`zkm-fleet-shim.service`, independently of the node and Ray units. Before stopping
+`zkm-fleet-shim.service`, independently of the node unit. Before stopping
 the agent, upgrade and rollback use the candidate Python adapter to negotiate
 protocol version 1 with the running daemon. An unavailable or incompatible daemon,
 or a rollback adapter without daemon support, rejects the operation while the old
@@ -145,17 +152,16 @@ node over ssh with `FLEET_PREFIX` set to `FLEET_NODE_PREFIX`, and pass `FLEET_ET
 there, so the ssh user needs passwordless sudo.
 
 These commands do not change the configured shim executable, restart its service,
-release existing Ray reservations, or change allocation/lease/generation identities.
-Do not add `PartOf=zkm-fleet-node.service` or `BindsTo` from shim/Ray to the node;
-keep separate cgroups with normal `KillMode=control-group` cleanup. Detached Ray
-actors alone cannot protect processes that share a service's stopping cgroup.
+release the ledger's claims, or change allocation/lease/generation identities.
+Do not add `PartOf=zkm-fleet-node.service` or `BindsTo` from the shim to the node;
+keep separate cgroups with normal `KillMode=control-group` cleanup.
 
 During the brief agent restart, scheduling/control operations can be unavailable.
 Existing runtime streams continue through shim and the relay. Registration leases
 renew on the same transport with a compatible relay; application Access credentials
 still expire/revoke normally. A prolonged node outage can prevent new registration
 grants because Fleet no longer has a live observation, and is not covered by the
-node-upgrade continuity guarantee. Shim/Ray/Docker/host upgrades are separate
+node-upgrade continuity guarantee. Shim/Docker/host upgrades are separate
 operations and must not be bundled into this restart.
 
 ClawUp's Fleet adapter requires shim's authenticated `GET /logs?tail=N`
@@ -207,7 +213,7 @@ TRUSTED_ROUTER_TEST_BINARY=/absolute/trusted-data-router \
 PYTHONPATH=bridge python -m pytest -q -s deploy/tests/test_node_upgrade_cluster.py
 ```
 
-It requires Docker with `python:3.12-slim`, the bridge/Ray environment, and
+It requires Docker with `python:3.12-slim`, the bridge's environment, and
 passwordless sudo for uniquely named test units. It checks upgrade, rollback,
 incompatible-candidate rejection, unchanged container/PID/allocation, continuous
 SSE/WebSocket traffic, business authorization, and an unreplayed application job.
@@ -224,7 +230,9 @@ and the node's part of it prints the steps for the files it would have received.
 
 `node upgrade` and `node rollback` need a systemd unit. On a cron-supervised node,
 comment out the watchdog line with `crontab -e`, send SIGTERM to that installation's
-`fleet-node` and wait for it to exit, leaving Ray running. With `PACKAGE` set to an
+`fleet-node` and wait for it to exit. A node that still runs a local Ray stops it now,
+with `"$FLEET_PREFIX/venv/bin/ray" stop`: the upgraded agent runs its workloads itself.
+With `PACKAGE` set to an
 unpacked, checksum-verified release directory (or a local package from the tested
 revision), replace the programs:
 
@@ -233,12 +241,12 @@ FLEET_PREFIX="$HOME/app/fleet"
 BACKUP="$FLEET_PREFIX/backup/node-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$BACKUP/scripts"
 cp -a "$FLEET_PREFIX/bin/fleet-node" "$FLEET_PREFIX/bridge" "$BACKUP/"
-for script in node-start.sh ray-start.sh fleet-watchdog.sh; do
+for script in node-start.sh fleet-watchdog.sh; do
   cp -a "$FLEET_PREFIX/deploy/$script" "$BACKUP/scripts/"
 done
 install -m 755 "$PACKAGE/bin/fleet-node" "$FLEET_PREFIX/bin/fleet-node"
 cp -a "$PACKAGE/bridge/fleet_bridge/." "$FLEET_PREFIX/bridge/fleet_bridge/"
-for script in node-start.sh ray-start.sh fleet-watchdog.sh; do
+for script in node-start.sh fleet-watchdog.sh; do
   install -m 755 "$PACKAGE/deploy/$script" "$FLEET_PREFIX/deploy/$script"
 done
 FLEET_ENV="$FLEET_PREFIX/etc/watchdog.env" "$FLEET_PREFIX/deploy/fleet-watchdog.sh"
@@ -278,7 +286,7 @@ procedure on cron nodes.
 
 ## Changing a node's capacity
 
-This is the only procedure that restarts Ray. Node commands need administrator
+Changing what a node hands out restarts its agent. Node commands need administrator
 credentials, workload commands the app owner's token.
 
 **Pause.** Drain the node, then disable each enabled app on it:
@@ -296,36 +304,24 @@ finishing the current proof first. Note the enabled apps, their allocations and 
 app's saved progress, and back up `etc/` and the apps' durable directories under
 `work/apps/`. Don't change app checkpoints or remove pending reports.
 
-**Change.** On the node, edit `~/app/fleet/etc/watchdog.env`:
+**Change.** Stop the agent with its supervisor, of which each agent has exactly one:
+`sudo systemctl stop zkm-fleet-node.service`, or on cron, comment out the watchdog line
+and send `fleet-node` SIGTERM, waiting for it to exit. Then edit
+`~/app/fleet/etc/apps.yaml`:
 
-```bash
-RAY_NUM_CPUS=128
-CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+```yaml
+node_cpus: 128
+node_gpus: ["0", "1", "2", "3", "4", "5", "6", "7"]
+reserved_memory_gb: 4      # memory the node keeps for itself; the rest is handed out
+disk_budget_gb: 2000       # what members' disks may take; 0 takes no members
 ```
 
-These are the node's total capacity, shared by every allocation, within its hardware;
-an empty `RAY_NUM_CPUS` detects CPUs automatically. Stop the agent with its
-supervisor, of which each agent has exactly one: `sudo systemctl stop zkm-fleet-node.service`, or on cron, comment out the
-watchdog line and send `fleet-node` SIGTERM, waiting for it to exit. Then restart Ray
-while holding the watchdog lock, so the watchdog can't race the restart. On a systemd
-node, leave out the last line (`ray-start.sh`): `zkm-fleet-ray.service` starts Ray
-again within 30 seconds with the new settings, under its own unit.
+These are the node's total capacity, shared by every allocation, within its hardware.
+Without `node_cpus` the node counts its CPUs, and without `node_gpus` it uses every
+GPU `nvidia-smi` lists; it never hands out a GPU that a process it didn't start
+computes on. The agent reads them when it starts.
 
-```bash
-bash <<'SH'
-set -euo pipefail
-. "$HOME/app/fleet/etc/watchdog.env"
-export PATH="$FLEET_HOME/venv/bin:$PATH"
-export CUDA_VISIBLE_DEVICES RAY_NUM_CPUS FLEET_WORKDIR
-export RAY_METRICS_EXPORT_PORT RAY_MIN_WORKER_PORT RAY_MAX_WORKER_PORT
-exec 8>"$FLEET_WORKDIR/watchdog.lock"
-flock 8
-ray stop
-"$FLEET_HOME/deploy/ray-start.sh"
-SH
-```
-
-**Restart the agent.** On systemd, once Ray is back, `sudo systemctl start zkm-fleet-node.service`. On
+**Restart the agent.** On systemd, `sudo systemctl start zkm-fleet-node.service`. On
 cron, restore the watchdog line and run
 `FLEET_ENV="$HOME/app/fleet/etc/watchdog.env" ~/app/fleet/deploy/fleet-watchdog.sh`.
 
@@ -357,7 +353,7 @@ and alert when they change:
   the root disk under 90%, since upgrades stage about 400 MB in /tmp.
 - **Each node:** READY in `fleetctl node`, with a fresh heartbeat and the expected
   VERSION; its disk under 90%; a quiet `work/logs/watchdog.log` on cron nodes, or
-  `journalctl -u zkm-fleet-node -u zkm-fleet-ray -u zkm-fleet-shim` on systemd nodes.
+  `journalctl -u zkm-fleet-node -u zkm-fleet-shim` on systemd nodes.
 - **Workloads:** no app in `fleetctl app` sitting `failed` or `starting` beyond its
   ready timeout, and no job in `fleetctl job` stuck `waiting_quota` for hours.
 
@@ -366,19 +362,15 @@ and alert when they change:
 ### A node is offline or not READY
 
 Check its supervisor and its logs: on cron nodes `work/logs/watchdog.log` and
-`node.log`, on systemd nodes `journalctl -u zkm-fleet-node -u zkm-fleet-ray -u
-zkm-fleet-shim`; then `work/logs/ray.log`, the gateway URL, the cluster token and CA
-trust. Then the node's own traps:
+`node.log`, on systemd nodes `journalctl -u zkm-fleet-node -u zkm-fleet-shim`; then
+the gateway URL, the cluster token and CA trust. Then the node's own traps:
 
-- **`local Ray snapshot unavailable`**, repeated in the agent's log, means the bridge
-  can't build its report: Ray isn't up, or `apps.yaml` or `batches.yaml` doesn't
-  parse (the traceback names the setting, such as a bad `shim_network`). The node
-  stays not READY until it can.
-- **The Ray temp link** `/tmp/zkf-ray-<uid>` must resolve. A dead link, after a reboot
-  or a stray `ray-start.sh` run against a cleaned-up temp workspace, aborts every
-  agent restart with an opaque log-path error. The watchdog repairs it every minute
-  (every 30 seconds under `zkm-fleet-ray.service`); by hand,
-  `ln -sfn ~/app/fleet/work/ray /tmp/zkf-ray-$(id -u)`.
+- **`node report unavailable`**, repeated in the agent's log, means the bridge can't
+  build its report: `apps.yaml` or `batches.yaml` doesn't parse (the traceback names
+  the setting, such as a bad `shim_network`). The node stays not READY until it can.
+- **`ledger overbooked`** in the agent's log, after a restart, means what runs holds
+  more than the node hands out, as after lowering `node_cpus` under running work.
+  Nothing stops; new work waits until enough is released.
 - **A full disk** fails bridge writes, app starts and even the agent's log.
 
 ### An app is stuck starting, failed, or a job waits on quota
@@ -415,9 +407,9 @@ has:
 | `libexec/` | Pinned shim and tunnel-helper binaries (`<name>/<sha256>/`) that a running shim executes, and copies of the units the installer wrote; keep every hash `apps.yaml` names |
 | `apps/` | Packaged application binaries and guest ELFs |
 | `etc/` | Machine configuration and private credentials |
-| `work/jobs/` | Local batch job records and output workspaces (`FLEET_JOBS_DIR`) |
+| `work/jobs/` | Local batch job records and output workspaces (`FLEET_JOBS_DIR`); under `.node/`, the ledger's claims, allocation records, members and the command journal |
 | `work/apps/` | App-owned checkpoints, inputs, outputs and reports |
-| `work/logs/`, `work/ray/`, `work/spill/` | Process logs, Ray runtime and spilled objects |
+| `work/logs/` | Process logs and each replica's and member's node log |
 | `work/.maintenance/` | Deployment and resource provisioning receipts |
 | `work/shim/` | The shim's state (`shim_state_dir`): its control socket and allocation and replay journals |
 | `backup/` | The last upgrade's rollback copy; remove it once the upgrade checks out |

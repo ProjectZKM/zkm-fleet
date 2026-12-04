@@ -1,5 +1,5 @@
 //! Batch policy and durable records live in the control plane. Workers execute typed
-//! commands with their own Ray instance and initiate every control connection.
+//! commands on their own machine and initiate every control connection.
 use crate::{
     fleet::Scheduler,
     preemption::{PreemptionCandidate, NodeCapacity, PreemptionRequest},
@@ -866,7 +866,7 @@ impl WorkloadController {
         if submission.nodes() != 1 {
             return Err(fail(
                 422,
-                "cross-machine jobs are not supported by local Ray; use one node",
+                "a job runs on one machine; use one node",
             ));
         }
         let (gpus, cpus) = (submission.gpus(), submission.cpus());

@@ -108,7 +108,7 @@ enum AppCmd {
         name: String,
         /// GPU units per replica (proof servers require whole cards).
         #[arg(long)] gpus: Option<f64>,
-        /// CPUs Ray reserves per replica: a whole number, or 0 or a fraction for a shim app
+        /// CPUs the node reserves per replica: a whole number, or 0 or a fraction for a shim app
         /// without GPUs that also has --cpu-limit, memory_gb and --memory-limit-gb.
         #[arg(long)] cpus: Option<f64>,
         /// Hard CPU limit of each replica's container (fractions allowed; shim apps only).
@@ -187,8 +187,6 @@ enum MemberCmd {
         #[arg(long)] env: Vec<String>,
         /// K=V; repeat. Replaces the member's labels.
         #[arg(long)] label: Vec<String>,
-        /// A JSON object of runtime extensions; replaces the member's.
-        #[arg(long)] extensions: Option<PathBuf>,
     },
     /// Start a member, or start it again: a new generation of its container on its disk.
     Start {
@@ -230,12 +228,11 @@ fn member(p: &MemberArgs, out: &OutputWriter) -> anyhow::Result<()> {
     let a = FleetClient::new(&p.conn)?;
     let path = |app: &str, key: &str| format!("/apps/{app}/members/{key}");
     match &p.cmd {
-        MemberCmd::Put { app, key, shape, env, label, extensions } => {
+        MemberCmd::Put { app, key, shape, env, label } => {
             let mut body = json!({});
             if let Some(shape) = shape { body["shape"] = json!(shape); }
             if !env.is_empty() { body["env"] = env_map(env)?; }
             if !label.is_empty() { body["labels"] = env_map(label)?; }
-            if let Some(file) = extensions { body["extensions"] = serde_json::from_slice(&std::fs::read(file)?)?; }
             let v = a.send(a.req(M::PUT, &path(app, key)).json(&body))?;
             out.done(&format!("{app}/{key}: {} on {}", v["state"].as_str().unwrap_or("?"), v["node"].as_str().unwrap_or("?")), v);
         }
@@ -1125,7 +1122,7 @@ const APP_COLS: &[out::TableColumn] = &[
     col("STATE", "state"),
     col("GPUS", "/resources/gpus"),
     col("CPUS", "/resources/cpus"),
-    // Ray's memory reservation and the containers' hard limits, where the app sets them.
+    // The memory reservation and the containers' hard limits, where the app sets them.
     col("MEMORY GB", "/resources/memory_gb"),
     col("CPU LIMIT", "/resources/cpu_limit"),
     col("MEMORY LIMIT GB", "/resources/memory_limit_gb"),

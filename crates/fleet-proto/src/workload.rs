@@ -892,10 +892,10 @@ pub mod command {
     }
     /// Puts member `key` of the app entry `app` in state `desired` (NODE_OPERATION_SET_MEMBER):
     /// `running`, `stopped` or `deleted`. It runs `template`, revision `revision`, in `shape`,
-    /// with `settings`' `env`, `labels` and `extensions`.
+    /// with `settings`' `env` and `labels`.
     pub fn set_member(app: &str, key: &str, revision: &str, template: &Value, shape: &Value, settings: &Value, desired: &str) -> Value {
         json!({"member": {"app": app, "key": key}, "revision": revision, "template": template, "shape": shape,
-            "env": settings["env"], "labels": settings["labels"], "extensions": settings["extensions"], "desired": desired})
+            "env": settings["env"], "labels": settings["labels"], "desired": desired})
     }
     /// `address` with `change`: an app message.
     pub fn with(mut address: Value, change: &Value) -> Value {

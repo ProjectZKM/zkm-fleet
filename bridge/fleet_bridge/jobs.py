@@ -40,7 +40,7 @@ def _sh(argv: list[str]) -> subprocess.CompletedProcess[str]:
 
 def card_memory(cards: list[str]) -> dict[str, GpuMemoryState]:
     """Physical state of host cards: free / total MiB and the processes holding memory
-    (pid, MiB, command). Ray's grant is logical; this is what is really on the card."""
+    (pid, MiB, command). The ledger's claim is logical; this is what is really on the card."""
     if not cards:
         return {}
     q = _sh(["nvidia-smi", "--query-gpu=index,uuid,memory.free,memory.total",

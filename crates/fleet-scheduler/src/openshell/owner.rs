@@ -301,8 +301,8 @@ impl Launches {
 }
 
 /// The exact launch Fleet admitted for this reservation: its entry's image,
-/// command, environment, limits, services and volumes, and the devices Ray
-/// granted. `with_runtime_delivery` holds every later step to the same values.
+/// command, environment, limits, services and volumes, and the devices its node
+/// claimed. `with_runtime_delivery` holds every later step to the same values.
 fn launch_request(r: &Reservation, bundle: &PolicyBundle) -> Result<LaunchRequest> {
     let (spec, e) = (&r.spec, &r.execution);
     let driver = spec["runtime"]["driver"].as_str().ok_or(Error::InvalidInput)?;

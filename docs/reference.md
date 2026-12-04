@@ -6,24 +6,25 @@ What Fleet runs and how, who may do what, its APIs and where it keeps data.
 
 ## Architecture
 
-Each execution machine runs its own local Ray instance and `fleet-node`. The agent
+Each execution machine runs `fleet-node` and its bridge. The agent
 sends authenticated HTTPS gRPC heartbeats to the control plane: replies carry typed
-launch, stop and app commands, and later heartbeats acknowledge them and report
+launch, stop, app and member commands, and later heartbeats acknowledge them and report
 capacity and job state. Nothing connects in to a node: there is no streaming RPC,
-inbound node API, shared Ray head or SSH channel. Adding a machine needs only the
-control-plane URL and the cluster token, and the control host runs no Ray.
+inbound node API, cross-machine runtime or SSH channel. Adding a machine needs only the
+control-plane URL and the cluster token.
 
 The Rust scheduler decides admission, quotas, priority, dependencies and preemption,
-and drains apps before it sends node commands. A small Python adapter on each node
-carries out what Rust authorizes: local placement, container startup, retries and
-cleanup. It holds the cluster token for proof heartbeats and has no administrator
+and drains apps before it sends node commands. A small Python adapter on each node, the
+bridge, carries out what Rust authorizes: it claims each workload's CPUs, GPUs, memory
+and disk in the node's ledger, starts its container through the shim, keeps replicas and
+members running, runs batch jobs' attempts and retries, and confirms cleanup. It holds the cluster token for proof heartbeats and has no administrator
 client, submission CLI, policy editor or HTTP listener.
 
 | Component | Does | Depends on |
 |---|---|---|
-| `fleet-scheduler` | Admission, namespace policy, quotas, placement, durable control records and optional proof-backed policy ledger | Postgres; policy SQLite and Ziren verifier; no Ray or prover SDK |
+| `fleet-scheduler` | Admission, namespace policy, quotas, placement, durable control records and optional proof-backed policy ledger | Postgres; policy SQLite and Ziren verifier; no prover SDK |
 | `fleet-node` | Outbound heartbeats, command delivery and log sync | The local Python adapter; no database, signer recovery or prover SDK |
-| `bridge/fleet_bridge` | Local resource grants, actors, containers and confirmed cleanup | Ray, PyYAML |
+| `bridge/fleet_bridge` | The node's resource ledger, supervision of replicas and members, job runners, containers and confirmed cleanup | PyYAML |
 | `fleet-proof-app` | Optional SDK endpoint beside app-owned storage | Fleet HTTPS API; no database or prover SDK |
 | `fleet-ziren-node` | Optional SDK-driven proving and retained-artifact fetching | Ziren runtime, installed only where used |
 | App worker | The app's own preparation, proving calls, outputs, checkpoints and reporting | Whatever its owner packages |
@@ -47,7 +48,8 @@ without needing a Kubernetes runtime:
 - `WorkloadController`: admits apps and batch jobs and reconciles deployments with
   node reports.
 - `Scheduler`: places proofs on registered provers.
-- `NodeExecutor`: applies authorized commands through local Ray.
+- `NodeExecutor`: applies authorized commands on its node, holding each workload's
+  claim in the node's `Ledger` and its replicas and members in a `Supervisor`.
 - `ProofFetcher`: coordinates bounded proof downloads from storage nodes.
 - `FleetClient` / `FleetctlClient`: the HTTP client, and MCP's client that runs
   `fleetctl`.
@@ -103,7 +105,7 @@ reservation `deployment:{key}`. `fleetctl app logs` asks for an entry's log with
 
 `NODE_OPERATION_SET_MEMBER` (8) puts one member in its desired state, with
 `{"member": {"app": entry name, "key"}, "revision", "template", "env", "labels",
-"extensions", "shape", "desired", "env_once"}`: `running` (a new generation, unless it
+"shape", "desired", "env_once"}`: `running` (a new generation, unless it
 already runs that revision, environment and shape), `stopped` (its container goes, its
 disk stays) or `deleted` (its disk too). `env_once` comes only with `running`, for that
 start alone. The result is `{"member", "state", "generation"}`, or `{"member",
@@ -121,9 +123,10 @@ schema 20, and the scheduler checks the version at startup;
 Through a scheduler restart or a lost connection, nodes keep running locally,
 reconnect through heartbeats and retry completion metadata until it's acknowledged.
 A lost connection keeps its reservations: a replay uses the same execution lease, an
-interrupted launch recovers without starting a second actor, and only confirmed
-cleanup releases resources. Heartbeats import a node's existing execution records
-without relaunching them, and finished jobs stay readable while their node is
+interrupted launch recovers without starting a second container, and only confirmed
+cleanup releases resources. A restarted bridge takes up what runs from its allocation
+records, with the GPUs each was claimed, and releases claims nothing holds. Heartbeats
+import a node's existing execution records without relaunching them, and finished jobs stay readable while their node is
 offline.
 
 ## Workloads
@@ -156,10 +159,12 @@ the app's `apps.yaml` entry; unknown or mistyped settings are refused.
 | `cpu_limit`, `memory_limit_gb` | An app on driver `docker`, `tee` or `tee-simulation` |
 | `members` | A [member-mode app](#members) |
 
-**Reservations and hard limits.** `gpus`, `cpus` and `memory_gb` are what Ray
+**Reservations and hard limits.** `gpus`, `cpus` and `memory_gb` are what the node
 reserves for each replica: the scheduler places and admits an app by them, and on
-the Docker driver nothing caps a container to them. On a node that reports its memory,
-each replica also needs its `memory_limit_gb`, or else its `memory_gb`, free there. An app may also set hard
+the Docker driver nothing caps a container to them. The node holds each replica's
+`cpus`, its GPUs (by device id) and its `memory_limit_gb`, or else its `memory_gb`, in
+its ledger from its start until its cleanup is confirmed; on a node that reports its
+memory, a replica needs that memory free there. An app may also set hard
 limits for each replica's container: `cpu_limit` in CPUs (fractions allowed, at
 least 0.01 and at least `cpus`) and `memory_limit_gb` in GiB (at least 6 MiB and at
 least `memory_gb`). A limit the app doesn't set isn't applied. Both are refused for a native OpenShell app,
@@ -318,6 +323,17 @@ app's name. Any other entry (`kind: app`) is its own app, takes no `elf_id`, and
 `FLEET_APP`. An app's ports are private: reaching its own protocol from outside needs
 an authenticated proxy.
 
+An entry on shim Docker may also set `isolation`, for code the node's operator doesn't
+control: every capability dropped but those it names in `capabilities` (from Docker's
+default set), no new privileges, at most `pids` processes (default 1024), and with
+`read_only_root: true` a read-only root that writes only to its `tmpfs_mb` mounts
+(MiB by container path, counted against its memory limit). `network: isolated` puts
+its containers on the shim's isolated bridge, where they can't reach each other; its
+ports are still published on node loopback. Both need a node that reports
+`shim-isolation-v1`. A replica or member started on such a node keeps its Docker log
+rotated at 16 MiB, 3 files. The node log `fleetctl app logs` reads rotates at 64 MiB
+into `<log>.1` and `<log>.2`.
+
 **Records.** An app record has `name`, `namespace`, `tag`, `tags`, `state`, `detail`,
 `priority`, `disabled`, `resources`, `namespace_quota`, `tag_quota`, `jobs` (`total`,
 `active`, `succeeded`, `failed`, `last_at`) and `spec`: its container settings,
@@ -331,7 +347,7 @@ creates no app.
 ### Members
 
 A member-mode app runs keyed members instead of replicas: one per agent, say, each with
-its own environment, labels, extensions, shape and disk, started and stopped on its own.
+its own environment, labels, shape and disk, started and stopped on its own.
 Its spec sets `members`, and no `replicas` (or 0) and no `gpus` (or 0):
 
 ```json
@@ -341,7 +357,8 @@ Its spec sets `members`, and no `replicas` (or 0) and no `gpus` (or 0):
 ```
 
 - `max` (1 to 100000) is the most members the app has.
-- `disk_target` is where each member's disk is mounted; `HOME` and `TMPDIR` point into it.
+- `disk_target` is where each member's disk is mounted; `HOME` and `TMPDIR` are set to
+  it unless the app's `env` sets them.
 - Each shape sets `memory_limit_gb` and `disk_gb` (more than 0, at most 16384), and may set
   `cpus` (default 0), `cpu_limit` (required with `cpus: 0`, at least `cpus`) and
   `memory_gb` (at most its limit). Shape names are lowercase letters, digits and `-`.
@@ -360,7 +377,7 @@ members run. An app with members is deleted once they are.
 
 | Command | Route | Effect |
 |---|---|---|
-| `fleetctl member put APP KEY --shape S [--env K=V] [--label K=V] [--extensions FILE]` | `PUT /apps/APP/members/KEY` with `{shape, env, labels, extensions}` | Creates a member, stopped (201), or changes its settings (200), which a running member takes at once: a new environment or shape starts a new generation. A change keeps what it does not give |
+| `fleetctl member put APP KEY --shape S [--env K=V] [--label K=V]` | `PUT /apps/APP/members/KEY` with `{shape, env, labels}` | Creates a member, stopped (201), or changes its settings (200), which a running member takes at once: a new environment or shape starts a new generation. A change keeps what it does not give |
 | `fleetctl member start APP KEY [--env-once K=V] [--latest]` | `POST /apps/APP/members/KEY/start` with `{env_once, revision: "latest"}` | Starts it, or starts it anew. 409 while the app is disabled; 503 with the reason when its node has no room |
 | `fleetctl member stop APP KEY` | `POST /apps/APP/members/KEY/stop` | Stops its container; its disk and record stay |
 | `fleetctl member delete APP KEY` | `DELETE /apps/APP/members/KEY` | Deletes it with its disk; 409 while it runs |
@@ -369,8 +386,7 @@ members run. An app with members is deleted once they are.
 
 A key is lowercase letters, digits and `-`, at most 63, starting with a letter or digit;
 it is the member's execution's `allocation_id`, under the app's workload. A member's
-record has `app`, `key`, `namespace`, `tag`, `node`, `shape`, the names of its `env`
-and `extensions`, `labels`, `revision`, `latest` (whether that is the app's current
+record has `app`, `key`, `namespace`, `tag`, `node`, `shape`, the names of its `env`, `labels`, `revision`, `latest` (whether that is the app's current
 one), `desired` (`running`, `stopped` or `deleted`), `state` (`pending` until its node
 holds it, then as its node reports it), `generation`, `error`, `exit`,
 `env_once_keys` and `created_at`. `env_once` is sent to its node with that one start
@@ -382,8 +398,17 @@ reports `shim-members-v1` and the app's runtime, is not draining, has room for i
 and has room for the most members of its shape running. Its node creates the app's
 entry the first time. A member's disk claims `disk_image_bytes(disk_gb)` of its node's
 disk budget, `ceil(disk_gb × 2³⁰ × 1.08 / 2²⁰)` MiB plus 64 MiB, from its creation to
-its deletion; while it runs it also claims its shape's `cpus` and `memory_limit_gb`. A
-start needs that room free on its node. Members count toward the app's `max` from their
+its deletion; while it runs it also claims its shape's `cpus` and `memory_limit_gb` (its
+`memory_gb` on a node with `memory_overcommit: true`). A start needs that room free on its
+node.
+
+**On the node.** Each start binds a new generation of the member's allocation and runs
+its container on the shim's isolated network, with its disk mounted at `disk_target`:
+an ext4 image file of a hard size, so its writes stop there. Unless the app's entry sets
+`isolation`, a member runs with a read-only root, a 64 MiB `/tmp`, every capability
+dropped, no new privileges and at most 1024 processes. A stop removes the generation's
+container and keeps the disk; a delete removes the disk too. A member's container
+starts again when it exits, as a replica's does. Members count toward the app's `max` from their
 creation, and a running member holds its shape's `cpus` of its namespace and tag quota
 (`member:APP.KEY`) from its start until it stops or its start fails.
 
@@ -511,9 +536,9 @@ every container is confirmed stopped or gone; an unreachable node keeps them, an
 requeue survives a scheduler restart. A preempted job queues again with its ID,
 output and priority, without spending a retry.
 
-Ray provides the placement groups and actor reservations, in a local Ray namespace on
-each machine. Fleet enforces namespaces, tags, quotas and preemption, which a Ray
-namespace alone doesn't.
+Each node's ledger holds what its workloads reserve, by device id for GPUs, and hands
+out nothing it lacks. Fleet enforces namespaces, tags, quotas and preemption across
+the nodes.
 
 ## Proofs
 
@@ -523,7 +548,7 @@ SDK-driven apps keep the `GenerateProof`/`GetStatus` protocol:
 
 1. The client submits to its app's own endpoint, which stores the inputs and sends
    Fleet only their references, SHA-256 hashes and job parameters.
-2. Fleet admits the job and assigns it through node heartbeats. The proof actor reads
+2. Fleet admits the job and assigns it through node heartbeats. The prover reads
    the inputs from app storage and proves them on its own GPU server.
 3. The node writes the outputs to app storage and reports their references, hashes,
    cycles and `prove_ms`. Fleet records the storage machine from the authenticated
@@ -558,7 +583,9 @@ It exposes only its private HTTP health port; SDK ingress and artifact retrieval
 continue through the existing proof-app endpoint and storage protocol.
 A prover's node entry can set `network: host`: its one replica then runs on the
 host's network and listens on `container_port` itself, with `port_base: 0`. The
-node advertises `shim-host-network-v1` for it. An app or a batch has no such setting.
+node advertises `shim-host-network-v1` for it. An app's or a batch's containers never
+run on the host's network; an app's node entry can set `network: isolated` (see
+[apps](#apps)).
 
 `deploy/build-proof-image.sh OUTPUT_IMAGE GPU_IMAGE@sha256:DIGEST` builds the locked
 SDK worker and puts it with the operator-validated GPU base in one image. The build
@@ -603,15 +630,15 @@ driver; its normal drain, stop, confirmed cleanup and apply sequence runs first.
 Selection changes require administrator credentials.
 
 The machine adapter persists the selected binary, request binding, node, allocation,
-lease and generation under its existing jobs state before dispatching to Ray.
+lease and generation under its existing jobs state before it launches.
 Recovery keeps that identity; cleanup follows the persisted record even if
 configuration changes. Directly
-editing a live app's runtime cannot replace its actor. An uncertain shim launch or
+editing a live app's runtime cannot replace its running allocation. An uncertain shim launch or
 cleanup retains its reservation and never falls back to Docker directly. A stopped
 or lost shim execution needs explicit cleanup and a new generation to run again.
 With the persistent shim (`runtime-resume-v1`), a Docker runtime whose container
-exited is started again in place: by a health probe, and when its actor starts
-again after a Ray restart or a reboot. A TEE runtime is started again the same way when the
+exited is started again in place: by a health probe, and when a restarted bridge
+takes it up again, after a reboot for example. A TEE runtime is started again the same way when the
 shim advertises `runtime-resume-tee-v1`, only behind a fresh attestation admission
 with new evidence and its own proof. An admission can take 300 s: meanwhile the
 replica reports `starting`, and the daemon continues it if the bridge stops
@@ -620,7 +647,7 @@ Keep the allocation and shim journals across upgrades and restarts.
 
 Shim delegates lifecycle to upstream Docker and checks a container's effective
 CPU/memory limits against the launch request before start. For a Docker runtime
-Ray reserves its `cpus` and `memory_gb`, and the
+the node reserves its `cpus` and `memory_gb`, and the
 request sets no container limit; TEE runtimes set both as hard limits. On either
 driver, an entry's `cpu_limit` and `memory_limit_gb` are the container's hard
 limits in place of those, and a replica with `cpus: 0` also gets
@@ -635,19 +662,19 @@ reservation. The shim creates
 containers with `--pull=never`. When a first Docker launch fails and the node lacks
 the image, the bridge pulls it, within an hour, and makes the same launch again;
 a failed pull fails the launch naming the image. A launch that finds its container,
-as after a Ray restart or a reboot, needs no image check or registry. The app's
+as after a bridge restart or a reboot, needs no image check or registry. The app's
 `ready_timeout_s` starts after the launch.
 A Docker `kind: app` entry with GPUs gets `NVIDIA_DRIVER_CAPABILITIES=all` unless
 its `env` sets it. The container's stdout and stderr go
 to `<log_dir>/<replica>.node.log`, which `fleetctl app logs` reads: a thread of the
-replica's actor streams them from Docker's API. `<replica>.node.log.cursor` beside
+bridge streams them from Docker's API. `<replica>.node.log.cursor` beside
 the log holds the time of the last line written, so a resumed container or a
-restarted actor continues after it; after a crash, up to a second of output can
+restarted bridge continues after it; after a crash, up to a second of output can
 appear twice. The follower's own errors go to the bridge log, and repeated
 failures retry after a backoff of 30 s doubling to 15 min. Its service
 port is published only on local
 loopback; declared services use the independent router through outbound node
-connectors. GPU ids are Ray's assigned ids. The Docker profile is explicitly non-TEE
+connectors. GPU ids are the ones the node's ledger claimed. The Docker profile is explicitly non-TEE
 and makes no shell-policy enforcement claim; it rejects attestation requirements.
 OpenShell access is always enabled across drivers; absent user rules add no
 restrictions. A configured `access_policy_sha256` binds user rules to the native
@@ -679,7 +706,7 @@ Docker apps and their persisted execution selection remain unchanged.
 The daemon's private `provision` operation accepts exact native gateway bytes and
 a proof-backed grant, consumes the grant centrally before Create, and keeps only
 ownership/digests and admitted public service metadata on disk. Native inspection/cleanup survives gateway outages and
-expired credentials. An app with a user access-policy commitment reserves Ray resources and a durable
+expired credentials. An app with a user access-policy commitment claims its node's resources and a durable
 shim allocation before native provisioning, while retaining its `docker`, `tee`
 or `tee-simulation` driver. The control plane supplies `access_policy_sha256`
 from the selected OpenShell rules; there is no enable toggle. Omit it when the
@@ -704,8 +731,8 @@ metadata routes; see administrative exec and lifecycle below. Placement requires
 rules in `driver_options.ingress`, endpoint `ingress:<service>` for a service with
 a rule, `app` otherwise, and `control` (always `http1`) for control.
 
-**GPUs and durable storage.** With `gpus` above zero, the reservation actor reports
-the device ids Ray granted it as `RuntimeInstance.gpu_ids`; a report whose ids are
+**GPUs and durable storage.** With `gpus` above zero, the node reports the device
+ids its ledger claimed for the reservation as `RuntimeInstance.gpu_ids`; a report whose ids are
 not exactly that many distinct ids is dropped. Durable storage is `mounts`, a list
 of up to 16 `{name, target, read_only}` entries (`name` lowercase letters, digits
 and `-`; `target` an absolute container path). Each becomes a node-local named
@@ -938,7 +965,7 @@ namespace token:
 For every reservation a node reports for the app, and again for each new
 generation (a restart, a reschedule, a settings update), the scheduler activates
 the policy for that exact execution, prepares the launch from the entry Fleet
-admitted and the devices Ray granted, and submits the create to the stock gateway
+admitted and the devices its node claimed, and submits the create to the stock gateway
 in the namespace's workspace. Steps 4 to 6 above then run as they do for a
 caller's own submission, with one proof per generation. An attempt that fails is
 tried again, after 2 s doubling to 60 s, for as long as the node reports the
@@ -989,7 +1016,7 @@ or individual cryptographic node enrollment. Production links use HTTPS.
 Application readiness and service routing remain migration gates; native gateway
 readiness alone does not enable application routes.
 Never place native payloads, grants or ledger credentials in App specs, heartbeats,
-logs or Ray actors. GOAT registration execution remains TODO.
+logs or node records. GOAT registration execution remains TODO.
 
 Remote runtime nodes need no public inbound listener. Fleet node initiates HTTPS
 to the scheduler, the native supervisor initiates its authenticated connection to
@@ -1059,7 +1086,7 @@ denial prevent registration, 30-second leases renew without interrupting active
 SSE/WebSocket streams, and central observer expiry drains them while local health
 remains good. Readiness recovery reopens the same route without replacing its
 containers. Health loss drains an active SSE stream, recovery
-needs no Ray/client restart, companion restart restores the exact allocation
+needs no client restart, companion restart restores the exact allocation
 without another proof/Create, and deletion drains streams and removes connector
 records. The durable record retains the public host fingerprint and excludes
 native credentials/environment.
@@ -1091,7 +1118,7 @@ PYTHONPATH=bridge TRUSTED_SHIM_TEST_BINARY=/absolute/path/trusted-shim-runtime \
   python -m pytest -q -s bridge/tests/test_shim_cluster.py
 ```
 
-The test starts an isolated local Ray cluster, runs a shim app,
+The test runs a node executor with its own ledger and supervisor, runs a shim app,
 checks container ids/start times across adapter recovery, verifies that the
 container has no Docker CPU/memory limit and only loopback publication, and
 confirms cleanup. No live Fleet node or
@@ -1145,8 +1172,8 @@ set `FLEET_PROOF_STORAGE_ROOTS_FILE` to an administrator-owned file with one abs
 root per line; `deploy/install.sh node --proof-storage-roots FILE` installs it.
 `fleet-ziren-node` isn't in the release package; build it from source
 ([self-built programs](maintenance.md#self-built-node-programs)). Keep
-the roots configured while GPU actors are stopped. The agent runs storage-only
-fetches apart from its heartbeats and Ray work.
+the roots configured while GPU provers are stopped. The agent runs storage-only
+fetches apart from its heartbeats and its workloads.
 
 ### Fetching proofs
 
@@ -1314,12 +1341,12 @@ GPU job.
 
 **Batch jobs.** A job asking for more than either cap gets 422 before it's created.
 Otherwise the scheduler picks a ready node with enough reported capacity, reserves
-namespace and tag units and sends the launch, and the node creates the Ray placement.
+namespace and tag units and sends the launch, and the node claims its CPUs and GPUs.
 While capacity or quota is short, the job waits as `waiting_quota` without a
 reservation, as does a job waiting on a dependency. Once assigned, a job holds its
 reservation through execution, VRAM waits and retries until its cleanup is confirmed,
 even if the node disconnects before acknowledging the launch. Ending or cancelling
-releases it once the actors and container are confirmed stopped or gone, which can
+releases it once its runner and container are confirmed stopped or gone, which can
 take a few seconds after the final status. An unreachable node or a failed Docker
 inspection keeps it until cleanup succeeds, so an orphaned container can't free quota;
 cancelling a job on an unreachable node doesn't release it either. Preemption releases
@@ -1705,7 +1732,6 @@ Proofs are submitted through the Ziren network SDK; MCP lists and inspects them.
 | `127.0.0.1:17670` | The OpenShell gateway (`openshell` profile), with mTLS; `FLEET_OPENSHELL_BIND` and `FLEET_OPENSHELL_PORT` in `compose.env` change the address and port, for example to reach remote supervisors |
 | 51001, 8906, 50004, 8081 | Private to the Compose network: the scheduler's node gRPC, MCP, Trustee AS and the OpenShell gateway's health check |
 | `127.0.0.1:51012`, `51013` | GOAT's proof endpoint: SDK stage and HTTP, loopback only |
-| 6379–6381, 52365, 8080, 10002–19999 | Each node's local Ray; the metrics port (8080) and the worker range (10002–19999) [move](operations.md#configure-resources) in `etc/watchdog.env` |
 
 ## Tokens and TLS
 
@@ -1780,10 +1806,9 @@ accept this restricted service subset.
 Upgrade scheduler/fleet-node before the bridge (older JSON readers reject unknown
 fields). The bridge advertises `shim-network-v1` only when the binary and node
 network settings support it. New container-port/entrypoint options require
-`shim-runtime-v2`. Shim
-actors use a separate Ray worker environment so updated adapter code loads
-without restarting Ray or existing detached apps. Stop/delete requires the shim
-to drain live streams before releasing the port and Ray reservation.
+`shim-runtime-v2`. A node upgrade restarts the bridge alone: it takes up the running
+apps from their allocation records without restarting them. Stop/delete requires the
+shim to drain live streams before releasing the port and the node's claim.
 
 **Runtime extensions.** A `kind: app` spec may carry an administrator-owned
 `extensions` object, for example `{"example-v2":{"application_owned":"payload"}}`.
@@ -1826,7 +1851,7 @@ fields carry this envelope; Fleet's report protocol remains version 2.
 
 The explicit Docker shim executor can declare the reserved `control` service for node-local administration. It maps to the shim's control endpoint; the central connection gateway requires Fleet administrator permission to issue that service's access grant. Application ingress is an administrator-only `ingress` map in the existing app spec, keyed by a declared service name (excluding `control`), with exact `paths`, allowed `methods`, and optional `bearer_env`. The shim injects that container environment credential locally after verifying the execution grant. A normal service with no ingress rule still maps directly to the app's port.
 
-`port_base: 0` plus an explicit `container_port` asks the shim to reserve a host loopback port per allocation. `{port}` in shim command/environment templates denotes `container_port` when one is set; readiness and node reports use the actual host port returned by the shim. The reservation survives restart and is released only after confirmed cleanup. Capability requirements compose: automatic ports with services also require network support; container ports and entrypoints require the modern runtime adapter. The bridge rechecks these requirements on actor restart. Cleanup uses `shim-cleanup-v1` independently of launch support and reads persisted runtime ownership. Invalid runtime observations are quarantined per application while the node heartbeat and command results continue.
+`port_base: 0` plus an explicit `container_port` asks the shim to reserve a host loopback port per allocation. `{port}` in shim command/environment templates denotes `container_port` when one is set; readiness and node reports use the actual host port returned by the shim. The reservation survives restart and is released only after confirmed cleanup. Capability requirements compose: automatic ports with services also require network support; container ports and entrypoints require the modern runtime adapter. The bridge rechecks these requirements when it takes a replica up again. Cleanup uses `shim-cleanup-v1` independently of launch support and reads persisted runtime ownership. Invalid runtime observations are quarantined per application while the node heartbeat and command results continue.
 
 Ingress `bearer_env` values remain node-local. Reports and app views contain `@fleet-local-env:NAME` references; node configuration updates resolve those against the existing local value. A move to a node without that credential fails before writing configuration. Nodes must advertise `shim-private-env-v1` for these workloads.
  Runtime management/ingress requires `shim-management-v1`; automatic ports require `shim-automatic-port-v1`. Older nodes are ineligible. The bridge supervises a failed connector process without replacing the runtime. These capabilities require trusted-shim #5 and trusted-data-router #4.
@@ -1895,8 +1920,8 @@ Transport capabilities must also match the app's services. Existing allocations
 retain their original runtime and cleanup path.
 
 A TEE node's CPUs are its confidential VM's vCPUs, fixed when the VM boots: set its
-Ray pool, `RAY_NUM_CPUS` in `etc/watchdog.env`, to the vCPUs minus what the node's
-own services need. An app's `cpu_limit` must fit in that pool; the scheduler and the
+`node_cpus` in `apps.yaml` to the vCPUs minus what the node's own services need. An
+app's `cpu_limit` must fit in them; the scheduler and the
 node refuse a larger one. Tenants that reserve no CPU (`cpus: 0`) share the VM only
 where its operator sets `allow_cpu_overcommit: true` inside `shim_tee` (default
 `false`); the node then reports `shim-tee-cpu-overcommit-v1`. The bridge enforces

@@ -29,12 +29,12 @@ The numbers in the diagram match these steps.
    host over authenticated HTTPS on port 8905.
 2. **The scheduler** admits work against quotas and priority, picks a node with room and
    keeps the records. It drains an app before it changes or stops it.
-3. **Each node** runs `fleet-node`, its own local Ray and the bridge. The agent sends
+3. **Each node** runs `fleet-node` and its bridge. The agent sends
    heartbeats out to the control host, and the replies carry its commands. Nothing
    connects in to a node, and adding one needs only the control-plane URL and the
    cluster token.
-4. **On the node**, the bridge reserves CPUs, GPUs and memory in Ray and runs every app
-   replica and batch job in a container of trusted-shim, on its Docker, OpenShell, TEE or
+4. **On the node**, the bridge claims CPUs, GPUs, memory and disk in the node's ledger and
+   runs every app replica, member and batch job in a container of trusted-shim, on its Docker, OpenShell, TEE or
    TEE-simulation driver. The shim runs as its own service, so a node upgrade leaves
    running containers alone.
 5. **App traffic** reaches an app only through the
@@ -51,7 +51,7 @@ The numbers in the diagram match these steps.
 | Control host (one Compose project) | `fleet-scheduler` + Postgres | Admission, quotas, placement, lifecycle and records |
 | | HTTPS gateway | TLS for clients and nodes on port 8905 |
 | | `fleet-mcp`, OpenShell gateway, Trustee AS | Optional Compose profiles |
-| Every node | `fleet-node`, local Ray, `bridge/fleet_bridge` | Heartbeats, resource grants, launches and confirmed cleanup |
+| Every node | `fleet-node`, `bridge/fleet_bridge` | Heartbeats, the node's resource ledger, launches, supervision and confirmed cleanup |
 | | `trusted-shim-runtime` (+ Chisel tunnel helper) | Runs the containers; carries the data router's streams |
 | | `fleet-proof-app`, `fleet-ziren-node` | Optional: a proof app's SDK endpoint, and fetching its stored proofs |
 | Elsewhere | Data router | Routes clients to apps' declared services |
