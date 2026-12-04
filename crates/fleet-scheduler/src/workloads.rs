@@ -61,6 +61,7 @@ fn about(c: &CommandRecord, namespace: &str, name: &str) -> bool {
         && (p["batch"]["name"] == name
             || p["app"]["name"] == name && p["app"]["namespace"] == namespace
             || c.created().is_some_and(|e| e.app() == name && e.namespace() == namespace))
+        || c.member().is_some_and(|(app, _)| app == name)
 }
 
 /// An outcome of removing a file, gone already counting as done.
@@ -100,7 +101,7 @@ fn response_error(e: anyhow::Error) -> Response {
 }
 
 use fleet_proto::model::v1::{WorkloadTemplate, Job, CommandRecord, NodeReport, ScaleStatus, AppDeployment};
-use fleet_proto::workload::{command as message, Batch, Entry, EntryMut, Submission, SubmissionMut};
+use fleet_proto::workload::{command as message, Batch, Entry, EntryMut, Resources, Submission, SubmissionMut};
 
 use records::{Record, Records};
 
@@ -142,6 +143,10 @@ struct WorkloadState {
     workers: BTreeMap<String, NodeSession>,
     deployments: BTreeMap<String, AppDeployment>,
     policy_preparations: BTreeMap<String, trusted_shim::contracts::ExecutionIdentity>,
+    /// Members of member-mode apps, by `{app}.{key}`, and the revisions of their apps'
+    /// templates they run, by name.
+    members: BTreeMap<String, members::Member>,
+    revisions: BTreeMap<String, Value>,
 }
 
 pub struct WorkloadController {
@@ -204,7 +209,7 @@ impl std::ops::Deref for WorkloadRead<'_> {
 impl WorkloadController {
     pub fn new(fleet: Arc<Scheduler>, cluster: String) -> anyhow::Result<Self> {
         let dir = fleet.cfg.data_dir.join("workloads");
-        for name in ["apps", "jobs", "commands", "artifacts", "deployments", "policy-preparations"] {
+        for name in ["apps", "jobs", "commands", "artifacts", "deployments", "policy-preparations", "members", "revisions"] {
             fs::create_dir_all(dir.join(name))?;
         }
         let mut inner = WorkloadState::default();
@@ -221,6 +226,12 @@ impl WorkloadController {
             inner
                 .deployments
                 .insert(format!("{}-{}", v.worker, v.entry().name()), v);
+        }
+        for v in load::<members::Member>(&dir.join("members"))? {
+            inner.members.insert(members::member_id(&v.app, &v.key), v);
+        }
+        for v in load::<Value>(&dir.join("revisions"))? {
+            inner.revisions.insert(fleet_proto::workload::revision(&v), v);
         }
         for v in load::<fleet_proto::model::v1::RuntimeExecutionIdentity>(&dir.join("policy-preparations"))? {
             let v = crate::policy_gateway::identity(v);
@@ -761,6 +772,10 @@ impl WorkloadController {
         if !app.persistent {
             return running;
         }
+        let members = i.members.values().filter(|m| m.app == name).count();
+        if members > 0 {
+            running.push(format!("it has {members} member(s): delete them first"));
+        }
         // A deleted app's nodes stop it as they remove it.
         if !app.disabled() && !app.removed {
             running.push(format!("it is enabled: disable it first (fleetctl app disable {name})"));
@@ -779,10 +794,12 @@ impl WorkloadController {
     }
 
     /// Whether `namespace` has an app or batch named `name`: one created here, a deleted one
-    /// its nodes are still removing, a registered proof app, or an entry a node configures.
+    /// its nodes are still removing, one with members, a registered proof app, or an entry a
+    /// node configures.
     pub(crate) fn has_workload(&self, namespace: &str, name: &str) -> bool {
         let i = self.inner.lock();
         i.apps.get(name).is_some_and(|a| a.namespace == namespace)
+            || i.members.values().any(|m| m.namespace == namespace && m.app == name)
             || i.deployments.values().map(AppDeployment::entry)
                 .any(|e| e.namespace() == namespace && (e.app() == name || e.name() == name))
             || self.fleet.app_known(namespace, name)
@@ -964,9 +981,14 @@ impl WorkloadController {
         .any(|v| !v.is_finite() || v < 0.0)
             || report.free_gpus > report.total_gpus + 1e-6
             || report.free_cpus > report.total_cpus + 1e-6
+            || [(report.total_memory_bytes, report.free_memory_bytes), (report.total_disk_bytes, report.free_disk_bytes)]
+                .iter().any(|(total, free)| free.is_some_and(|free| total.is_none_or(|total| free > total)))
         {
             return Err(fail(400, "invalid capacity"));
         }
+        // A member row it can't hold is dropped; the rest of the report still counts.
+        report.members.retain(|r| fleet_proto::workload::valid_member_key(&r.key) && crate::fleet::valid_app_name(&r.app)
+            && r.updated_at.is_finite() && r.error.as_ref().is_none_or(|e| e.len() <= 4096) && r.env_once_keys.len() <= 256);
         // Bad local runtime data withdraws that app's authority, but must not
         // suppress command acknowledgments or the other workloads' heartbeat.
         if report.runtime_instances.len() > 1024 { return Err(fail(400, "too many runtime instances")); }
@@ -1135,9 +1157,9 @@ impl WorkloadController {
                     // Resources the node reports in use stay accounted even while
                     // its capabilities are briefly incomplete: nothing else may be
                     // placed on them.
-                    let (gpus, cpus) = observed.total(0.0);
+                    let need = observed.total(0.0);
                     self.fleet
-                        .reserve_job(&namespace.id, observed.tag(), &id, gpus, cpus, true)
+                        .reserve_job(&namespace.id, observed.tag(), &id, need.gpus, need.cpus, true)
                         .await?;
                 }
             }
@@ -1377,6 +1399,16 @@ impl WorkloadController {
                         }
                     }
                 }
+                if let Some(error) = c.created().filter(|e| e.members().is_some()).and(c.error.as_deref()) {
+                    self.member_entry_failed(worker_id, c.created().map_or("", Entry::name), error)?;
+                }
+                if c.is(NodeOperation::SetMember) && self.member_result(&mut c).await? {
+                    // Its member is gone, and the command with it.
+                    self.inner.lock().commands.remove(&c.id);
+                    remove_records(&self.dir, &[], &[c.id.clone()])?;
+                    acknowledged.push(result.id.clone());
+                    continue;
+                }
                 if let Some(name) = c.deletes() {
                     removals = true;
                     let kept = c.result["kept"].as_array().filter(|k| !k.is_empty());
@@ -1392,13 +1424,16 @@ impl WorkloadController {
             }
             acknowledged.push(result.id.clone());
         }
+        self.report_members(worker_id, &report).await?;
         if removals {
             self.forget_deleted()?;
         }
         self.notify.notify_waiters();
         Ok(acknowledged)
     }
-    fn capacity(&self, worker: &str) -> Option<(f64, f64)> {
+    /// What `worker` has free for more work: what it reports free, less what it was handed
+    /// that its report does not count yet. None when it takes no more work.
+    fn capacity(&self, worker: &str) -> Option<Resources> {
         let i = self.inner.lock();
         let w = i.workers.get(worker)?;
         if !w.report.ready || w.draining || now() - w.seen > 30.0 {
@@ -1421,19 +1456,14 @@ impl WorkloadController {
                     && !terminal(r.state())
                     && !started.contains(&(r.id.as_str(), r.lease.as_str()))
             })
-            .fold((0.0, 0.0), |(g, c), r| (g + r.gpus(), c + r.cpus()));
+            .map(Job::claim);
         let starting = i
             .commands
             .open()
             .filter(|c| c.worker == worker && !c.done && c.admitted && c.is(NodeOperation::SetApp) && c.starts())
-            .fold((0.0, 0.0), |(g, c), cmd| {
-                let (gpus, cpus) = cmd.entry().total(0.0);
-                (g + gpus, c + cpus)
-            });
-        Some((
-            (w.report.free_gpus - pending.0 - starting.0).max(0.0),
-            (w.report.free_cpus - pending.1 - starting.1).max(0.0),
-        ))
+            .map(|c| c.entry().total(0.0));
+        let claimed = Resources::sum(pending.chain(starting).chain([Self::member_claims(&i, worker)]));
+        Some(w.report.free().less(claimed))
     }
     async fn stop_job(&self, mut r: Job, preempt: bool) -> anyhow::Result<Job> {
         if terminal(r.state()) && (preempt || !r.quota_held) {
@@ -1500,10 +1530,10 @@ impl WorkloadController {
         let free = workers
             .into_iter()
             .filter_map(|w| {
-                self.capacity(&w).map(|(gpus, cpus)| NodeCapacity {
+                self.capacity(&w).map(|free| NodeCapacity {
                     node_ip: w,
-                    gpus,
-                    cpus,
+                    gpus: free.gpus,
+                    cpus: free.cpus,
                 })
             })
             .collect();
@@ -1535,6 +1565,7 @@ impl WorkloadController {
     }
     async fn dispatch(&self) -> anyhow::Result<()> {
         self.advance_apps().await?;
+        self.advance_members().await?;
         let waiting_job = |r: &Job| {
             r.worker.is_none() && matches!(r.state(), "waiting_quota" | "waiting_dependency") && r.stop.is_none()
         };
@@ -1685,11 +1716,9 @@ impl WorkloadController {
                         w.report.entries().any(|v| v.name() == s.name() && (v.ready() || w.report.native_allocated(v)) && !v.disabled() && v.same_resources(s))
                     })
                 };
-                let (g, cpu) = s.total(0.0);
-                let fits = already_ready
-                    || self
-                        .capacity(&c.worker)
-                        .is_some_and(|(fg, fc)| fg + 1e-6 >= g && fc + 1e-6 >= cpu);
+                let need = s.total(0.0);
+                let (g, cpu) = (need.gpus, need.cpus);
+                let fits = already_ready || self.capacity(&c.worker).is_some_and(|free| free.fits(need));
                 // Free room on any node first; preempting only when there is none.
                 if self.place_start(&c, fits)? {
                     continue;
@@ -1798,8 +1827,7 @@ impl WorkloadController {
             let worker = allowed
                 .iter()
                 .find(|w| {
-                    self.capacity(w)
-                        .is_some_and(|(g, c)| g + 1e-6 >= r.gpus() && c + 1e-6 >= r.cpus())
+                    self.capacity(w).is_some_and(|free| free.fits(r.claim()))
                 })
                 .cloned();
             let Some(worker) = worker else {
@@ -1954,6 +1982,9 @@ impl WorkerService for NodeControlService {
         if !ack.is_empty() {
             if let Err(e) = self.0.advance_apps().await {
                 tracing::error!(error=%e, "app changes retained for the next dispatch pass");
+            }
+            if let Err(e) = self.0.advance_members().await {
+                tracing::error!(error=%e, "member changes retained for the next dispatch pass");
             }
         }
         let commands = heartbeat_commands(&self.0.inner.lock(), &r.worker_id);
@@ -2210,6 +2241,7 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
     let action = match parts.as_slice() {
         ["apps", _, action] if matches!(*action, "scale" | "logs" | "settings" | "policy" | "exec" | "approvals") && !batch => Some(*action),
         ["apps", _, "approvals", _] if !batch => Some("approvals"),
+        ["apps", _, "members", ..] if !batch && parts.len() <= 5 => Some("members"),
         _ => None,
     };
     if let Some(action) = action {
@@ -2224,6 +2256,9 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
         }
         if action == "approvals" {
             return app_approvals(&s, c, &namespace, &app.name, parts.get(3).copied(), &method, request).await;
+        }
+        if action == "members" {
+            return s.member_request(&app, &parts[3..], &q, &method, request).await;
         }
         return s.app_action(c, &q, &namespace, &app.name, action, &method, request).await;
     }
@@ -2918,3 +2953,6 @@ mod records;
 
 #[path = "workloads_policy.rs"]
 mod policy;
+
+#[path = "workloads_members.rs"]
+mod members;

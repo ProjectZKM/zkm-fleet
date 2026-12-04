@@ -306,6 +306,40 @@ message NodeReport {
   reserved "native_provers";
   // The machine's processor and GPUs, detected once when the agent starts; absent on older agents.
   optional NodeHardware hardware = 16;
+  // Memory and disk the node's ledger gives workloads, and what of them no claim holds.
+  // Absent on older nodes, which are not checked on either.
+  optional uint64 total_memory_bytes = 17;
+  optional uint64 free_memory_bytes = 18;
+  optional uint64 total_disk_bytes = 19;
+  optional uint64 free_disk_bytes = 20;
+  // The members that changed lately, or every member the node holds when `members_full`.
+  repeated MemberReport members = 21;
+  optional bool members_full = 22;
+}
+
+// One member of a member-mode app as its node holds it.
+message MemberReport {
+  // The app's entry on the node.
+  required string app = 1;
+  required string key = 2;
+  // stopped, starting, running, stopping, failed or deleted.
+  required string state = 3;
+  required string revision = 4;
+  // 0 before its first launch.
+  required uint64 generation = 5;
+  optional string error = 6;
+  // How its container last ended.
+  optional MemberExit exit = 7;
+  // The names of the current launch's one-time environment.
+  repeated string env_once_keys = 8;
+  // Unix seconds of its last change on the node.
+  required double updated_at = 9;
+}
+
+message MemberExit {
+  optional int64 code = 1;
+  required bool oom_killed = 2;
+  optional string finished_at = 3;
 }
 
 // What a node runs on, for operators choosing where work can go.

@@ -9,6 +9,57 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or("")
 }
 
+const GIB: f64 = (1u64 << 30) as f64;
+const MIB: f64 = (1u64 << 20) as f64;
+
+/// What a node has, or what a workload claims of it: GPUs, CPUs, and memory and disk in
+/// bytes. A node that reports no memory or disk has unlimited room in them, so nothing is
+/// checked against it there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Resources {
+    pub gpus: f64,
+    pub cpus: f64,
+    pub memory: f64,
+    pub disk: f64,
+}
+
+impl Resources {
+    /// Whether `need` fits in this room.
+    pub fn fits(self, need: Resources) -> bool {
+        let fits = |have: f64, want: f64| want <= have + 1e-6;
+        fits(self.gpus, need.gpus) && fits(self.cpus, need.cpus) && fits(self.memory, need.memory) && fits(self.disk, need.disk)
+    }
+    /// This room less `claim`, none of it below zero.
+    pub fn less(self, claim: Resources) -> Resources {
+        let less = |a: f64, b: f64| (a - b).max(0.0);
+        Resources { gpus: less(self.gpus, claim.gpus), cpus: less(self.cpus, claim.cpus),
+            memory: less(self.memory, claim.memory), disk: less(self.disk, claim.disk) }
+    }
+    /// The sum of the claims.
+    pub fn sum(claims: impl IntoIterator<Item = Resources>) -> Resources {
+        claims.into_iter().fold(Resources::default(), |a, b| Resources { gpus: a.gpus + b.gpus, cpus: a.cpus + b.cpus,
+            memory: a.memory + b.memory, disk: a.disk + b.disk })
+    }
+    /// How it reads in a message: GPUs, CPUs, and memory and disk in GiB where there are any
+    /// and they are limited.
+    pub fn describe(self) -> String {
+        let mut parts = vec![format!("{} GPUs", self.gpus), format!("{} CPUs", self.cpus)];
+        for (name, bytes) in [("memory", self.memory), ("disk", self.disk)] {
+            if bytes.is_finite() && bytes > 0.0 {
+                parts.push(format!("{:.2} GiB {name}", bytes / GIB));
+            }
+        }
+        let last = parts.pop().unwrap_or_default();
+        format!("{} and {last}", parts.join(", "))
+    }
+}
+
+/// The image a member's disk of `disk_gb` usable GiB takes: its filesystem's overhead and
+/// slack included. The node's ledger counts the same.
+pub fn disk_image_bytes(disk_gb: f64) -> u64 {
+    (disk_gb * GIB * 1.08 / MIB).ceil() as u64 * (1 << 20) + (64 << 20)
+}
+
 /// A node's `apps.yaml` entry for one app, as a deployment, an app's template, a change's
 /// target or a start carries it. In a node's report it also says how the app runs there.
 #[derive(Clone, Copy, Debug)]
@@ -134,7 +185,7 @@ impl<'a> Entry<'a> {
     pub fn unreserved(self) -> bool {
         self.0["cpus"].as_f64() == Some(0.0)
     }
-    /// The memory Ray reserves for each replica, in GiB, when the entry gives it.
+    /// The memory the node reserves for each replica, in GiB, when the entry gives it.
     pub fn memory_gb(self) -> Option<f64> {
         self.0["memory_gb"].as_f64()
     }
@@ -153,11 +204,16 @@ impl<'a> Entry<'a> {
     fn replica_count(self) -> f64 {
         self.0["replicas"].as_f64().unwrap_or(1.0)
     }
-    /// The GPUs and CPUs of all its replicas; a replica counts `gpus` GPUs where the entry
-    /// gives none.
-    pub fn total(self, gpus: f64) -> (f64, f64) {
+    /// What all its replicas claim of a node: a replica counts `gpus` GPUs where the entry
+    /// gives none, and its hard memory limit, else its reserved memory.
+    pub fn total(self, gpus: f64) -> Resources {
         let n = self.replica_count();
-        (self.gpus().unwrap_or(gpus) * n, self.cpus() * n)
+        let memory = self.memory_limit_gb().or(self.memory_gb()).unwrap_or(0.0);
+        Resources { gpus: self.gpus().unwrap_or(gpus) * n, cpus: self.cpus() * n, memory: memory * GIB * n, disk: 0.0 }
+    }
+    /// A member-mode app's members: it runs them instead of replicas.
+    pub fn members(self) -> Option<Members<'a>> {
+        self.0.get("members").filter(|m| !m.is_null()).map(Members)
     }
     /// Whether `other` gives it the same resources. A missing setting is one, and no GPU when
     /// `other` is a CPU prover; a missing hard limit is none.
@@ -183,6 +239,103 @@ impl<'a> Entry<'a> {
     pub fn is_prover(self) -> bool {
         self.kind().starts_with("ziren-")
     }
+}
+
+/// A member-mode app's `members` setting: how many it may have, where each one's disk is
+/// mounted, and the shapes they take.
+#[derive(Clone, Copy, Debug)]
+pub struct Members<'a>(pub &'a Value);
+
+impl<'a> Members<'a> {
+    /// The most members the app has.
+    pub fn max(self) -> u64 {
+        self.0["max"].as_u64().unwrap_or(0)
+    }
+    pub fn disk_target(self) -> &'a str {
+        text(self.0, "disk_target")
+    }
+    pub fn shape(self, name: &str) -> Option<Shape<'a>> {
+        self.0["shapes"].get(name).map(Shape)
+    }
+    pub fn shapes(self) -> impl Iterator<Item = (&'a String, Shape<'a>)> {
+        self.0["shapes"].as_object().into_iter().flatten().map(|(name, v)| (name, Shape(v)))
+    }
+}
+
+/// What one member reserves and may use: its CPUs, memory, limits and disk.
+#[derive(Clone, Copy, Debug)]
+pub struct Shape<'a>(pub &'a Value);
+
+impl Shape<'_> {
+    pub fn cpus(self) -> f64 {
+        self.0["cpus"].as_f64().unwrap_or(0.0)
+    }
+    pub fn memory_limit_gb(self) -> f64 {
+        self.0["memory_limit_gb"].as_f64().unwrap_or(0.0)
+    }
+    pub fn disk_gb(self) -> f64 {
+        self.0["disk_gb"].as_f64().unwrap_or(0.0)
+    }
+    /// What a member of this shape claims of its node: its disk image, and while it runs its
+    /// CPUs and its hard memory limit. A node that overcommits memory counts less, its
+    /// request; this is the most a member takes.
+    pub fn claim(self, running: bool) -> Resources {
+        let disk = disk_image_bytes(self.disk_gb()) as f64;
+        if !running {
+            return Resources { disk, ..Resources::default() };
+        }
+        Resources { gpus: 0.0, cpus: self.cpus(), memory: self.memory_limit_gb() * GIB, disk }
+    }
+}
+
+/// A node whose bridge runs members of member-mode apps: its shim isolates and gives disks,
+/// and it has a disk budget for them.
+pub const MEMBERS_CAPABILITY: &str = "shim-members-v1";
+
+/// A member's key, which its client picks: lowercase letters, digits and `-`, at most 63.
+/// It is its execution's allocation id.
+pub fn valid_member_key(key: &str) -> bool {
+    let b = key.as_bytes();
+    !b.is_empty() && b.len() <= 63 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// The entry a member-mode app's members run, as a revision holds it: the app's entry
+/// without what only enables, ranks or places it.
+pub fn member_template(entry: &Value) -> Value {
+    let mut template = entry.clone();
+    if let Some(fields) = template.as_object_mut() {
+        for key in ["disabled", "priority", "replicas", "machine"] {
+            fields.remove(key);
+        }
+    }
+    template
+}
+
+/// A template's revision: the SHA-256 of its canonical JSON. The node computes the same.
+pub fn revision(template: &Value) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(canonical(template).as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `v` as canonical JSON: object keys sorted, no spaces, non-ASCII as it is, and numbers as
+/// they are (an integer stays one). Python's `json.dumps(v, sort_keys=True,
+/// separators=(",", ":"), ensure_ascii=False)` writes the same.
+pub fn canonical(v: &Value) -> String {
+    // Sorted explicitly: a build may keep object keys in insertion order.
+    fn sorted(v: &Value) -> Value {
+        match v {
+            Value::Object(fields) => {
+                let mut fields: Vec<_> = fields.iter().collect();
+                fields.sort_by(|a, b| a.0.cmp(b.0));
+                Value::Object(fields.into_iter().map(|(k, v)| (k.clone(), sorted(v))).collect())
+            }
+            Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+            v => v.clone(),
+        }
+    }
+    sorted(v).to_string()
 }
 
 /// An entry being changed.
@@ -289,6 +442,7 @@ impl NodeReport {
     pub fn supports_runtime(&self, entry: Entry<'_>) -> bool {
         let has = |cap: &str| self.runtime_capabilities.iter().any(|v| v == cap);
         if !entry.runtime_capability().is_none_or(has) { return false; }
+        if entry.members().is_some() && !has(MEMBERS_CAPABILITY) { return false; }
         // A legacy bound record cannot silently become an unbound launch.
         if !entry.0["mandates"].is_null() { return false; }
         if let Some(extensions) = entry.0.get("extensions") {
@@ -345,6 +499,22 @@ impl NodeReport {
     pub fn supports_cleanup(&self, entry: Entry<'_>) -> bool {
         entry.runtime_capability().is_none() || self.supports_runtime(entry)
             || self.runtime_capabilities.iter().any(|c| c == "shim-cleanup-v1")
+    }
+    /// What the node has: a node without memory or disk in its report has no limit in them.
+    pub fn total(&self) -> Resources {
+        Self::room(self.total_gpus, self.total_cpus, self.total_memory_bytes, self.total_disk_bytes)
+    }
+    /// What the node has free of it.
+    pub fn free(&self) -> Resources {
+        Self::room(self.free_gpus, self.free_cpus, self.free_memory_bytes, self.free_disk_bytes)
+    }
+    fn room(gpus: f64, cpus: f64, memory: Option<u64>, disk: Option<u64>) -> Resources {
+        let bytes = |v: Option<u64>| v.map_or(f64::INFINITY, |v| v as f64);
+        Resources { gpus, cpus, memory: bytes(memory), disk: bytes(disk) }
+    }
+    /// Whether it runs members of member-mode apps.
+    pub fn runs_members(&self) -> bool {
+        self.runtime_capabilities.iter().any(|c| c == MEMBERS_CAPABILITY)
     }
     /// The entries the node configures, with how each runs there.
     pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
@@ -508,6 +678,10 @@ impl Job {
     pub fn cpus(&self) -> f64 {
         self.request["cpus"].as_f64().unwrap_or(1.0)
     }
+    /// What it claims of its node: its GPUs and CPUs.
+    pub fn claim(&self) -> Resources {
+        Resources { gpus: self.gpus(), cpus: self.cpus(), ..Resources::default() }
+    }
     /// What it was submitted with.
     pub fn submission(&self) -> Submission<'_> {
         Submission(&self.request)
@@ -588,6 +762,15 @@ impl CommandRecord {
     /// A job command's execution lease.
     pub fn lease(&self) -> &str {
         text(&self.parameters, "lease")
+    }
+    /// A member command's app, by its entry's name, and key.
+    pub fn member(&self) -> Option<(&str, &str)> {
+        let m = &self.parameters["member"];
+        (self.is(NodeOperation::SetMember)).then(|| (text(m, "app"), text(m, "key")))
+    }
+    /// A member command's state for its member: `running`, `stopped` or `deleted`.
+    pub fn desired(&self) -> &str {
+        text(&self.parameters, "desired")
     }
     /// A start or stop's entry.
     pub fn entry(&self) -> Entry<'_> {
@@ -707,6 +890,13 @@ pub mod command {
     pub fn create(entry: &Value) -> Value {
         json!({"create": entry})
     }
+    /// Puts member `key` of the app entry `app` in state `desired` (NODE_OPERATION_SET_MEMBER):
+    /// `running`, `stopped` or `deleted`. It runs `template`, revision `revision`, in `shape`,
+    /// with `settings`' `env`, `labels` and `extensions`.
+    pub fn set_member(app: &str, key: &str, revision: &str, template: &Value, shape: &Value, settings: &Value, desired: &str) -> Value {
+        json!({"member": {"app": app, "key": key}, "revision": revision, "template": template, "shape": shape,
+            "env": settings["env"], "labels": settings["labels"], "extensions": settings["extensions"], "desired": desired})
+    }
     /// `address` with `change`: an app message.
     pub fn with(mut address: Value, change: &Value) -> Value {
         for (key, value) in change.as_object().into_iter().flatten() {
@@ -725,12 +915,64 @@ mod tests {
         let bare = json!({"name": "model", "kind": "app"});
         let e = Entry(&bare);
         assert_eq!((e.gpus(), e.cpus(), e.replicas()), (None, 1.0, 1));
-        assert_eq!(e.total(0.0), (0.0, 1.0), "reserving and admitting count no GPU");
-        assert_eq!(e.total(1.0), (1.0, 1.0), "placing counts one");
+        let room = |gpus: f64, cpus: f64, memory: f64| Resources { gpus, cpus, memory, disk: 0.0 };
+        assert_eq!(e.total(0.0), room(0.0, 1.0, 0.0), "reserving and admitting count no GPU");
+        assert_eq!(e.total(1.0), room(1.0, 1.0, 0.0), "placing counts one");
         assert_eq!(e.gpus_or_default(), 1.0);
         assert_eq!(Entry(&json!({"kind": "ziren-cpu"})).gpus_or_default(), 0.0);
-        let sized = json!({"gpus": 2, "cpus": 8, "replicas": 3});
-        assert_eq!(Entry(&sized).total(0.0), (6.0, 24.0));
+        let sized = json!({"gpus": 2, "cpus": 8, "replicas": 3, "memory_gb": 1});
+        assert_eq!(Entry(&sized).total(0.0), room(6.0, 24.0, 3.0 * GIB), "a replica claims its reserved memory");
+        let limited = json!({"cpus": 1, "replicas": 2, "memory_gb": 1, "memory_limit_gb": 2});
+        assert_eq!(Entry(&limited).total(0.0), room(0.0, 2.0, 4.0 * GIB), "or its hard limit, when it has one");
+    }
+
+    #[test]
+    fn a_node_without_memory_or_disk_in_its_report_has_no_limit_there() {
+        let old = NodeReport { total_gpus: 1.0, total_cpus: 8.0, free_gpus: 1.0, free_cpus: 2.0, ..Default::default() };
+        let big = Resources { gpus: 1.0, cpus: 2.0, memory: 1e15, disk: 1e15 };
+        assert!(old.free().fits(big) && !old.free().fits(Resources { cpus: 3.0, ..big }));
+        let new = NodeReport { free_memory_bytes: Some(1 << 30), free_disk_bytes: Some(0), ..old.clone() };
+        assert!(!new.free().fits(big));
+        assert!(new.free().fits(Resources { gpus: 1.0, cpus: 2.0, memory: GIB, disk: 0.0 }));
+        assert_eq!(new.free().less(Resources { cpus: 5.0, memory: GIB / 2.0, ..Default::default() }),
+            Resources { gpus: 1.0, cpus: 0.0, memory: GIB / 2.0, disk: 0.0 });
+        assert_eq!(new.free().describe(), "1 GPUs, 2 CPUs and 1.00 GiB memory");
+        assert_eq!(old.free().describe(), "1 GPUs and 2 CPUs");
+    }
+
+    #[test]
+    fn a_members_disk_counts_its_image_and_a_running_member_its_cpus_and_memory_limit() {
+        // The node's ledger counts the same: ceil_MiB(disk_gb * 2^30 * 1.08) + 64 MiB.
+        assert_eq!([1.0, 5.0, 0.5, 10.3].map(disk_image_bytes), [1226833920, 5865734144, 646971392, 12011438080]);
+        let shape = json!({"cpus": 0.5, "cpu_limit": 1, "memory_limit_gb": 2, "memory_gb": 1, "disk_gb": 1});
+        let disk = 1226833920.0;
+        assert_eq!(Shape(&shape).claim(false), Resources { disk, ..Default::default() });
+        assert_eq!(Shape(&shape).claim(true), Resources { gpus: 0.0, cpus: 0.5, memory: 2.0 * GIB, disk });
+        let app = json!({"kind": "app", "replicas": 0, "gpus": 0, "members": {"max": 3, "disk_target": "/home/agent", "shapes": {"small": shape}}});
+        let members = Entry(&app).members().unwrap();
+        assert_eq!((members.max(), members.disk_target(), members.shapes().count()), (3, "/home/agent", 1));
+        assert!(members.shape("small").is_some() && members.shape("big").is_none());
+        assert_eq!(Entry(&app).total(1.0), Resources::default(), "it runs no replicas");
+        assert!(Entry(&json!({"members": null})).members().is_none());
+        assert!(["a", "agent-1", "0x"].iter().all(|k| valid_member_key(k)));
+        assert!(["", "-a", "A", "a_b", "a.b", &"a".repeat(64)].iter().all(|k| !valid_member_key(k)));
+    }
+
+    #[test]
+    fn a_revision_is_the_hash_of_the_templates_canonical_json() {
+        // Python: hashlib.sha256(json.dumps(t, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+        let template = json!({"name":"a","image":"x:1","port_base":0,"members":{"max":1,"disk_target":"/home/agent",
+            "shapes":{"s":{"cpus":0,"memory_limit_gb":1,"disk_gb":1}}},"user":"1000:1000"});
+        assert_eq!(canonical(&template), r#"{"image":"x:1","members":{"disk_target":"/home/agent","max":1,"shapes":{"s":{"cpus":0,"disk_gb":1,"memory_limit_gb":1}}},"name":"a","port_base":0,"user":"1000:1000"}"#);
+        assert_eq!(revision(&template), "059d72e3fa6d4907a79c44244e5616d2b58c80670da2b95e19db8baf46f5933b");
+        let mut unicode = template.clone();
+        unicode["env"] = json!({"Ü": "é"});
+        assert_eq!(revision(&unicode), "94572adfbe2eff70f41ba4b7d2e23fd97b56409dc0c4bdccfcc77772a3b443f9");
+        let mut entry = template.clone();
+        for (key, value) in [("disabled", json!(true)), ("priority", json!(3)), ("replicas", json!(0)), ("machine", json!("m"))] {
+            entry[key] = value;
+        }
+        assert_eq!(member_template(&entry), template, "enabling, ranking or placing it is no new revision");
     }
 
     #[test]
@@ -756,7 +998,7 @@ mod tests {
         assert!(!Entry(&entry).same_resources(Entry(&unlimited)), "a limit only one sets differs");
         assert!(Entry(&entry).same_resources(Entry(&entry.clone())));
         assert!(Entry(&json!({"cpus": 0})).unreserved() && !Entry(&json!({})).unreserved());
-        assert_eq!(Entry(&json!({"cpus": 0})).total(0.0), (0.0, 0.0));
+        assert_eq!(Entry(&json!({"cpus": 0})).total(0.0), Resources::default());
     }
 
     #[test]
@@ -810,5 +1052,10 @@ mod tests {
         assert!(set.updated("model-a") && !set.updated("model-b"));
         let job = record(NodeOperation::CancelJob, command::job("j1", "l1"), json!(null));
         assert_eq!((job.job_id(), job.lease()), (Some("j1"), "l1"));
+        assert_eq!(job.member(), None);
+        let member = record(NodeOperation::SetMember, command::set_member("agents", "a1", "r", &json!({}), &json!({"cpus": 0}),
+            &json!({"env": {"K": "V"}}), "running"), json!(null));
+        assert_eq!((member.member(), member.desired()), (Some(("agents", "a1")), "running"));
+        assert_eq!(member.parameters["env"], json!({"K": "V"}));
     }
 }

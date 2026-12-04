@@ -68,4 +68,9 @@ enum NodeOperation {
   // its proof jobs' "files", but nothing that holds or lies in one of the paths to "keep". A
   // removal without it, which takes an app off one node, keeps that.
   NODE_OPERATION_APP = 7;
+  // Puts one member of a member-mode app in its desired state: running (a new generation
+  // with the member's env, shape and pinned revision's template), stopped (its container
+  // deleted, its disk kept) or deleted (its disk too). Parameters: {"member": {app, key},
+  // revision, template, env, labels, extensions, shape, desired, env_once?}.
+  NODE_OPERATION_SET_MEMBER = 8;
 }
