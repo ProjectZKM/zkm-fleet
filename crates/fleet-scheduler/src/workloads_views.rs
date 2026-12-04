@@ -158,11 +158,10 @@ impl WorkloadController {
         let pending = commands.open().find(|c| c.changes_entry(&intent.worker, intent.entry().name()));
         match pending {
             Some(c) if !c.admitted => {
-                let (g, cpu) = c.entry().total(0.0);
+                let need = c.entry().total(0.0).describe();
                 match worker {
-                    Some(w) => format!("waiting for capacity: needs {g} GPU and {cpu} CPU, {} has {} GPU and {} CPU free",
-                        intent.worker, w.report.free_gpus, w.report.free_cpus),
-                    None => format!("waiting for capacity: needs {g} GPU and {cpu} CPU"),
+                    Some(w) => format!("waiting for capacity: needs {need}, {} has {} free", intent.worker, w.report.free().describe()),
+                    None => format!("waiting for capacity: needs {need}"),
                 }
             }
             Some(_) => format!("starting on {}", intent.worker),

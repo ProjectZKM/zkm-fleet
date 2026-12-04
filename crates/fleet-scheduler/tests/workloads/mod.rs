@@ -6,6 +6,7 @@ use sha2::Digest;
 
 mod policy;
 mod proof_runtime;
+mod member_lifecycle;
 
 /// The administrator's token the tests' scheduler has.
 const ADMIN: &str = "adminadminadminadminadminadminadminadminadminadminadminadminadmin1";
@@ -1952,7 +1953,7 @@ async fn a_starting_app_says_why_it_is_not_running() {
     c.command("gpu", NodeOperation::SetApp, json!({"app":entry,"disabled":false})).unwrap();
     let view = c.app_resources(&ns, "model", None);
     assert_eq!(view["state"], "starting");
-    assert_eq!(view["detail"], "waiting for capacity: needs 2 GPU and 4 CPU, gpu has 1 GPU and 3 CPU free");
+    assert_eq!(view["detail"], "waiting for capacity: needs 2 GPUs and 4 CPUs, gpu has 1 GPUs and 3 CPUs free");
     c.inner.lock().commands.update_where(|_| true, |c| c.admitted = true);
     assert_eq!(c.app_resources(&ns, "model", None)["detail"], "starting on gpu");
     c.inner.lock().commands.update_where(|_| true, |c| c.done = true);
@@ -1990,7 +1991,7 @@ async fn a_scale_waiting_to_start_says_why() {
     }
     let view=c.app_resources(&ns,"model",None);
     assert_eq!(view["state"],"starting");
-    assert_eq!(view["detail"],"waiting for capacity: needs 2 GPU and 4 CPU, gpu has 1 GPU and 3 CPU free");
+    assert_eq!(view["detail"],"waiting for capacity: needs 2 GPUs and 4 CPUs, gpu has 1 GPUs and 3 CPUs free");
 }
 
 #[tokio::test]
@@ -3263,7 +3264,8 @@ async fn an_unreserved_app_places_by_memory_on_a_node_that_caps_it_and_counts_no
     let before = c.capacity("full").unwrap();
     let (node, entry) = deployed(&c, &ns, "agent").await.unwrap();
     assert_eq!((node.as_str(), &entry["cpus"], &entry["cpu_limit"], &entry["memory_limit_gb"]), ("full", &json!(0), &json!(2), &json!(2)));
-    assert_eq!(Entry(&entry).total(0.0), (0.0, 0.0), "it counts nothing toward free_cpus");
+    assert_eq!(Entry(&entry).total(0.0), Resources { memory: 2.0 * (1u64 << 30) as f64, ..Resources::default() },
+        "it counts nothing toward free_cpus, and its memory limit");
     c.begin_toggle(&["full-agent".into()], false).unwrap();
     c.dispatch().await.unwrap();
     let write = command_where(&c, |v| v.worker == "full" && !v.done && v.operation == NodeOperation::App as i32).unwrap();

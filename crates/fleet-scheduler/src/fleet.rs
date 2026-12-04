@@ -69,6 +69,21 @@ pub fn valid_app_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 63 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 
+/// The quota allocation `reserve_job` and `release_job` name `id`: an app deployment's
+/// (`deployment:{node}-{entry}`) and a member's (`member:{app}.{key}`) are named with their
+/// kind, any other id is a batch job's.
+fn allocation_id(id: &str) -> anyhow::Result<String> {
+    let valid = match id.split_once(':') {
+        Some(("deployment", deployment)) => is_safe_id(deployment),
+        Some(("member", member)) => member.rsplit_once('.')
+            .is_some_and(|(app, key)| valid_app_name(app) && fleet_proto::workload::valid_member_key(key)),
+        Some(_) => false,
+        None => is_safe_id(id),
+    };
+    anyhow::ensure!(valid, "invalid job/app id");
+    Ok(if id.contains(':') { id.to_owned() } else { format!("job:{id}") })
+}
+
 fn valid_elf_id(elf_id: &str) -> bool {
     elf_id.len() == 64 && elf_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -530,12 +545,9 @@ impl Scheduler {
     pub async fn reserve_job(&self, namespace: &str, tag: Option<&str>, id: &str, gpus: f64, cpus: f64, restore: bool,
     ) -> anyhow::Result<Allocation> {
         let _ops = self.quota_ops.lock().await;
-        let deployment = id.strip_prefix("deployment:");
-        anyhow::ensure!(deployment.map_or_else(|| is_safe_id(id), is_safe_id), "invalid job/app id");
+        let id = allocation_id(id)?;
         let n = self.namespace(namespace).ok_or_else(|| refuse(404, "no such namespace".into()))?;
-        let prefix = if deployment.is_some() { "" } else { "job:" };
-        let a = Allocation { id: format!("{prefix}{id}"), namespace: n.id, tag: tag.map(str::to_owned), gpus, cpus,
-        };
+        let a = Allocation { id, namespace: n.id, tag: tag.map(str::to_owned), gpus, cpus };
         let previous = self.allocations.lock().get(&a.id).cloned();
         // Memory holds only what the store accepted, so an unchanged allocation is stored
         // already. Dispatch restores every held job's allocation each pass: no write for it.
@@ -553,7 +565,7 @@ impl Scheduler {
 
     pub async fn release_job(&self, namespace: &str, id: &str) -> anyhow::Result<()> {
         let _ops = self.quota_ops.lock().await;
-        let key = if id.starts_with("deployment:") { id.to_string() } else { format!("job:{id}") };
+        let key = allocation_id(id)?;
         anyhow::ensure!(self.allocations.lock().get(&key).is_none_or(|a| a.namespace == namespace), "allocation belongs to another namespace or tag");
         self.release_quota(&key).await
     }

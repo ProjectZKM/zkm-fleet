@@ -256,8 +256,8 @@ impl WorkloadController {
 
     /// Settings an update may change on an app. The rest is identity, placement or the
     /// node's own configuration, or has its own operation (scale, enable/disable, priority).
-    pub(super) const APP_SETTINGS: [&'static str; 19] = ["image", "env", "command", "user", "workdir", "volumes", "port_base",
-        "shm_gb", "memory_gb", "health_path", "stop_timeout_s", "ready_timeout_s", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "extensions"];
+    pub(super) const APP_SETTINGS: [&'static str; 20] = ["image", "env", "command", "user", "workdir", "volumes", "port_base",
+        "shm_gb", "memory_gb", "health_path", "stop_timeout_s", "ready_timeout_s", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "extensions", "members"];
     // Apps can access host networking, storage and prover credentials. Changing
     // their executable or environment is as privileged as changing their mounts.
     pub(super) const ADMIN_APP_SETTINGS: [&'static str; 14] = ["image", "env", "command", "user", "workdir", "volumes", "port_base", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "extensions"];
@@ -357,13 +357,16 @@ impl WorkloadController {
                 "port_base" => value.as_u64().is_some_and(|v| v <= u16::MAX as u64),
                 "shm_gb" | "stop_timeout_s" | "container_port" => value.as_u64().is_some(),
                 "memory_gb" | "ready_timeout_s" => value.as_f64().is_some_and(|v| v.is_finite() && v > 0.0),
+                "members" => self.member_app(namespace, app).is_some(),
                 _ => return Err(fail(400, format!("{key} cannot be updated; settings: {}", Self::APP_SETTINGS.join(", ")))),
             };
             if !valid {
                 return Err(fail(400, format!("{key}: invalid value")));
             }
         }
-        if let Some(template) = self.unplaced(namespace, app).filter(|_| node.is_none()) {
+        // A member-mode app's settings are its template's: its next revision, which its members
+        // run from their next start with the latest revision. Nothing running changes.
+        if let Some(template) = self.unplaced(namespace, app).filter(|_| node.is_none()).or_else(|| self.member_app(namespace, app)) {
             return self.update_unplaced(template, set, apply);
         }
         let (key, mut intent) = self.deployment_to_change(namespace, app, node)?;
@@ -411,8 +414,8 @@ impl WorkloadController {
             .cloned()
     }
 
-    /// Settings for an app on no node yet go into its template, which its first placement
-    /// carries: no node is told. They are checked like a placed app's, against the nodes
+    /// Settings for an app on no node yet, or a member-mode app, go into its template, which its
+    /// first placement or its members' next revision carries: no node is told. They are checked like a placed app's, against the nodes
     /// there are.
     fn update_unplaced(&self, mut template: WorkloadTemplate, set: serde_json::Map<String, Value>, apply: bool) -> anyhow::Result<Value> {
         if set.get("runtime").is_some_and(|r| r != &json!({"executor":"shim","driver":"docker"})) && template.entry().is_prover() {
@@ -427,13 +430,14 @@ impl WorkloadController {
         if set.contains_key("memory_gb") || set.contains_key("runtime") {
             fleet_proto::model::v1::RegisterAppRequest::validate_resources(settings).map_err(|e| fail(400, e.to_string()))?;
         }
+        fleet_proto::model::v1::RegisterAppRequest::validate_members(settings).map_err(|e| fail(400, e.to_string()))?;
         if !self.inner.lock().workers.values().any(|w| w.report.supports_runtime(Entry(&target))) {
             return Err(fail(409, if set.contains_key("runtime") { "no node supports the selected runtime" }
                 else { "no node supports the selected runtime services" }));
         }
         let entry = Entry(&target);
         let view = json!({"node": null, "entry": entry.name(), "namespace": entry.namespace(), "gpus": entry.gpus().unwrap_or(1.0),
-            "cpus": entry.cpus(), "replicas": entry.replicas(), "state": "configured", "disabled": true, "operation": null, "error": null});
+            "cpus": entry.cpus(), "replicas": entry.replicas(), "state": "configured", "disabled": template.disabled(), "operation": null, "error": null});
         if apply && target != template.spec.0 {
             template.spec = target.into();
             self.save("apps", &template.name, &template)?;
@@ -462,6 +466,9 @@ impl WorkloadController {
         }
         if req.replicas.is_some_and(|r| r == 0 || r > 64) {
             return Err(fail(400, REPLICA_RANGE));
+        }
+        if self.member_app(namespace, app).is_some() {
+            return Err(fail(400, "a member-mode app runs members, not replicas: its members' shapes are its resources"));
         }
         let deployments = self.deployments_to_change(namespace, app)?;
         let count = req.replicas.map_or_else(|| deployments.iter().map(|(_, d)| d.entry().replicas()).sum(), u64::from);
@@ -510,7 +517,7 @@ impl WorkloadController {
             if intent.entry().same_resources(t) && intent.scale.as_ref().is_none_or(|s| s.phase() != Phase::Failed) {
                 continue;
             }
-            self.check_node_room(&intent.worker, g * replicas as f64, cpu * replicas as f64, replicas)?;
+            self.check_node_room(&intent.worker, t.total(1.0), replicas)?;
             self.check_node_limits(&intent.worker, t)?;
             changes.push((key, intent, target));
         }
@@ -543,25 +550,23 @@ impl WorkloadController {
         Ok(self.app_scale_value(&self.app_deployment_list(namespace, app, None)))
     }
 
-    /// Refuses a change of `worker`'s deployment to `replicas` replicas of `gpus` GPUs and
-    /// `cpus` CPUs in all when the node can't take it: it is offline, unready or draining, or
-    /// smaller than that.
-    fn check_node_room(&self, worker: &str, gpus: f64, cpus: f64, replicas: u64) -> anyhow::Result<()> {
+    /// Refuses a change of `worker`'s deployment to `replicas` replicas that `need` in all when
+    /// the node can't take it: it is offline, unready or draining, or smaller than that.
+    fn check_node_room(&self, worker: &str, need: Resources, replicas: u64) -> anyhow::Result<()> {
         let i = self.inner.lock();
         let node = i
             .workers
             .get(worker)
             .filter(|w| now() - w.seen < 30.0 && w.report.ready && !w.draining)
             .ok_or_else(|| fail(503, format!("node {worker} is offline, unready or draining")))?;
-        if gpus > node.report.total_gpus + 1e-9 || cpus > node.report.total_cpus + 1e-9 {
+        if !node.report.total().fits(need) {
             return Err(fail(
                 422,
                 format!(
-                    "requested allocation exceeds node {worker} capacity: requested {gpus} GPUs and {cpus} CPUs (replicas: {replicas}); node total {} GPUs and {} CPUs, currently free {} GPUs and {} CPUs",
-                    node.report.total_gpus,
-                    node.report.total_cpus,
-                    node.report.free_gpus,
-                    node.report.free_cpus,
+                    "requested allocation exceeds node {worker} capacity: requested {} (replicas: {replicas}); node total {}, currently free {}",
+                    need.describe(),
+                    node.report.total().describe(),
+                    node.report.free().describe(),
                 ),
             ));
         }
@@ -605,11 +610,11 @@ impl WorkloadController {
     /// Whether starting `start`'s entry would run more replicas of a container app than its
     /// count: the app's other deployments, ahead of this one in the order its replicas are kept
     /// in, already run them all on connected nodes. Only an app the scheduler keeps a record of
-    /// has a count; a prover's nodes configure their own replicas, and an entry its node anchors
+    /// has a count, and a member-mode app none: its entry runs on each of its members' nodes; a prover's nodes configure their own replicas, and an entry its node anchors
     /// to the machine (`machine`) is the node's own, so it always runs there.
     pub(super) fn beyond_replica_count(&self, start: &CommandRecord) -> bool {
         let s = start.entry();
-        if !s.is_container() || !s.machine().is_empty() {
+        if !s.is_container() || !s.machine().is_empty() || s.members().is_some() {
             return false;
         }
         let key = format!("{}-{}", start.worker, s.name());
@@ -925,8 +930,10 @@ impl WorkloadController {
                 return Err(fail(409, format!("an app or batch named {name} exists")));
             }
         }
+        // A member-mode app runs no replicas, so takes no GPU.
+        let (replicas, gpus) = if spec.contains_key("members") { (json!(0), json!(0)) } else { (json!(1), json!(1.0)) };
         let mut entry = json!({"name": name, "kind": request.kind(), "namespace": namespace, "disabled": true,
-            "priority": request.priority.unwrap_or(0), "replicas": 1, "gpus": 1.0, "cpus": 1});
+            "priority": request.priority.unwrap_or(0), "replicas": replicas, "gpus": gpus, "cpus": 1});
         if let Some(tag) = &tag {
             entry["tag"] = json!(tag);
         }
@@ -983,8 +990,9 @@ impl WorkloadController {
                 || self.fleet.status().nodes.iter().any(|n| n.app.as_deref() == Some(key.as_str())) {
                 return Ok(());
             }
+            // A member-mode app's entry goes where its members are.
             let Some(mut template) = self.inner.lock().apps.get(app)
-                .filter(|a| a.persistent && !a.removed && a.namespace == namespace).cloned() else {
+                .filter(|a| a.persistent && !a.removed && a.namespace == namespace && a.entry().members().is_none()).cloned() else {
                 return Ok(());
             };
             let pending = self.inner.lock().commands.open()
@@ -1033,25 +1041,25 @@ impl WorkloadController {
         .map_err(|_| fail(503, format!("{node} has not reported the app's entry yet; enable it again once it does")))?
     }
 
-    /// The node for an app's `entry`: a live, ready node that is not draining and has the GPUs
-    /// and CPUs of all its replicas. One that has them free now is preferred, the one with the
+    /// The node for an app's `entry`: a live, ready node that is not draining and has the GPUs,
+    /// CPUs and memory of all its replicas. One that has them free now is preferred, the one with the
     /// fewest free GPUs among those, as a batch-class proof app is placed, so larger requests
     /// keep the larger gaps; otherwise the one with the most free GPUs, where the app waits for
     /// room. Whether it has the room now comes along. `except` are nodes not to pick.
     pub(super) fn place_app(&self, entry: Entry<'_>, except: &[String]) -> anyhow::Result<(String, bool)> {
-        let (gpus, cpus) = entry.total(1.0);
+        let need = entry.total(1.0);
         let large: Vec<String> = self.inner.lock().workers.iter()
             .filter(|(id, w)| !except.contains(id) && w.report.supports_runtime(entry) && w.report.fits_cpu_limit(entry)
-                && w.report.total_gpus + 1e-9 >= gpus && w.report.total_cpus + 1e-9 >= cpus)
+                && w.report.total().fits(need))
             .map(|(id, _)| id.clone()).collect();
-        let sizes: Vec<(String, f64, f64)> = large.into_iter()
-            .filter_map(|id| self.capacity(&id).map(|(g, c)| (id, g, c)))
+        let sizes: Vec<(String, Resources)> = large.into_iter()
+            .filter_map(|id| self.capacity(&id).map(|free| (id, free)))
             .collect();
-        let fits = |&(_, g, c): &&(String, f64, f64)| g + 1e-9 >= gpus && c + 1e-9 >= cpus;
-        sizes.iter().filter(fits).min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
-            .map(|(id, _, _)| (id.clone(), true))
-            .or_else(|| sizes.iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))).map(|(id, _, _)| (id.clone(), false)))
-            .ok_or_else(|| fail(503, format!("no ready node has {gpus} GPUs and {cpus} CPUs for this app")))
+        sizes.iter().filter(|(_, free)| free.fits(need))
+            .min_by(|a, b| a.1.gpus.total_cmp(&b.1.gpus).then(a.1.cpus.total_cmp(&b.1.cpus)))
+            .map(|(id, _)| (id.clone(), true))
+            .or_else(|| sizes.iter().max_by(|a, b| a.1.gpus.total_cmp(&b.1.gpus).then(b.0.cmp(&a.0))).map(|(id, _)| (id.clone(), false)))
+            .ok_or_else(|| fail(503, format!("no ready node has {} for this app", need.describe())))
     }
 
     /// Places a queued `start` of an app the scheduler placed, as `place_app` places a new
