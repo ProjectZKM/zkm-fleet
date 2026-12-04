@@ -661,6 +661,39 @@ async fn cancellation_before_launch_ack_releases_only_after_node_confirms() {
     );
 }
 #[tokio::test]
+async fn a_launch_the_node_has_no_room_for_waits_in_the_queue_again() {
+    let (_dir, c, ns) = setup().await;
+    c.report("gpu", "session", inventory(&ns)).await.unwrap();
+    let job = submit(&c).await;
+    c.dispatch().await.unwrap();
+    let placed = c.job(&job.id, None, &BTreeMap::new()).unwrap();
+    assert_eq!(placed.worker.as_deref(), Some("gpu"));
+    let launch = c
+        .inner
+        .lock()
+        .commands
+        .values()
+        .find(|c| c.operation == NodeOperation::LaunchJob as i32)
+        .unwrap()
+        .clone();
+    let mut report = inventory(&ns);
+    report.results.push(CommandResult {
+        id: launch.id,
+        result: json!({"cleaned":true,"no_room":true}).into(),
+        error: Some("no room: gpus: 0 free, needs 1".into()),
+    });
+    c.report("gpu", "session", report).await.unwrap();
+    let waiting = c.job(&job.id, None, &BTreeMap::new()).unwrap();
+    assert_eq!(waiting.state(), "waiting_quota");
+    assert!(waiting.worker.is_none() && waiting.lease != placed.lease);
+    assert!(c.fleet.allocations(&ns).is_empty(), "its quota is released while it waits");
+    // The next dispatch places it again, under the new lease.
+    c.dispatch().await.unwrap();
+    let again = c.job(&job.id, None, &BTreeMap::new()).unwrap();
+    assert_eq!((again.worker.as_deref(), again.state()), (Some("gpu"), "queued"));
+    assert_eq!(again.lease, waiting.lease);
+}
+#[tokio::test]
 async fn invalid_requests_and_cross_machine_jobs_are_refused_before_creation() {
     let (_dir, c, ns) = setup().await;
     c.report("gpu", "session", inventory(&ns)).await.unwrap();

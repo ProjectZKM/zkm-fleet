@@ -830,6 +830,10 @@ impl CommandRecord {
     pub fn cleaned(&self) -> bool {
         self.result["cleaned"].as_bool() == Some(true)
     }
+    /// In a refused launch's result: the node had no room for it, and started nothing.
+    pub fn no_room(&self) -> bool {
+        self.result["no_room"].as_bool() == Some(true)
+    }
     /// In an app removal's result: the entries the node removed.
     pub fn removed(&self) -> impl Iterator<Item = &str> {
         self.result["removed"].as_array().into_iter().flatten().filter_map(Value::as_str)

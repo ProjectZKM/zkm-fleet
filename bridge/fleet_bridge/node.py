@@ -339,7 +339,7 @@ class NodeExecutor:
             if ident:
                 try:
                     job = jobs.JobDirectory(str(self.jobs_dir), ident)
-                    result = {"cleaned": self.cleanup(job)}
+                    result = {"cleaned": self.cleanup(job), **({"no_room": True} if isinstance(e, NoRoom) else {})}
                 except (jobs.NotFound, FileNotFoundError):
                     result = {"cleaned": not jobs._going(ident) and job_gone(self.jobs_dir, ident)}
                 except BaseException:
@@ -415,7 +415,11 @@ class NodeExecutor:
         write_json(lease_file, {"lease": lease})
         try:
             claim = self.ledger.claim(jobs.holder(ident), jobs.need(spec))
-        except (ValueError, NoRoom) as error:
+        except NoRoom as error:
+            # Nothing was claimed or started: the scheduler queues the job again.
+            job.update(state=JobState.PREEMPTED, launch_pending=False, error=str(error))
+            raise
+        except ValueError as error:
             job.update(state=JobState.FAILED, launch_pending=False, finished_at=time.time(), error=f"local capacity changed: {error}")
             raise
         # One runner per job: a replayed launch starts nothing.
@@ -1061,6 +1065,8 @@ class NodeExecutor:
             if private := private_environment(app):
                 app['env'] = {**app.get('env', {}), **private}
         total, free = self.ledger.capacity.totals(), self.ledger.free()
+        # A GPU computing for a process Fleet didn't start is not free to place on.
+        free_gpus = free.gpus - (self.ledger.foreign_gpus() if total.gpus else 0)
         now = time.time()
         full = self.reports % FULL_LISTING_EVERY == 0
         self.reports += 1
@@ -1068,7 +1074,7 @@ class NodeExecutor:
             **({"runtime_instances": runtime_instances} if runtime_instances else {}),
             "version": 3, "machine": socket.gethostname(), "ready": True,
             "total_gpus": total.gpus, "total_cpus": total.cpus,
-            "free_gpus": max(0, free.gpus), "free_cpus": max(0.0, free.cpus),
+            "free_gpus": max(0, free_gpus), "free_cpus": max(0.0, free.cpus),
             "total_memory_bytes": total.memory_bytes, "free_memory_bytes": max(0, free.memory_bytes),
             "total_disk_bytes": total.disk_bytes, "free_disk_bytes": max(0, free.disk_bytes),
             "members": self.members.rows(members, full=full, now=now), "members_full": full,

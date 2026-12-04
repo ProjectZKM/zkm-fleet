@@ -245,15 +245,25 @@ def test_a_job_launch_claims_its_cpus_and_gpus_and_its_runner_gets_the_gpus(exec
     assert [c.holder for c in executor.ledger.claims()] == [jobs.holder("job-1234abcd")]
 
 
-def test_a_job_the_node_has_no_room_for_fails_and_claims_nothing(executor, monkeypatch):
+def test_a_job_the_node_has_no_room_for_goes_back_to_the_scheduler(executor, monkeypatch):
     start = Mock()
     monkeypatch.setattr(jobs.runners, "start", start)
-    with pytest.raises(NoRoom, match="gpus"):
-        executor.launch(batch_launch(gpus=9))
+    command = {"id": "launch", "operation": 1, "parameters": batch_launch(gpus=9)}
+    node.write_json(executor.journal / "launch.json", {"command": command, "done": False})
+    executor.execute(command)
     start.assert_not_called()
-    status = jobs.JobDirectory(str(executor.jobs_dir), "job-1234abcd").status()
-    assert status.state is JobState.FAILED and "local capacity changed" in status.error
     assert not list(executor.ledger.claims())
+    # Preempted, cleaned and marked: the scheduler queues it again under a new lease.
+    status = jobs.JobDirectory(str(executor.jobs_dir), "job-1234abcd").status()
+    assert status.state is JobState.PREEMPTED and "gpus" in status.error
+    done = node.read_json(executor.journal / "launch.json")
+    assert "no room" in done["error"] and done["result"] == {"cleaned": True, "no_room": True}
+
+
+def test_a_gpu_another_process_computes_on_is_not_reported_free(executor):
+    free = executor.report()["free_gpus"]
+    executor.ledger.busy = lambda: {"0"}
+    assert executor.report()["free_gpus"] == free - 1
 
 
 def test_a_runner_that_does_not_start_releases_the_claim(executor, monkeypatch):
