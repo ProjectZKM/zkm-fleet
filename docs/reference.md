@@ -81,8 +81,8 @@ unchecked for memory and disk, and runs no [members](#members). `members` (21) c
 `starting`, `running`, `stopping`, `failed` or `deleted`), `revision`, `generation`,
 `error`, its container's last `exit` (`code`, `oom_killed`, `finished_at`), the names of
 its current start's `env_once` keys and `updated_at`, when the node last changed it. A
-report carries the rows changed in the last minute; with `members_full` (22) it lists
-every member the node holds.
+report carries the rows changed in the last minute; the first report of a session and
+one in ten after it set `members_full` (22) and list every member the node holds.
 
 ### Node commands
 
@@ -325,7 +325,7 @@ an authenticated proxy.
 
 An entry on shim Docker may also set `isolation`, for code the node's operator doesn't
 control: every capability dropped but those it names in `capabilities` (from Docker's
-default set), no new privileges, at most `pids` processes (default 1024), and with
+default set), no new privileges, at most `pids` processes (default 16384), and with
 `read_only_root: true` a read-only root that writes only to its `tmpfs_mb` mounts
 (MiB by container path, counted against its memory limit). `network: isolated` puts
 its containers on the shim's isolated bridge, where they can't reach each other; its
@@ -406,7 +406,7 @@ node.
 its container on the shim's isolated network, with its disk mounted at `disk_target`:
 an ext4 image file of a hard size, so its writes stop there. Unless the app's entry sets
 `isolation`, a member runs with a read-only root, a 64 MiB `/tmp`, every capability
-dropped, no new privileges and at most 1024 processes. A stop removes the generation's
+dropped, no new privileges and at most 16384 processes. A stop removes the generation's
 container and keeps the disk; a delete removes the disk too. A member's container
 starts again when it exits, as a replica's does. Members count toward the app's `max` from their
 creation, and a running member holds its shape's `cpus` of its namespace and tag quota

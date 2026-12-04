@@ -28,9 +28,9 @@ from .model import AppReplicaSpec, AppSpec, ControlPlaneConfig, MemberShape, Mod
 
 KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 ENTRY = re.compile(r"[A-Za-z0-9_.-]{1,63}")
-# Report rows: those changed this recently, and every row this often.
+# Report rows: those changed this recently; every row in one report of this many.
 CHANGED_WINDOW_S = 60
-FULL_LISTING_S = 300
+FULL_LISTING_EVERY = 10
 # The entry keys a revision leaves out: they place or schedule the app, not what a member runs.
 UNREVISED = ("disabled", "priority", "replicas", "machine")
 

@@ -312,7 +312,8 @@ message NodeReport {
   optional uint64 free_memory_bytes = 18;
   optional uint64 total_disk_bytes = 19;
   optional uint64 free_disk_bytes = 20;
-  // The members that changed lately, or every member the node holds when `members_full`.
+  // The members that changed lately, or every member the node holds when `members_full`
+  // (a session's first report, and one in ten after it).
   repeated MemberReport members = 21;
   optional bool members_full = 22;
 }

@@ -26,7 +26,7 @@ import yaml
 
 from . import reconcile, jobs, shim
 from .ledger import Capacity, Claim, Ledger, Need, NoRoom
-from .members import FULL_LISTING_S, Member, Members, changed, launch_spec
+from .members import FULL_LISTING_EVERY, Member, Members, changed, launch_spec
 from .model import (AppReplicaSpec, AppSpec, AppsConfig, Batch, JobSpec, JobState, JobStatus, MemberShape, Mount,
                     RuntimeInstance)
 
@@ -268,8 +268,8 @@ class NodeExecutor:
         self.settled: dict[str, int] = {}
         # Set when a command finishes, so its result is reported without waiting.
         self.finished = threading.Event()
-        # When the report last listed every member: never yet in this session.
-        self.members_listed = 0.0
+        # Reports this session; the first, and one in FULL_LISTING_EVERY, lists every member.
+        self.reports = 0
         # Replicas admitted and being started: started, though the supervisor may not hold them yet.
         self.starting: set[str] = set()
 
@@ -1062,9 +1062,8 @@ class NodeExecutor:
                 app['env'] = {**app.get('env', {}), **private}
         total, free = self.ledger.capacity.totals(), self.ledger.free()
         now = time.time()
-        full = now - self.members_listed >= FULL_LISTING_S
-        if full:
-            self.members_listed = now
+        full = self.reports % FULL_LISTING_EVERY == 0
+        self.reports += 1
         return {"runtime_capabilities": runtime_capabilities,
             **({"runtime_instances": runtime_instances} if runtime_instances else {}),
             "version": 3, "machine": socket.gethostname(), "ready": True,
