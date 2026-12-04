@@ -232,6 +232,7 @@ async fn startup(mode: Mode) {
                             std::env::var("OPENSHELL_TEST_SUPERVISOR_IMAGE").unwrap(),
                         ),
                     }),
+                    disks: None,
                 },
                 shutdown,
             )
