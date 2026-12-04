@@ -1363,20 +1363,9 @@ def test_a_new_shim_and_tunnel_take_over_a_running_allocation(tmp_path):
     old = served(tmp_path, "/opt/shim-1/trusted-shim-runtime", "/opt/tunnel-1/trusted-router-tunnel")
     book = shim.RuntimeBook(tmp_path / "book")
     bound = book.bind(old, "launch")
-    # A record from before the ledger and this digest: the whole entry, programs included.
-    record = book.read(old.name)
-    record.spec = shim.hashlib.sha256(shim.json.dumps({k: v for k, v in old.config.items() if k != "priority"},
-        sort_keys=True).encode()).hexdigest()
-    record.replica, record.request = None, None
-    book.write(old.name, record)
-    # It matches while the apps file names the programs it was bound with ...
-    assert shim.same_generation(record, old)
     new = served(tmp_path, "/opt/shim-2/trusted-shim-runtime", "/opt/tunnel-2/trusted-router-tunnel")
-    assert not shim.same_generation(record, new)
-    # ... and a rebind there moves it to the current digest, which the next programs share.
-    assert book.bind(old, "replay").execution == bound.execution
-    assert book.read(old.name).spec == shim.binding_hash(old)
-    again = book.bind(new, "replay-2")
+    assert shim.same_generation(book.read(old.name), new)
+    again = book.bind(new, "replay")
     assert again.execution == bound.execution and again.cluster.shim_binary == "/opt/shim-2/trusted-shim-runtime"
     moved = book.read(old.name)
     assert moved.binary == "/opt/shim-2/trusted-shim-runtime" and moved.spec == shim.binding_hash(new)
@@ -1386,7 +1375,7 @@ def test_a_new_shim_and_tunnel_take_over_a_running_allocation(tmp_path):
                   replace(new, cluster=replace(new.cluster, shim_state_dir=str(tmp_path / "elsewhere"))),
                   replace(new, cluster=replace(new.cluster, shim_daemon=not new.cluster.shim_daemon))):
         with pytest.raises(ValueError, match="allocation differs"):
-            book.bind(other, "replay-3")
+            book.bind(other, "replay-2")
 
 
 def bound_spec(tmp_path, daemon=True, **app):
@@ -1466,9 +1455,7 @@ def test_an_entry_without_hard_limits_keeps_its_digest_and_its_launch_request(tm
     # Its limits, at each revision and on TEE, are the ones it had: no CPU weight either.
     book = shim.RuntimeBook(tmp_path / "book")
     bound = book.bind(s, "launch")
-    record = book.read(s.name)
-    record.spec = "1d9ef2c57b88c6f8bc19d1f14bc3109dc793838ed919b1524bbcb516efe089e4"
-    assert shim.same_generation(record, s)
+    assert shim.binding_hash(s) == "a3b8d3aaa14defa694cf14f4df916cb306dfb00c2c479d123ef2ab6196476729"
     assert shim.launch_request(bound)["limits"] == {"cpu_millicores": None, "memory_bytes": None}
     first = replace(bound, launch_revision=1)
     assert shim.launch_request(first)["limits"] == {"cpu_millicores": 2000, "memory_bytes": 4 * 2**30}
@@ -1583,31 +1570,6 @@ def test_a_node_refuses_an_unreserved_app_its_shim_cannot_weight_and_a_tee_limit
     with pytest.raises(ValueError, match="exceeds this TEE node's 8 CPUs"):
         e.set_app({"app": app, "disabled": False}, "start")
     assert start.call_count == 1
-
-
-def test_allocation_launched_before_launch_revisions_replays_its_original_request(tmp_path):
-    import pickle
-    raw = config(tmp_path)
-    raw["apps"][0].update(gpus=1, env={"MODE": "serve"})
-    s = reconcile.replica_specs(reconcile.load_apps(raw))["web-0"]
-    book = shim.RuntimeBook(tmp_path / "book")
-    first = book.bind(s, "launch")
-    assert shim.launch_request(replace(first, gpus=["2"]))["environment"] == {"MODE": "serve", "NVIDIA_DRIVER_CAPABILITIES": "all"}
-    # An allocation recorded without a revision holds a revision 1 launch (and was bound
-    # before the record kept the replica and its request).
-    record = shim.json.loads(book.path(s.name).read_text())
-    del record["launch_revision"], record["replica"], record["request"]
-    book.path(s.name).write_text(shim.json.dumps(record))
-    replayed = book.bind(s, "heartbeat")
-    assert replayed.execution == first.execution and replayed.launch_revision == 1
-    # The shim replays only an identical request: the one launched before.
-    request = shim.launch_request(replace(replayed, gpus=["2"]))
-    assert request["environment"] == {"MODE": "serve"}
-    assert request["limits"] == {"cpu_millicores": 500, "memory_bytes": 134217728}
-    # So does the spec a running actor was created with, which has no revision.
-    old = copy.copy(replayed)
-    del old.__dict__["launch_revision"]
-    assert pickle.loads(pickle.dumps(old)).launch_revision == 1
 
 
 def test_cpu_count_is_at_least_one(tmp_path):
@@ -1785,21 +1747,6 @@ def test_a_deleted_or_missing_container_is_never_replaced(tmp_path, monkeypatch)
     with pytest.raises(RuntimeError, match="its container is missing or failed; explicit cleanup is required"):
         started(bound)
     assert calls == [("launch", None)]
-
-
-def test_a_launch_the_shim_refuses_as_another_request_adopts_the_running_execution(tmp_path, monkeypatch):
-    # A record from before the node ledger replays a request formed again; the shim
-    # refuses it as not this allocation's, and the replica adopts what runs.
-    bound = bound_spec(tmp_path)
-    calls = start_actor(monkeypatch, bound, {"launch": [shim.ShimRejected(shim.OWNERSHIP_REFUSAL)],
-                                             "inspect": [{"state": "ready", "port": 18080}]})
-    actor = started(bound)
-    assert [operation for operation, _ in calls] == ["launch", "inspect"] and actor.port == 18080
-    # Any other refusal stays one.
-    calls = start_actor(monkeypatch, bound, {"launch": [shim.ShimRejected("image is not allowed")]})
-    with pytest.raises(shim.ShimRejected, match="image is not allowed"):
-        started(bound)
-    assert [operation for operation, _ in calls] == ["launch"]
 
 
 def test_log_follower_streams_docker_into_the_node_log_and_resumes_after_its_cursor(tmp_path, docker_api):

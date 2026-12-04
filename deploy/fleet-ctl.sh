@@ -28,7 +28,6 @@ PREFIX=${FLEET_PREFIX:-$(dirname "$(dirname "$SELF")")}
 NODE_SSH=${FLEET_NODE_SSH:-}; NODE_PREFIX=${FLEET_NODE_PREFIX:-\$HOME/app/fleet}
 NODE_UNIT=${FLEET_NODE_UNIT:-zkm-fleet-node.service}
 NODE_SCRIPTS=(node-start.sh fleet-watchdog.sh shim-start.sh install-node-services.sh)
-RAY_UNIT=/etc/systemd/system/zkm-fleet-ray.service
 [ -n "${FLEET_TOKEN_FILE:-}" ] || [ ! -f "$PREFIX/etc/admin.token" ] || export FLEET_TOKEN_FILE=$PREFIX/etc/admin.token
 DRY=0; [ "${1:-}" != -n ] || { DRY=1; shift; }
 die() { echo "fleet-ctl: $*" >&2; exit 1; }
@@ -409,7 +408,6 @@ node_upgrade() { # node_upgrade FLEET_NODE BRIDGE_DIR [FLEET_PROOF_APP] [DEPLOY_
   fi
   run install -m 755 "$bin" "$PREFIX/bin/fleet-node.new"
   run sudo systemctl stop "$NODE_UNIT"
-  retire_ray "$b"
   run mv "$PREFIX/bin/fleet-node.new" "$PREFIX/bin/fleet-node"
   # The package as the release has it: a module the release dropped does not stay behind.
   run rm -rf "$PREFIX/bridge/fleet_bridge"
@@ -430,17 +428,6 @@ node_upgrade() { # node_upgrade FLEET_NODE BRIDGE_DIR [FLEET_PROOF_APP] [DEPLOY_
     # proof apps is a separate operator action, never part of a node upgrade.
   fi
   echo "node upgraded; previous files in $b"
-}
-# The node agent supervises its apps itself. A node set up with a local Ray loses its Ray unit
-# and Ray with it, before the new agent starts, so nothing else watches the same executions;
-# the unit goes to BACKUP, from which a rollback brings Ray back.
-retire_ray() { # BACKUP
-  sudo test -e "$RAY_UNIT" || return 0
-  run sudo cp "$RAY_UNIT" "$1/zkm-fleet-ray.service"
-  run sudo systemctl disable --now zkm-fleet-ray.service
-  [ ! -x "$PREFIX/venv/bin/ray" ] || run "$PREFIX/venv/bin/ray" stop --force
-  run sudo rm -f "$RAY_UNIT"
-  run sudo systemctl daemon-reload
 }
 launch_scripts_dir() { # the complete node/companion deployment bundle
   local s; for s in "${NODE_SCRIPTS[@]}"; do
@@ -539,12 +526,6 @@ node_rollback() {
   fi
   if [ -f "$b/fleet-proof-app" ]; then
     run install -m 755 "$b/fleet-proof-app" "$PREFIX/bin/fleet-proof-app"
-  fi
-  if [ -f "$b/zkm-fleet-ray.service" ]; then
-    # The agent restored runs its apps under Ray again.
-    run sudo install -m 644 "$b/zkm-fleet-ray.service" "$RAY_UNIT"
-    run sudo systemctl daemon-reload
-    run sudo systemctl enable --now zkm-fleet-ray.service
   fi
   local restarted; restarted=$(date +%s.%N)
   run sudo systemctl start "$NODE_UNIT"

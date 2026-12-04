@@ -867,8 +867,7 @@ class NodeExecutor:
     def adopt(self) -> None:
         """Takes up what runs on this node from the records: every replica and member
         allocation that is not cleaned, and every job attempt in flight, each with the
-        resources the ledger holds for it. A record from before the ledger gets its claim
-        here. Claims nothing holds any more are released."""
+        resources the ledger holds for it. Claims nothing holds any more are released."""
         cfg = self.config()
         capabilities = shim.capabilities(cfg.cluster)
         configured = reconcile.replica_specs(cfg)
@@ -898,21 +897,13 @@ class NodeExecutor:
         record = self.runtimes.read(name)
         if record is None or record.cleaned:
             return
-        if (configured is not None and shim.same_generation(record, configured)
-                and (record.binary != configured.cluster.shim_binary or record.spec != shim.binding_hash(configured))):
+        if (configured is not None and record.binary != configured.cluster.shim_binary
+                and shim.same_generation(record, configured)):
             record = self.runtimes.follow(name, record, configured)
         spec = record.bound()
         if spec is None:
-            # Bound before the ledger: the replica as apps.yaml has it, with the GPUs its container got.
-            if configured is None or not shim.same_generation(record, configured):
-                log.warning("%s runs an allocation apps.yaml no longer describes; it waits for cleanup", name)
-                return
-            gpus: list[str] = []
-            if configured.app.kind.takes_gpus and configured.app.gpus and not configured.app.native_access:
-                status = shim.invoke(record.binary, record.state_dir, socket.gethostname(),
-                                     {"operation": "inspect", "execution": record.execution}, daemon=record.daemon)
-                gpus = shim.container_gpus(str(status.get("runtime_id"))) or []
-            spec = replace(configured, execution=record.execution, launch_revision=record.launch_revision, gpus=gpus)
+            log.warning("%s runs an allocation without a bound replica; it waits for cleanup", name)
+            return
         need = reconcile.need(spec, overcommit=overcommit and spec.member is not None)
         self.ledger.adopt(Claim(holder=app_holder(name), cpus=need.cpus, gpus=list(spec.gpus),
                                 memory_bytes=need.memory_bytes))

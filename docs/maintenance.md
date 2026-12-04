@@ -112,15 +112,8 @@ upgrade replaced. In the local form, the last two arguments are optional: the pr
 app binary staged for its next explicit endpoint restart, and the launch scripts'
 directory. Running proof endpoints keep their current processes.
 
-The bridge holds the node's resources itself, in its ledger. On a node set up with a
-local Ray (`zkm-fleet-ray.service`), `node upgrade` stops that unit and Ray with it
-(`ray stop --force`) once the old agent has stopped and before the new one starts, so
-nothing else watches the same containers; the unit file goes into the upgrade's backup,
-and `node rollback` puts it back and starts it before the restored agent. Apps keep
-running throughout: their containers are the shim's. On a node whose agent the cron
-watchdog supervises, stop Ray yourself before the upgraded agent starts: comment out
-the watchdog line, stop `fleet-node`, run `ray stop` with the node's venv, upgrade,
-then restore the line.
+The bridge holds the node's resources itself, in its ledger. Apps keep running while
+the agent restarts: their containers are the shim's, and the restarted agent adopts them.
 
 The companion installer refreshes only recognized generated units, preserving
 operator edits and drop-ins. The installer hands the agent to systemd only once
@@ -173,9 +166,7 @@ the tunnel helper staged beside it, keeps running workloads up: stop
 `shim_network.tunnel_binary` in the existing `apps.yaml` to the staged executables,
 start the shim service, run the shim check, then start the agent. The new shim takes
 over the executions in the same `shim_state_dir` and `shim_daemon` mode, the agent
-moves each allocation record to it, and routes return once the shim reconnects. A
-record bound by a bridge before 0.2.16 matches only while `apps.yaml` names the
-programs it was bound with: upgrade the node first, switch after. Another
+moves each allocation record to it, and routes return once the shim reconnects. Another
 `shim_state_dir` or `shim_daemon` mode is another shim's executions: drain the node
 and confirm cleanup before changing either. Run the check from the bridge directory
 so the current bridge code runs:
@@ -236,9 +227,7 @@ and the node's part of it prints the steps for the files it would have received.
 
 `node upgrade` and `node rollback` need a systemd unit. On a cron-supervised node,
 comment out the watchdog line with `crontab -e`, send SIGTERM to that installation's
-`fleet-node` and wait for it to exit. A node that still runs a local Ray stops it now,
-with `"$FLEET_PREFIX/venv/bin/ray" stop`: the upgraded agent runs its workloads itself.
-With `PACKAGE` set to an
+`fleet-node` and wait for it to exit. With `PACKAGE` set to an
 unpacked, checksum-verified release directory (or a local package from the tested
 revision), replace the programs:
 
