@@ -1343,7 +1343,11 @@ GPU job.
 Otherwise the scheduler picks a ready node with enough reported capacity, reserves
 namespace and tag units and sends the launch, and the node claims its CPUs and GPUs.
 While capacity or quota is short, the job waits as `waiting_quota` without a
-reservation, as does a job waiting on a dependency. Once assigned, a job holds its
+reservation, as does a job waiting on a dependency. A node that finds it has no room
+when the launch arrives starts nothing and refuses it; the job releases its reservation
+and waits as `waiting_quota` again, under a new lease, for a node that reports room. A
+node's reported free GPUs leave out those a process it didn't start computes on. Once
+assigned, a job holds its
 reservation through execution, VRAM waits and retries until its cleanup is confirmed,
 even if the node disconnects before acknowledging the launch. Ending or cancelling
 releases it once its runner and container are confirmed stopped or gone, which can

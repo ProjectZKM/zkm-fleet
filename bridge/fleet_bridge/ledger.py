@@ -153,6 +153,11 @@ class Ledger:
                       memory_bytes=total.memory_bytes - sum(c.memory_bytes for c in claims),
                       disk_bytes=total.disk_bytes - sum(c.disk_bytes for c in claims))
 
+    def foreign_gpus(self) -> int:
+        """How many unclaimed GPUs compute for a process the ledger didn't start."""
+        taken = {g for c in self.claims() for g in c.gpus}
+        return len(self.busy() & {g for g in self.capacity.gpus if g not in taken})
+
     def claim(self, holder: str, need: Need, *, replace: bool = False) -> Claim:
         """The holder's claim, made now if it has none. A holder that has one gets it back
         unchanged, so a replayed bind keeps its GPUs; one that asks for another share gets

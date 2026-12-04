@@ -1327,11 +1327,22 @@ impl WorkloadController {
                         if r.lease == c.lease()
                             && r.worker.as_deref() == Some(worker_id)
                         {
-                            r.fail(&c.error, now());
+                            // A node with no room started nothing: the job waits here again,
+                            // under a new lease, for a node that reports room.
+                            let requeue = c.no_room() && c.cleaned() && r.stop.is_none();
+                            if requeue {
+                                r.lease = uuid::Uuid::new_v4().to_string();
+                                r.worker = None;
+                                r.logs_ready = false;
+                                r.requeue();
+                                r.set_detail(&format!("{worker_id} had no room; waiting for a node with room"));
+                            } else {
+                                r.fail(&c.error, now());
+                            }
                             if c.cleaned() && r.quota_held {
                                 self.fleet.release_job(&r.namespace, &r.id).await?;
                                 r.quota_held = false;
-                                r.logs_ready = true;
+                                r.logs_ready = !requeue;
                             }
                             self.save("jobs", &r.id, &r)?;
                             self.inner.lock().jobs.insert(r.id.clone(), r);
