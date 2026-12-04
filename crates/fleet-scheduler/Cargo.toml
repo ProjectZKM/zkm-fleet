@@ -35,7 +35,7 @@ fs2 = "0.4"
 prost-native = { package = "prost", version = "0.14" }
 tonic-native = { package = "tonic", version = "0.14", features = ["transport", "tls-ring"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-trusted-shim = { git = "https://github.com/attestx/trusted-shim", rev = "68530487ef576cd0466af82d2792fd1ec5e00dbd", features = ["ziren"] }
+trusted-shim = { git = "https://github.com/attestx/trusted-shim", branch = "main", features = ["ziren"] }
 
 [dev-dependencies]
 hyper-util = { version = "0.1", features = ["tokio"] }

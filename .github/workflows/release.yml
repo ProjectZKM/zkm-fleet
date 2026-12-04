@@ -99,7 +99,7 @@ jobs:
           go-version: '1.25'
           cache: false
 
-      # Both come from one checkout of the shim revision Fleet pins. `cargo
+      # Both come from one checkout of the shim revision Fleet's Cargo.lock locks. `cargo
       # install --git` cannot be used: it scans the whole repository and stops
       # at shim's nested workspaces. The helper is built by the pinned shim's
       # own script from the Router revision shim locks, so it always matches
@@ -109,15 +109,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TRUSTED_SHIM_REV=$(sed -n 's/^trusted-shim = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' crates/fleet-scheduler/Cargo.toml)
-          [ -n "$TRUSTED_SHIM_REV" ] || { echo "crates/fleet-scheduler/Cargo.toml pins no trusted-shim rev" >&2; exit 1; }
+          locked() { awk -v n="name = \"$1\"" '$0 == n { f = 1; next } f && /^source = / { sub(/.*#/, ""); sub(/"$/, ""); print; exit }' "$2"; }
+          TRUSTED_SHIM_REV=$(locked trusted-shim Cargo.lock)
+          [ -n "$TRUSTED_SHIM_REV" ] || { echo "Cargo.lock locks no trusted-shim" >&2; exit 1; }
           SRC=$(mktemp -d)
           git -C "$SRC" init -q
           git -C "$SRC" fetch -q --depth 1 https://github.com/attestx/trusted-shim "$TRUSTED_SHIM_REV"
           git -C "$SRC" checkout -q --detach FETCH_HEAD
           cargo install --locked --force --path "$SRC" \
             --features ziren --bin trusted-shim-runtime --bin trusted-shim-disk --root target/shim
-          locked() { awk -v n="name = \"$1\"" '$0 == n { f = 1; next } f && /^source = / { sub(/.*#/, ""); sub(/"$/, ""); print; exit }' "$2"; }
           SHIM_ROUTER=$(locked trusted-router-transport "$SRC/Cargo.lock")
           [ -n "$SHIM_ROUTER" ] || { echo "shim $TRUSTED_SHIM_REV locks no router transport" >&2; exit 1; }
           "$SRC/scripts/build_tunnel_helper.sh" "$PWD/target/shim/bin/trusted-router-tunnel"
