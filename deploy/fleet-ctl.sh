@@ -12,7 +12,6 @@
 #   node upgrade [TAG]            install a release's fleet-node, bridge, fleet-proof-app and launch scripts
 #   node upgrade FLEET_NODE BRIDGE_DIR [FLEET_PROOF_APP] [DEPLOY_DIR]   the same from local files
 #   node rollback                 restore what the last node upgrade replaced
-#   app cleanup APP-0             remove the placement group a failed app start left
 #
 # -n prints what would change and changes nothing. Settings come from the environment or
 # ${FLEET_CTL_ENV:-~/.config/zkm-fleet/ctl.env}: FLEET_PREFIX (install dir), FLEET_NODE_SSH
@@ -28,7 +27,8 @@ ENV_FILE=${FLEET_CTL_ENV:-$HOME/.config/zkm-fleet/ctl.env}
 PREFIX=${FLEET_PREFIX:-$(dirname "$(dirname "$SELF")")}
 NODE_SSH=${FLEET_NODE_SSH:-}; NODE_PREFIX=${FLEET_NODE_PREFIX:-\$HOME/app/fleet}
 NODE_UNIT=${FLEET_NODE_UNIT:-zkm-fleet-node.service}
-NODE_SCRIPTS=(node-start.sh ray-start.sh fleet-watchdog.sh shim-start.sh ray-watch.sh install-node-services.sh)
+NODE_SCRIPTS=(node-start.sh fleet-watchdog.sh shim-start.sh install-node-services.sh)
+RAY_UNIT=/etc/systemd/system/zkm-fleet-ray.service
 [ -n "${FLEET_TOKEN_FILE:-}" ] || [ ! -f "$PREFIX/etc/admin.token" ] || export FLEET_TOKEN_FILE=$PREFIX/etc/admin.token
 DRY=0; [ "${1:-}" != -n ] || { DRY=1; shift; }
 die() { echo "fleet-ctl: $*" >&2; exit 1; }
@@ -409,6 +409,7 @@ node_upgrade() { # node_upgrade FLEET_NODE BRIDGE_DIR [FLEET_PROOF_APP] [DEPLOY_
   fi
   run install -m 755 "$bin" "$PREFIX/bin/fleet-node.new"
   run sudo systemctl stop "$NODE_UNIT"
+  retire_ray "$b"
   run mv "$PREFIX/bin/fleet-node.new" "$PREFIX/bin/fleet-node"
   # The package as the release has it: a module the release dropped does not stay behind.
   run rm -rf "$PREFIX/bridge/fleet_bridge"
@@ -429,6 +430,17 @@ node_upgrade() { # node_upgrade FLEET_NODE BRIDGE_DIR [FLEET_PROOF_APP] [DEPLOY_
     # proof apps is a separate operator action, never part of a node upgrade.
   fi
   echo "node upgraded; previous files in $b"
+}
+# The node agent supervises its apps itself. A node set up with a local Ray loses its Ray unit
+# and Ray with it, before the new agent starts, so nothing else watches the same executions;
+# the unit goes to BACKUP, from which a rollback brings Ray back.
+retire_ray() { # BACKUP
+  sudo test -e "$RAY_UNIT" || return 0
+  run sudo cp "$RAY_UNIT" "$1/zkm-fleet-ray.service"
+  run sudo systemctl disable --now zkm-fleet-ray.service
+  [ ! -x "$PREFIX/venv/bin/ray" ] || run "$PREFIX/venv/bin/ray" stop --force
+  run sudo rm -f "$RAY_UNIT"
+  run sudo systemctl daemon-reload
 }
 launch_scripts_dir() { # the complete node/companion deployment bundle
   local s; for s in "${NODE_SCRIPTS[@]}"; do
@@ -528,6 +540,12 @@ node_rollback() {
   if [ -f "$b/fleet-proof-app" ]; then
     run install -m 755 "$b/fleet-proof-app" "$PREFIX/bin/fleet-proof-app"
   fi
+  if [ -f "$b/zkm-fleet-ray.service" ]; then
+    # The agent restored runs its apps under Ray again.
+    run sudo install -m 644 "$b/zkm-fleet-ray.service" "$RAY_UNIT"
+    run sudo systemctl daemon-reload
+    run sudo systemctl enable --now zkm-fleet-ray.service
+  fi
   local restarted; restarted=$(date +%s.%N)
   run sudo systemctl start "$NODE_UNIT"
   [ "$DRY" = 1 ] || node_reconnected "$restarted" || die "restored node did not reconnect; runtime services were left running"
@@ -597,34 +615,9 @@ PY
   ) || die "runtime compatibility check failed; node was not stopped"
 }
 
-app_cleanup() {
-  "$PREFIX/venv/bin/python" - "${1:?usage: app cleanup APP-0, e.g. ethproofs-v6-gpu-0}" "$DRY" <<'PY'
-import sys, ray
-from ray._raylet import PlacementGroupID
-from ray.util import placement_group_table
-from ray.util.placement_group import PlacementGroup, remove_placement_group
-name, dry = sys.argv[1], sys.argv[2] == "1"
-verb = "would remove" if dry else "removing"
-ray.init(address="127.0.0.1:6379", namespace="zkm-fleet", log_to_driver=False, logging_level="ERROR")
-try:
-    ray.get_actor(name, namespace="zkm-fleet")
-    sys.exit(f"{name} is running; disable the app instead")
-except ValueError:
-    pass
-found = False
-for pg_id, v in placement_group_table().items():
-    if v.get("name", "").startswith(f"pg-{name}-") and v.get("state") != "REMOVED":
-        print(verb, v["name"]); found = True
-        if not dry:
-            remove_placement_group(PlacementGroup(PlacementGroupID.from_hex(pg_id)))
-if not found:
-    print(f"nothing to clean for {name}")
-PY
-}
-
 status() {
   if [ "${FLEET_CTL_ON_NODE:-0}" = 1 ]; then
-    echo "== node $(hostname): agent $(systemctl is-active "$NODE_UNIT" || true), ray $(pgrep -x raylet >/dev/null && echo running || echo NOT RUNNING)"
+    echo "== node $(hostname): agent $(systemctl is-active "$NODE_UNIT" || true), shim $(systemctl is-active zkm-fleet-shim.service || true)"
     docker ps --format '{{.Names}} {{.Status}}' | grep -E '^fleet-(gpu|app|job)-' || true
     return
   fi
@@ -643,6 +636,5 @@ case "${1:-}/${2:-}" in
   node/upgrade) node_upgrade "${3:-}" "${4:-}" "${5:-}" "${6:-}";;
   node/rollback) node_rollback;;
   node/name) if remote; then on_node node name; else node_name; fi;;
-  app/cleanup) if remote; then on_node app cleanup "${3:-}"; else app_cleanup "${3:-}"; fi;;
   *) sed -n '2,/^set -euo/p' "$SELF" | sed '$d;s/^# \{0,1\}//'; exit 2;;
 esac

@@ -1,19 +1,39 @@
 """Local execution fences are independent of user authentication and admission."""
 import os
 import shutil
+import threading
+from dataclasses import replace
 from unittest.mock import Mock
 import pytest
 import yaml
 
 from fleet_bridge import node, reconcile, jobs, shim
-from fleet_bridge.model import Batch, JobSpec, JobState, JobStatus
+from fleet_bridge.ledger import Capacity, Claim, Need, NoRoom
+from fleet_bridge.model import Batch, JobSpec, JobState, JobStatus, ReplicaHealth
 
 DOCKER = {"executor": "shim", "driver": "docker"}
-
+GIB = 2**30
+CAPACITY = Capacity(cpus=48, gpus=tuple(str(i) for i in range(8)), memory_bytes=64 * GIB, disk_bytes=100 * GIB)
+CAPABILITIES = ["shim-docker-v1", "shim-prover-v1", "shim-runtime-v2", "shim-automatic-port-v1", "shim-limits-v1",
+                "shim-cpu-shares-v1", shim.ISOLATION_CAPABILITY, shim.MEMBERS_CAPABILITY, shim.BATCH_CAPABILITY]
 
 def packaged(**entry):
     """A packaged prover's entry."""
     return {"kind": "ziren-gpu", "runtime": dict(DOCKER), "image": "ziren-gpu:1", "port_base": 0, "container_port": 8080, **entry}
+
+class FakeReplica(shim.Replica):
+    """A replica that launches nothing: ready unless told otherwise, or refused for good."""
+
+    def __init__(self, spec, *, ready=True, fatal=None, gate=None):
+        super().__init__(spec)
+        self.ready, self.fatal, self.gate = ready, fatal, gate
+
+    def launch(self):
+        if self.gate is not None:
+            self.gate()
+
+    def probe(self):
+        return self.health(ready=self.ready)
 
 
 @pytest.fixture
@@ -22,17 +42,43 @@ def executor(tmp_path, monkeypatch):
     (tmp_path / "apps.yaml").write_text(yaml.safe_dump({
         "shim_binary": "/opt/trusted-shim-runtime", "shim_state_dir": str(tmp_path / "shim"), "apps": [packaged(
         name="proof", namespace="a"*32, app="eth", elf_id="b"*64, disabled=True, replicas=2)]}))
-    e=node.NodeExecutor(str(tmp_path/"apps.yaml"),str(tmp_path/"batches.yaml"),str(tmp_path/"jobs"))
-    e.pool.shutdown()
-    e.pool=Mock()
-    monkeypatch.setattr(node.ray,"nodes",lambda:[{"Alive":True}])
-    monkeypatch.setattr(shim,"capabilities",lambda _:["shim-docker-v1","shim-prover-v1","shim-runtime-v2","shim-automatic-port-v1",shim.BATCH_CAPABILITY])
+    monkeypatch.setattr(shim,"capabilities",lambda _:list(CAPABILITIES))
+    # The shim's answers: every cleanup confirmed. Nothing reaches a shim or Docker.
+    invoked=[]
+    monkeypatch.setattr(shim,"invoke",lambda binary,state,node_id,command,**kw:invoked.append(command) or {"cleaned":True,"deleted":True})
+    monkeypatch.setattr(shim,"replica",lambda record,spec,capabilities:FakeReplica(spec))
+    e=new_executor(tmp_path)
+    e.invoked=invoked
     return e
 
 
+def new_executor(tmp_path):
+    """A node executor on `tmp_path`, as a restarted bridge makes it."""
+    e=node.NodeExecutor(str(tmp_path/"apps.yaml"),str(tmp_path/"batches.yaml"),str(tmp_path/"jobs"),capacity=CAPACITY)
+    e.ledger.busy=set
+    e.pool.shutdown()
+    e.pool=Mock()
+    return e
+
+
+def enable(executor, **fields):
+    node.set_fields(executor.apps_file,"apps","proof",{"disabled":False,**fields})
+    return yaml.safe_load(executor.apps_file.read_text())["apps"][0]
+
+
+def specs(executor):
+    return reconcile.replica_specs(executor.config())
+
+
+def supervise(executor, spec, **fields):
+    """Registers a fake replica of `spec` and records its first step."""
+    replica=FakeReplica(spec,**fields)
+    executor.supervisor.watch(replica)
+    executor.supervisor._record(spec.name,replica,replica.step())
+    return replica
+
 def command(operation=1):
     return {"id":"command-1","operation":operation,"parameters":{"id":"job-1234abcd","lease":"lease-1"}}
-
 
 def test_duplicate_command_is_queued_once_and_result_is_durable(executor):
     c=command();executor.receive(c);executor.receive(c)
@@ -44,18 +90,15 @@ def test_duplicate_command_is_queued_once_and_result_is_durable(executor):
     executor.receive(c)
     executor.pool.submit.assert_called_once()
 
-
 def test_changed_parameters_for_same_command_are_refused(executor):
     executor.receive(command());other=command();other["parameters"]["lease"]="another"
     with pytest.raises(ValueError,match="different parameters"):
         executor.receive(other)
 
-
 def test_cancel_fences_launch_even_if_commands_execute_out_of_order(executor):
     executor.receive(command(2))
     with pytest.raises(ValueError,match="stopped before launch"):
         executor.launch(command()["parameters"])
-
 
 def test_cancel_before_local_record_confirms_absence_without_launch(executor,monkeypatch):
     monkeypatch.setattr(jobs,"_going",lambda _:False)
@@ -64,27 +107,23 @@ def test_cancel_before_local_record_confirms_absence_without_launch(executor,mon
     with pytest.raises(ValueError,match="without a local record"):
         executor.stop(command()["parameters"],False)
 
-
 def test_stop_removes_every_replica_and_writes_nothing(executor,monkeypatch):
     cfg=yaml.safe_load(executor.apps_file.read_text())
     before=executor.apps_file.read_bytes()
-    stop=Mock();monkeypatch.setattr(reconcile,"stop",stop)
-    monkeypatch.setattr(reconcile,"running",lambda:{"proof-2":"left over","other-0":"another app"})
+    stop=Mock();monkeypatch.setattr(executor.supervisor,"stop",stop)
+    monkeypatch.setattr(executor.supervisor,"names",lambda:{"proof-2","other-0"})
     result=executor.set_app({"app":cfg["apps"][0],"disabled":True})
     assert result["cleaned"]
     assert [c.args[0] for c in stop.call_args_list]==["proof-0","proof-1","proof-2"]
     assert executor.apps_file.read_bytes()==before
 
-
 def test_a_stop_in_progress_holds_no_other_app_change(executor,monkeypatch):
-    import threading
     app=yaml.safe_load(executor.apps_file.read_text())["apps"][0]
-    monkeypatch.setattr(reconcile,"running",lambda:{})
     begun,gone=threading.Event(),threading.Event()
     def stop(name,**kwargs):
         begun.set()
         assert gone.wait(10)  # a replica's stop grace
-    monkeypatch.setattr(reconcile,"stop",stop)
+    monkeypatch.setattr(executor.supervisor,"stop",stop)
     command={"id":"stop","operation":4,"parameters":{"app":app,"disabled":True}}
     node.write_json(executor.journal/"stop.json",{"command":command,"done":False})
     stopping=threading.Thread(target=executor.execute,args=(command,))
@@ -100,39 +139,73 @@ def test_a_stop_in_progress_holds_no_other_app_change(executor,monkeypatch):
     done=node.read_json(executor.journal/"stop.json")
     assert done["error"] is None and done["result"]["cleaned"]
 
-
 def test_stop_failure_does_not_confirm_cleanup(executor,monkeypatch):
     app=yaml.safe_load(executor.apps_file.read_text())["apps"][0]
-    monkeypatch.setattr(reconcile,"stop",Mock(side_effect=RuntimeError("shim cleanup is not confirmed")))
-    monkeypatch.setattr(reconcile,"running",lambda:{})
+    monkeypatch.setattr(executor.supervisor,"stop",Mock(side_effect=RuntimeError("shim cleanup is not confirmed")))
     with pytest.raises(RuntimeError,match="not confirmed"):
         executor.set_app({"app":app,"disabled":True})
     assert yaml.safe_load(executor.apps_file.read_text())["apps"][0]["disabled"]
 
-
-def test_start_uses_local_executor_and_no_admin_token(executor,monkeypatch):
+def test_start_claims_and_binds_each_replica_and_supervises_it(executor):
     app=yaml.safe_load(executor.apps_file.read_text())["apps"][0]
-    monkeypatch.setattr(reconcile,"running",lambda:{})
-    start=Mock();monkeypatch.setattr(reconcile,"start",start)
     with pytest.raises(ValueError,match="disabled in apps.yaml"):
         executor.set_app({"app":app,"disabled":False},"start")
-    node.set_fields(executor.apps_file,"apps","proof",{"disabled":False})
+    enable(executor)
     assert executor.set_app({"app":app,"disabled":False},"start")["ready"]
-    assert start.call_count==2
-    assert all(not c.kwargs for c in start.call_args_list)
+    assert executor.supervisor.names()=={"proof-0","proof-1"}
+    assert all(executor.supervisor.health(n).is_ready for n in ("proof-0","proof-1"))
+    claims={c.holder:c for c in executor.ledger.claims()}
+    assert sorted(claims)==["app:proof-0","app:proof-1"]
+    # Each replica got its own GPU, and its bound allocation names it.
+    assert sorted(g for c in claims.values() for g in c.gpus)==["0","1"]
+    for name in ("proof-0","proof-1"):
+        record=executor.runtimes.read(name)
+        assert record.bound().gpus==claims[f"app:{name}"].gpus
+        assert record.request["driver_options"]["gpus"]==claims[f"app:{name}"].gpus
+        assert record.execution.lease_id=="start" and record.launch_revision==shim.LAUNCH_REVISION
+    free=executor.ledger.free()
+    assert (free.cpus,free.gpus)==(46,6)
 
 
-def test_local_ray_must_contain_only_this_machine(executor,monkeypatch):
-    monkeypatch.setattr(node.ray,"nodes",lambda:[{"Alive":True},{"Alive":True}])
-    with pytest.raises(ValueError,match="only this machine"):
-        executor.set_app({"app":{},"disabled":False})
+def test_a_start_the_node_has_no_room_for_claims_nothing(executor):
+    app=enable(executor,gpus=5)
+    with pytest.raises(NoRoom,match="gpus: 3 free, needs 5"):
+        executor.set_app({"app":app,"disabled":False},"start")
+    assert [c.holder for c in executor.ledger.claims()]==["app:proof-0"]
+    assert executor.runtimes.read("proof-1") is None and not executor.supervisor.names()
 
 
-def test_pending_launch_cannot_recover_into_a_shared_ray_cluster(executor, monkeypatch):
-    monkeypatch.setattr(node.ray, "nodes", lambda: [{"Alive": True}, {"Alive": True}])
-    with pytest.raises(ValueError, match="only this machine"):
-        executor.launch(command()["parameters"])
+def test_a_gpu_in_use_by_another_process_is_not_handed_out(executor):
+    app=enable(executor,replicas=1)
+    executor.ledger.busy=lambda:{"0","2"}
+    executor.set_app({"app":app,"disabled":False},"start")
+    assert executor.ledger.get("app:proof-0").gpus==["1"]
 
+
+def test_a_bind_that_fails_leaves_no_claim(executor,monkeypatch):
+    app=enable(executor,replicas=1)
+    monkeypatch.setattr(executor.runtimes,"bind",Mock(side_effect=ValueError("shim is not configured")))
+    with pytest.raises(ValueError,match="not configured"):
+        executor.set_app({"app":app,"disabled":False},"start")
+    assert not list(executor.ledger.claims())
+
+
+def test_a_disable_cleans_each_replica_then_releases_its_claim(executor):
+    app=enable(executor)
+    executor.set_app({"app":app,"disabled":False},"start")
+    assert executor.set_app({"app":app,"disabled":True})["cleaned"]
+    assert not executor.supervisor.names() and not list(executor.ledger.claims())
+    assert all(executor.runtimes.read(n).cleaned for n in ("proof-0","proof-1"))
+    assert [c["operation"] for c in executor.invoked]==["delete","delete"]
+
+
+def test_a_claim_stays_while_its_cleanup_is_unconfirmed(executor,monkeypatch):
+    app=enable(executor,replicas=1)
+    executor.set_app({"app":app,"disabled":False},"start")
+    monkeypatch.setattr(shim,"invoke",lambda *a,**k:{"cleaned":False})
+    with pytest.raises(RuntimeError,match="not confirmed"):
+        executor.set_app({"app":app,"disabled":True})
+    assert executor.ledger.get("app:proof-0") is not None and not executor.runtimes.read("proof-0").cleaned
 
 def test_pending_launch_refuses_removed_input_capture_without_starting_a_job(executor):
     c = command()
@@ -141,23 +214,54 @@ def test_pending_launch_refuses_removed_input_capture_without_starting_a_job(exe
         executor.launch(c["parameters"])
     assert not (executor.jobs_dir / c["parameters"]["id"]).exists()
 
-
-def test_storage_inputs_are_passed_to_the_app_without_capturing_code(executor, monkeypatch):
+def batch_launch(**request):
     p = command()["parameters"]
     p.update({"owner": "owner", "namespace": "a" * 32, "tag": "scope=default",
               "batch": "training", "policy": {"image": "training:latest", "namespace": "a" * 32},
-              "submitted_at": 1,
-              "request": {"command": ["train", "--input", "s3://owner/dataset"], "gpus": 0,
-                          "cpus": 1, "env": ["INPUT_URI=s3://owner/dataset"]}})
-    monkeypatch.setattr(jobs, "prepare_launch", lambda _: True)
-    launch = Mock()
-    monkeypatch.setattr(jobs, "launch", launch)
+              "submitted_at": 1, "request": {"command": ["true"], "gpus": 0, "cpus": 1, **request}})
+    return p
+
+
+def test_storage_inputs_are_passed_to_the_app_without_capturing_code(executor, monkeypatch):
+    p = batch_launch(command=["train", "--input", "s3://owner/dataset"], env=["INPUT_URI=s3://owner/dataset"])
+    start = Mock()
+    monkeypatch.setattr(jobs.runners, "start", start)
     executor.launch(p)
-    spec = launch.call_args.args[0]
+    spec = start.call_args.args[0].spec
     assert spec.command == p["request"]["command"]
     assert spec.env["INPUT_URI"] == "s3://owner/dataset"
     assert "code" not in spec.dump() and "code_dir" not in spec.dump()
 
+
+def test_a_job_launch_claims_its_cpus_and_gpus_and_its_runner_gets_the_gpus(executor, monkeypatch):
+    start = Mock()
+    monkeypatch.setattr(jobs.runners, "start", start)
+    executor.launch(batch_launch(gpus=2, cpus=0))
+    claim = executor.ledger.get(jobs.holder("job-1234abcd"))
+    assert (claim.cpus, claim.gpus) == (1, ["0", "1"])
+    assert start.call_args.args[0].gpus == ["0", "1"]
+    # A replayed launch holds the same claim.
+    executor.launch(batch_launch(gpus=2, cpus=0))
+    assert [c.holder for c in executor.ledger.claims()] == [jobs.holder("job-1234abcd")]
+
+
+def test_a_job_the_node_has_no_room_for_fails_and_claims_nothing(executor, monkeypatch):
+    start = Mock()
+    monkeypatch.setattr(jobs.runners, "start", start)
+    with pytest.raises(NoRoom, match="gpus"):
+        executor.launch(batch_launch(gpus=9))
+    start.assert_not_called()
+    status = jobs.JobDirectory(str(executor.jobs_dir), "job-1234abcd").status()
+    assert status.state is JobState.FAILED and "local capacity changed" in status.error
+    assert not list(executor.ledger.claims())
+
+
+def test_a_runner_that_does_not_start_releases_the_claim(executor, monkeypatch):
+    monkeypatch.setattr(jobs.runners, "start", Mock(side_effect=RuntimeError("no thread")))
+    with pytest.raises(RuntimeError):
+        executor.launch(batch_launch())
+    assert not list(executor.ledger.claims())
+    assert jobs.JobDirectory(str(executor.jobs_dir), "job-1234abcd").status().state is JobState.FAILED
 
 def test_finished_job_reports_log_completion_without_archiving_outputs(executor, monkeypatch):
     directory = executor.jobs_dir / "job-output"
@@ -167,17 +271,15 @@ def test_finished_job_reports_log_completion_without_archiving_outputs(executor,
             command=["true"], gpus=0, cpus=1, out=str(directory / "out")).write(str(directory / "spec.json"))
     JobStatus(id="job-output", state=JobState.SUCCEEDED, submitted_at=1, gpus_requested=0, cpus=1).write(str(directory / "status.json"))
     node.write_json(directory / ".fleet-lease.json", {"lease": "lease-1"})
-    monkeypatch.setattr(node.ray, "cluster_resources", lambda: {"CPU": 1})
-    monkeypatch.setattr(node.ray, "available_resources", lambda: {"CPU": 1})
-    monkeypatch.setattr(reconcile, "running", lambda: {})
+    executor.ledger.claim(jobs.holder("job-output"), Need(cpus=1))
     monkeypatch.setattr(jobs, "_going", lambda _: False)
-    monkeypatch.setattr(jobs, "discard_placement", lambda _: None)
     report = executor.report()["jobs"][0]
     assert report["cleaned"] and not report["logs_ready"]
+    # Its cleanup confirmed, the job's claim is released.
+    assert executor.ledger.get(jobs.holder("job-output")) is None
     assert not list(directory.glob("*.tar.gz"))
     (directory / ".fleet-logs-lease-1").touch()
     assert executor.report()["jobs"][0]["logs_ready"]
-
 
 def test_a_settled_job_directory_is_read_again_only_once_it_changes(executor, monkeypatch):
     def job(ident, state):
@@ -189,12 +291,10 @@ def test_a_settled_job_directory_is_read_again_only_once_it_changes(executor, mo
         node.write_json(directory / ".fleet-lease.json", {"lease": "lease-1"})
         (directory / ".fleet-cleaned-lease-1").touch()
         return directory
-    done, lost, live = job("job-done", JobState.SUCCEEDED), job("job-lost", JobState.LOST), job("job-live", JobState.RUNNING)
+    done, lost = job("job-done", JobState.SUCCEEDED), job("job-lost", JobState.LOST)
+    job("job-live", JobState.RUNNING)
     for directory in (done, lost):
         (directory / ".fleet-reported-lease-1").touch()
-    monkeypatch.setattr(node.ray, "cluster_resources", lambda: {"CPU": 1})
-    monkeypatch.setattr(node.ray, "available_resources", lambda: {"CPU": 1})
-    monkeypatch.setattr(reconcile, "running", lambda: {})
     monkeypatch.setattr(jobs, "_going", lambda _: True)
     read = []
     directory_of = jobs.JobDirectory
@@ -215,7 +315,6 @@ def test_a_settled_job_directory_is_read_again_only_once_it_changes(executor, mo
     job("job-done", JobState.RUNNING)
     assert report()[0] == ["job-done", "job-live"]
 
-
 def test_a_finished_command_is_reported_without_waiting(executor):
     command = {"id": "c1", "operation": 99, "parameters": {}}
     node.write_json(executor.journal / "c1.json", {"command": command, "done": False})
@@ -223,46 +322,29 @@ def test_a_finished_command_is_reported_without_waiting(executor):
     assert executor.finished.is_set()
     assert node.read_json(executor.journal / "c1.json")["error"] == "unsupported node operation"
 
-
 def test_healthy_proof_app_is_ready_and_enable_preserves_actors(executor, monkeypatch):
-    from fleet_bridge.model import ReplicaHealth
-    cfg=yaml.safe_load(executor.apps_file.read_text())
-    cfg['apps'][0]['disabled']=False
-    executor.apps_file.write_text(yaml.safe_dump(cfg))
-    specs=reconcile.replica_specs(reconcile.load_apps(cfg))
-    monkeypatch.setattr(reconcile,'running',lambda:{name:name for name in specs})
-    monkeypatch.setattr(reconcile,'health_of',lambda name, **kwargs:ReplicaHealth(name=name,spec=shim.spec_hash(specs[name]),ready=True))
+    app=enable(executor)
+    for spec in specs(executor).values():
+        supervise(executor,spec)
     start,stop=Mock(),Mock()
-    monkeypatch.setattr(reconcile,'start',start);monkeypatch.setattr(reconcile,'stop',stop)
-    monkeypatch.setattr(node.ray,'cluster_resources',lambda:{'GPU':8,'CPU':48})
-    monkeypatch.setattr(node.ray,'available_resources',lambda:{'GPU':4,'CPU':16})
+    monkeypatch.setattr(executor.supervisor,'start',start);monkeypatch.setattr(executor.supervisor,'stop',stop)
     assert executor.report()['apps'][0]['ready'] is True
-    assert executor.set_app({'app':cfg['apps'][0],'disabled':False})['ready']
+    assert executor.set_app({'app':app,'disabled':False},'again')['ready']
     start.assert_not_called();stop.assert_not_called()
+    assert not list(executor.ledger.claims())
     assert not ReplicaHealth(name='gpu',spec='hash',ready=False).is_ready
     assert not ReplicaHealth(name='gpu',ready=True).is_ready
     assert ReplicaHealth(name='gpu',spec='hash',ready=True).is_ready
 
-
 def test_a_start_in_progress_holds_neither_other_app_changes_nor_the_report(executor, monkeypatch):
-    import threading
-    cfg=yaml.safe_load(executor.apps_file.read_text())
-    cfg['apps'][0]['disabled']=False
-    executor.apps_file.write_text(yaml.safe_dump(cfg))
-    names=list(reconcile.replica_specs(reconcile.load_apps(cfg)))
-    actors_up={}
-    monkeypatch.setattr(reconcile,'running',lambda:dict(actors_up))
-    asked=Mock(side_effect=AssertionError('a starting replica answers only once it is ready'))
-    monkeypatch.setattr(reconcile,'health_of',asked)
-    monkeypatch.setattr(node.ray,'cluster_resources',lambda:{'GPU':8,'CPU':48})
-    monkeypatch.setattr(node.ray,'available_resources',lambda:{'GPU':4,'CPU':16})
+    app=enable(executor)
+    names=list(specs(executor))
     begun,ready=threading.Event(),threading.Event()
-    def start(spec):
-        actors_up[spec.name]=spec.name
+    def gate():
         begun.set()
         assert ready.wait(10)
-    monkeypatch.setattr(reconcile,'start',start)
-    command={'id':'start','operation':4,'parameters':{'app':cfg['apps'][0],'disabled':False}}
+    monkeypatch.setattr(shim,'replica',lambda record,spec,capabilities:FakeReplica(spec,gate=gate))
+    command={'id':'start','operation':4,'parameters':{'app':app,'disabled':False}}
     node.write_json(executor.journal/'start.json',{'command':command,'done':False})
     starting=threading.Thread(target=executor.execute,args=(command,))
     starting.start()
@@ -273,29 +355,19 @@ def test_a_start_in_progress_holds_neither_other_app_changes_nor_the_report(exec
         executor.apps_lock.release()
         app=executor.report()['apps'][0]
         assert (app['ready'],app['started'])==(False,True),'being started counts as started: the scheduler sends no second start'
-        asked.assert_not_called()
     finally:
         ready.set()
         starting.join(10)
     assert node.read_json(executor.journal/'start.json')['error'] is None
-    assert sorted(actors_up)==names and not executor.starting
-    from fleet_bridge.model import ReplicaHealth
-    monkeypatch.setattr(reconcile,'health_of',lambda name,**kwargs:ReplicaHealth(name=name,spec='hash',ready=True))
+    assert sorted(executor.supervisor.names())==names and not executor.starting
     app=executor.report()['apps'][0]
     assert (app['ready'],app['started'])==(True,True)
 
-
-def test_report_surfaces_a_fatal_launch_and_cleans_its_allocation(executor, monkeypatch):
-    from fleet_bridge.model import ReplicaHealth
-    cfg = yaml.safe_load(executor.apps_file.read_text())
-    cfg["apps"][0]["disabled"] = False  # replica_specs only yields an enabled app's specs
-    # Bind an allocation as a launch would, then have its actor report a permanent refusal.
-    rec = executor.runtimes.bind(reconcile.replica_specs(reconcile.load_apps(cfg))["proof-0"], "cmd")
-    monkeypatch.setattr(node.ray, "cluster_resources", lambda: {"GPU": 4, "CPU": 16})
-    monkeypatch.setattr(node.ray, "available_resources", lambda: {"GPU": 4, "CPU": 16})
-    monkeypatch.setattr(reconcile, "running", lambda: {"proof-0": "actor"})
-    monkeypatch.setattr(reconcile, "health_of", lambda name, **k: ReplicaHealth(
-        name="proof-0", spec="h", ready=False, execution=rec.execution, fatal="invalid runtime or trust contract"))
+def test_report_surfaces_a_fatal_launch_and_cleans_its_allocation(executor):
+    enable(executor)
+    # Bind an allocation as a launch would, then have its replica report a permanent refusal.
+    bound = executor.runtimes.bind(specs(executor)["proof-0"], "cmd")
+    supervise(executor, bound, fatal="invalid runtime or trust contract")
     app = executor.report()["apps"][0]
     # The reason is surfaced, the replica is not ready, and its allocation is recorded cleaned.
     assert app["error"] == "invalid runtime or trust contract"
@@ -304,61 +376,69 @@ def test_report_surfaces_a_fatal_launch_and_cleans_its_allocation(executor, monk
     # A fatal replica, alive but never running, does not keep the app from being cleaned (deletable).
     assert app["cleaned"] is True
 
-
 def test_a_changed_prover_retains_its_actor_until_explicit_cleanup(executor, monkeypatch):
-    from fleet_bridge.model import ReplicaHealth
-    cfg = yaml.safe_load(executor.apps_file.read_text())
-    app = cfg['apps'][0]
-    app.update(disabled=False, image='packaged:2')
-    executor.apps_file.write_text(yaml.safe_dump(cfg))
-    monkeypatch.setattr(reconcile, 'running', lambda: {'proof-0':'old-actor'})
-    monkeypatch.setattr(reconcile, 'health_of', lambda _: ReplicaHealth(name='proof-0', spec='another', ready=True))
+    enable(executor)
+    supervise(executor, specs(executor)['proof-0'])
+    app = enable(executor, image='packaged:2')
     start, stop = Mock(), Mock()
-    monkeypatch.setattr(reconcile, 'start', start)
-    monkeypatch.setattr(reconcile, 'stop', stop)
+    monkeypatch.setattr(executor.supervisor, 'start', start)
+    monkeypatch.setattr(executor.supervisor, 'stop', stop)
     with pytest.raises(ValueError, match='retained until explicit cleanup'):
         executor.set_app({'app':app, 'disabled':False}, 'upgrade')
     start.assert_not_called()
     stop.assert_not_called()
 
-
-def test_actor_health_timeout_keeps_machine_heartbeat_and_command_results(executor, monkeypatch):
-    from fleet_bridge.model import ReplicaHealth
-    monkeypatch.setattr(node.ray, 'cluster_resources', lambda: {'GPU': 8, 'CPU': 48})
-    monkeypatch.setattr(node.ray, 'available_resources', lambda: {'GPU': 4, 'CPU': 16})
-    monkeypatch.setattr(reconcile, 'running', lambda: {'proof-0': 'starting', 'proof-1': 'healthy'})
-    health = Mock(side_effect=[node.ray.exceptions.GetTimeoutError('starting'),
-                             ReplicaHealth(name='proof-1', spec='hash', ready=True)])
-    monkeypatch.setattr(reconcile, 'health_of', health)
+def test_a_replica_not_yet_probed_keeps_machine_heartbeat_and_command_results(executor):
+    enable(executor)
+    proof0, proof1 = specs(executor).values()
+    # proof-0 is registered but not stepped yet; the report never waits for a probe.
+    executor.supervisor.watch(FakeReplica(proof0))
+    supervise(executor, proof1)
     node.write_json(executor.journal / 'cleanup.json', {'command': {'id': 'cleanup'},
                                                      'done': True, 'result': {'cleaned': True}, 'error': None})
     report = executor.report()
     assert report['ready'] and report['total_gpus'] == 8
-    assert not report['apps'][0]['ready']
+    assert not report['apps'][0]['ready'] and report['apps'][0]['started']
     assert report['results'][0]['result']['cleaned']
-    assert all(call.kwargs == {'timeout_s': 5} for call in health.call_args_list)
 
+
+def test_a_report_carries_the_ledgers_totals_and_what_is_free(executor):
+    app = enable(executor, replicas=1, gpus=2, cpus=8, memory_gb=4)
+    executor.set_app({'app': app, 'disabled': False}, 'start')
+    executor.ledger.claim('disk:agents@m1', Need(disk_bytes=10 * GIB))
+    report = executor.report()
+    assert (report['total_cpus'], report['free_cpus'], report['total_gpus'], report['free_gpus']) == (48, 40, 8, 6)
+    assert (report['total_memory_bytes'], report['free_memory_bytes']) == (64 * GIB, 60 * GIB)
+    assert (report['total_disk_bytes'], report['free_disk_bytes']) == (100 * GIB, 90 * GIB)
+
+
+def test_an_overbooked_ledger_reports_nothing_free_rather_than_less(executor):
+    executor.ledger.adopt(Claim(holder='app:x-0', cpus=60, memory_bytes=80 * GIB))
+    report = executor.report()
+    assert (report['free_cpus'], report['free_memory_bytes']) == (0, 0)
 
 def test_start_takes_resources_from_apps_yaml_and_stops_extra_replicas(executor,monkeypatch):
     app=yaml.safe_load(executor.apps_file.read_text())["apps"][0]
-    node.set_fields(executor.apps_file,"apps","proof",{"disabled":False,"gpus":2,"cpus":8,"replicas":1})
-    stop=Mock();monkeypatch.setattr(reconcile,"stop",stop)
-    monkeypatch.setattr(reconcile,"running",lambda:{"proof-1":"outside the new count"})
-    start=Mock();monkeypatch.setattr(reconcile,"start",start)
+    enable(executor,gpus=2,cpus=8,replicas=1)
+    extra=replace(specs(executor)["proof-0"],name="proof-1",index=1)
+    supervise(executor,extra)
+    executor.ledger.claim("app:proof-1",Need(cpus=8,gpus=2))
     assert executor.set_app({"app":app,"disabled":False,"scale_id":"resize"},"resize")["ready"]
-    assert [c.args[0] for c in stop.call_args_list]==["proof-1"]
-    replica=start.call_args.args[0]
-    assert (start.call_count,replica.name,replica.app.gpus,replica.app.cpus)==(1,"proof-0",2,8)
-
+    assert executor.supervisor.names()=={"proof-0"}
+    assert executor.ledger.get("app:proof-1") is None
+    claim=executor.ledger.get("app:proof-0")
+    assert (claim.cpus,len(claim.gpus))==(8,2)
+    replica=executor.runtimes.read("proof-0").bound()
+    assert (replica.name,replica.app.gpus,replica.app.cpus)==("proof-0",2,8)
 
 @pytest.mark.parametrize("field,value",[("namespace","another"),("app","other-app"),("elf_id","c"*64),("tag","other"),("kind","app")])
+
 def test_scale_cannot_change_machine_app_scope(executor,field,value):
     before=executor.apps_file.read_bytes()
     app=yaml.safe_load(before)["apps"][0];app[field]=value
     with pytest.raises(ValueError,match="scope"):
         executor.set_app({"app":app,"disabled":True})
     assert executor.apps_file.read_bytes()==before
-
 
 def test_resource_update_preserves_comments_and_handles_flow_yaml(tmp_path):
     for text in ["# machine config\napps:\n- name: app # owner label\n  kind: app\n  image: image:latest\n",
@@ -369,8 +449,8 @@ def test_resource_update_preserves_comments_and_handles_flow_yaml(tmp_path):
         assert (data["gpus"],data["cpus"],data["replicas"],data["disabled"])==(2,8,3,True)
         assert data["image"]=="image:latest" and "# machine config" in p.read_text()
 
-
 @pytest.mark.parametrize("lists",["- ","  - "])
+
 def test_settings_update_replaces_block_lists_and_maps_however_indented(tmp_path,lists):
     p=tmp_path/"apps.yaml"
     p.write_text(f"apps:\n- name: app\n  kind: app\n  volumes:   # mounts\n  {lists}/old/a\n  {lists}/old/b:ro\n"
@@ -384,7 +464,6 @@ def test_settings_update_replaces_block_lists_and_maps_however_indented(tmp_path
         assert apps[1]=={"name":"other","kind":"app","volumes":["/keep"]}
     assert "# mounts" in p.read_text()
 
-
 def test_settings_update_never_writes_a_file_that_does_not_read_back(tmp_path,monkeypatch):
     p=tmp_path/"apps.yaml";p.write_text("apps:\n- name: app\n  kind: app\n  volumes:\n  - /old\n")
     before=p.read_bytes()
@@ -392,9 +471,6 @@ def test_settings_update_never_writes_a_file_that_does_not_read_back(tmp_path,mo
     with pytest.raises(ValueError,match="would break"):
         node.set_fields(p,"apps","app",{"volumes":["/new"]})
     assert p.read_bytes()==before and not list(tmp_path.glob("*.node-tmp"))
-
-
-
 
 APPS = """# machine config
 cluster: {log_dir: /tmp}
@@ -412,7 +488,6 @@ apps:
 # trailing note
 """
 
-
 def test_remove_entry_keeps_every_other_line(tmp_path):
     p=tmp_path/"apps.yaml";p.write_text(APPS)
     assert node.remove_entry(p,"apps","eth")
@@ -427,7 +502,6 @@ def test_remove_entry_keeps_every_other_line(tmp_path):
     assert "# trailing note" in p.read_text()
     assert not node.remove_entry(p,"apps","goat")
 
-
 def test_remove_entry_keeps_the_newest_backups(tmp_path):
     p=tmp_path/"apps.yaml";p.write_text(APPS)
     old=[tmp_path/f"apps.yaml.removed-2026010{i}T000000Z" for i in range(1,8)]
@@ -439,7 +513,6 @@ def test_remove_entry_keeps_the_newest_backups(tmp_path):
     assert (tmp_path/"apps.yaml.removed-by-hand").exists(), "a file Fleet did not write stays"
     assert (tmp_path/"batches.yaml.removed-20260101T000000Z").exists(), "another file's backups stay"
 
-
 def test_remove_entry_drops_one_batch(tmp_path):
     p=tmp_path/"batches.yaml"
     p.write_text("batches:\n  trainer:\n    image: a\n  # retired\n  old:\n    image: b\n    allow: [/srv]\n  last: {image: c}\n")
@@ -448,12 +521,10 @@ def test_remove_entry_drops_one_batch(tmp_path):
     assert node.remove_entry(p,"batches","last") and node.remove_entry(p,"batches","trainer")
     assert yaml.safe_load(p.read_text())["batches"]=={}
 
-
 def test_remove_entry_leaves_flow_sections_and_unknown_names_alone(tmp_path):
     p=tmp_path/"apps.yaml";text="apps: [{name: a, kind: app}]\n";p.write_text(text)
     assert not node.remove_entry(p,"apps","a") and p.read_text()==text
     assert not node.remove_entry(p,"batches","a")
-
 
 def app_message(executor, ident, change, app=None, batch=None, ns="a"*32, ns_name=""):
     target = {"batch": {"name": batch}} if batch else {"app": {"namespace": ns, "namespace_name": ns_name, "name": app}}
@@ -461,9 +532,8 @@ def app_message(executor, ident, change, app=None, batch=None, ns="a"*32, ns_nam
     done = node.read_json(executor.journal/f"{ident}.json")
     return done["result"], done["error"]
 
-
 def test_app_removal_cleans_up_and_drops_the_entry(executor,monkeypatch):
-    stop=Mock();monkeypatch.setattr(reconcile,"stop",stop)
+    stop=Mock();monkeypatch.setattr(executor.supervisor,"stop",stop)
     apps=yaml.safe_load(executor.apps_file.read_text())
     apps["apps"]+=[packaged(name="other-ns",namespace="zkm",app="eth",elf_id="b"*64),
                            {"name":"web","kind":"app","runtime":dict(DOCKER),"namespace":"zkm"}]
@@ -477,16 +547,13 @@ def test_app_removal_cleans_up_and_drops_the_entry(executor,monkeypatch):
     assert app_message(executor,"remove-4",{"remove":True},batch="old")==({"removed":["old"]},None)
     assert list(yaml.safe_load((executor.apps_file.parent/"batches.yaml").read_text())["batches"])==["kept"]
 
-
-def removable(monkeypatch):
+def removable(executor, monkeypatch):
     """Replicas that stop at once and leave no container."""
-    monkeypatch.setattr(reconcile,"stop",Mock())
-
+    monkeypatch.setattr(executor.supervisor,"stop",Mock())
 
 def files(root, *paths):
     for path in paths:
         (root/path).parent.mkdir(parents=True,exist_ok=True);(root/path).write_text("x")
-
 
 def configure(executor, *entries, log_dir=None):
     apps=yaml.safe_load(executor.apps_file.read_text())
@@ -495,27 +562,24 @@ def configure(executor, *entries, log_dir=None):
         apps["log_dir"]=str(log_dir)
     executor.apps_file.write_text(yaml.safe_dump(apps))
 
-
 def prover(name, app, data, **more):
     """A prover's entry, which keeps proofs in data/<app>/store."""
     return packaged(name=name,namespace="a"*32,app=app,elf_id="b"*64,
         proof_storage_root=str(data/app/"store"),**more)
 
-
 def test_removing_an_app_from_one_node_keeps_its_data(executor,monkeypatch,tmp_path_factory):
     """A scale that leaves a node no replicas has it remove the app's entries; the app runs on elsewhere."""
-    removable(monkeypatch)
+    removable(executor,monkeypatch)
     data=tmp_path_factory.mktemp("data")
     files(data,"eth/store/outputs/job-1/lease/proof.json","logs/eth-worker-0.node.log")
     configure(executor,prover("eth-worker","eth",data),log_dir=data/"logs")
     assert app_message(executor,"remove-1",{"remove":True},app="eth")==({"removed":["eth-worker"]},None)
     assert len([f for f in data.rglob("*") if f.is_file()])==2
 
-
 def test_deleting_an_app_deletes_what_its_entries_held(executor,monkeypatch,tmp_path_factory):
     """A deleted app's node deletes its replicas' logs and the files of its proof jobs in its proof
     storage. Its storage root and volumes stay, and so does what isn't its own."""
-    removable(monkeypatch)
+    removable(executor,monkeypatch)
     data=tmp_path_factory.mktemp("data")
     files(data,"eth/store/outputs/job-1/lease/proof.json","eth/store/outputs/job-2/lease/proof.json",
           "eth/store/inputs/i1","eth/store/elf/e1","models/weights","elsewhere/proof.json",
@@ -535,12 +599,11 @@ def test_deleting_an_app_deletes_what_its_entries_held(executor,monkeypatch,tmp_
                   "logs/eth-worker-db-0.node.log.cursor","logs/node.log",
                   "models/weights"]
 
-
 def test_deleting_an_app_keeps_what_another_app_or_batch_uses(executor,monkeypatch,tmp_path_factory):
     """A proof job's files stay when they hold a path that another app or batch uses: on this node, as
     its configuration says, or on another, as the scheduler says. So does what is too close to the root
     or holds fleet's own files."""
-    removable(monkeypatch)
+    removable(executor,monkeypatch)
     data=tmp_path_factory.mktemp("data")
     files(data,"web/store/outputs/job-1/shared/state")
     job,shared=str(data/"web/store/outputs/job-1"),str(data/"web/store/outputs/job-1/shared")
@@ -565,7 +628,6 @@ def test_deleting_an_app_keeps_what_another_app_or_batch_uses(executor,monkeypat
         assert result["kept"]==[{"path":path,"reason":reason}], result
     assert os.path.isdir("/opt") and executor.apps_file.exists()
 
-
 def job_directory(executor, ident, batch, *, cleaned=True):
     directory=executor.jobs_dir/ident
     (directory/"out").mkdir(parents=True)
@@ -578,7 +640,6 @@ def job_directory(executor, ident, batch, *, cleaned=True):
     stops=executor.jobs_dir/".node"/"stops";stops.mkdir(parents=True,exist_ok=True)
     node.write_json(stops/f"{ident}-lease-1.json", {"operation": 2})
     return directory
-
 
 def test_deleting_a_batch_deletes_its_jobs_directories(executor,monkeypatch):
     """Each listed job of the deleted batch loses its directory: record, logs and outputs. One of another
@@ -595,13 +656,11 @@ def test_deleting_a_batch_deletes_its_jobs_directories(executor,monkeypatch):
     assert not done.exists() and unsure.exists() and other.exists()
     assert sorted(p.name for p in (executor.jobs_dir/".node"/"stops").iterdir())==["job-other-lease-1.json","job-unsure-lease-1.json"]
 
-
 def test_an_app_whose_cleanup_is_uncertain_stays_configured(executor,monkeypatch):
-    monkeypatch.setattr(reconcile,"stop",Mock(side_effect=RuntimeError("shim cleanup is not confirmed")))
+    monkeypatch.setattr(executor.supervisor,"stop",Mock(side_effect=RuntimeError("shim cleanup is not confirmed")))
     result,error=app_message(executor,"remove-1",{"remove":True},app="eth")
     assert "not confirmed" in error
     assert [s["name"] for s in yaml.safe_load(executor.apps_file.read_text())["apps"]]==["proof"]
-
 
 SETTINGS = """# machine config
 shim_binary: /opt/trusted-shim-runtime
@@ -620,7 +679,6 @@ apps:
 - {name: other, kind: app, runtime: {executor: shim, driver: docker}, namespace: zkm, image: other:1}
 """
 
-
 def test_app_settings_are_written_without_touching_other_lines(executor):
     executor.apps_file.write_text(SETTINGS)
     change={"set":{"image":"web:2","env":{"A":"3"},"shm_gb":8}}
@@ -632,12 +690,10 @@ def test_app_settings_are_written_without_touching_other_lines(executor):
     assert "# machine config" in text and "# the web app" in text and "owner label" in text
     assert app_message(executor,"set-2",{"set":{"image":"x:1"}},app="missing",ns="zkm")==({"updated":[]},None)
 
-
 def test_invalid_app_settings_leave_the_configuration_alone(executor):
     executor.apps_file.write_text(SETTINGS)
     result,error=app_message(executor,"set-1",{"set":{"replicas":"many"}},app="web",ns="zkm")
     assert error and executor.apps_file.read_text()==SETTINGS
-
 
 def test_batch_settings_are_written_and_validated(executor):
     path=executor.apps_file.parent/"batches.yaml"
@@ -651,7 +707,6 @@ def test_batch_settings_are_written_and_validated(executor):
     assert error and path.read_text()==before
     assert app_message(executor,"set-3",{"set":{"image":"x"}},batch="missing")==({"updated":[]},None)
 
-
 def test_a_stopped_entry_gets_its_configuration_by_name(executor):
     executor.apps_file.write_text(SETTINGS)
     executor.execute({"id":"set-1","operation":7,"parameters":{"entry":{"name":"web"},"set":{"disabled":True,"replicas":2,"image":"web:3"}}})
@@ -662,19 +717,18 @@ def test_a_stopped_entry_gets_its_configuration_by_name(executor):
     executor.execute({"id":"set-2","operation":7,"parameters":{"entry":{"name":"missing"},"set":{"disabled":True}}})
     assert node.read_json(executor.journal/"set-2.json")["result"]=={"updated":[]}
 
-
 @pytest.mark.parametrize("mount", ["/run", "/var/run", "/dev", "/proc", "/sys", "/var/lib/docker", "/var/lib/containerd"])
+
 def test_batch_launch_refuses_runtime_mounts_even_when_policy_allows_them(executor, monkeypatch, mount):
     p = command()["parameters"]
     p.update({"owner": "owner", "namespace": "a" * 32, "batch": "training", "submitted_at": 1,
               "policy": {"image": "test", "namespace": "a" * 32, "allow": [mount]},
               "request": {"command": ["true"], "gpus": 0, "cpus": 1, "mount": [mount]}})
-    launch = Mock()
-    monkeypatch.setattr(jobs, "launch", launch)
+    start = Mock()
+    monkeypatch.setattr(jobs.runners, "start", start)
     with pytest.raises(ValueError, match="mount outside allowed roots"):
         executor.launch(p)
-    launch.assert_not_called()
-
+    start.assert_not_called()
 
 def test_batch_launch_refuses_a_socket_under_an_allowed_storage_root(executor, monkeypatch, tmp_path_factory):
     import socket
@@ -684,16 +738,16 @@ def test_batch_launch_refuses_a_socket_under_an_allowed_storage_root(executor, m
     p.update({"owner": "owner", "namespace": "a" * 32, "batch": "training", "submitted_at": 1,
               "policy": {"image": "test", "namespace": "a" * 32, "allow": [str(storage)]},
               "request": {"command": ["true"], "gpus": 0, "cpus": 1, "mount": [str(path)]}})
-    launch = Mock()
-    monkeypatch.setattr(jobs, "launch", launch)
+    start = Mock()
+    monkeypatch.setattr(jobs.runners, "start", start)
     with socket.socket(socket.AF_UNIX) as server:
         server.bind(str(path))
         with pytest.raises(ValueError, match="regular files or directories"):
             executor.launch(p)
-    launch.assert_not_called()
-
+    start.assert_not_called()
 
 @pytest.mark.parametrize("kind", ["file", "directory"])
+
 def test_batch_launch_keeps_approved_regular_storage_usable(executor, monkeypatch, tmp_path_factory, kind):
     storage = tmp_path_factory.mktemp("approved-storage")
     path = storage / "input"
@@ -705,18 +759,17 @@ def test_batch_launch_keeps_approved_regular_storage_usable(executor, monkeypatc
     p.update({"owner": "owner", "namespace": "a" * 32, "batch": "training", "submitted_at": 1,
               "policy": {"image": "test", "namespace": "a" * 32, "allow": [str(storage)]},
               "request": {"command": ["true"], "gpus": 0, "cpus": 1, "mount": [str(path) + ":ro"]}})
-    monkeypatch.setattr(jobs, "prepare_launch", lambda _: True)
-    launch = Mock()
-    monkeypatch.setattr(jobs, "launch", launch)
+    start = Mock()
+    monkeypatch.setattr(jobs.runners, "start", start)
     executor.launch(p)
-    assert launch.call_args.args[0].mounts[0].path == str(path)
-
+    assert start.call_args.args[0].spec.mounts[0].path == str(path)
 
 @pytest.mark.parametrize("text", [
     APPS,
     "# machine config\napps:\n- name: only\n  kind: app\n  image: a:1\n# trailing note\n",
     "# machine config\napps: []\n",
 ])
+
 def test_append_entry_keeps_every_other_line(tmp_path, text):
     p=tmp_path/"apps.yaml";p.write_text(text)
     node.append_entry(p,"apps",{"name":"new","kind":"app","namespace":"zkm","disabled":True,"image":"web:1"})
@@ -727,13 +780,13 @@ def test_append_entry_keeps_every_other_line(tmp_path, text):
         if line.startswith("#"):
             assert line in p.read_text()
 
-
 @pytest.mark.parametrize("text", [
     'log_dir: /logs\napps:\n- name: web\n  kind: app\nscheduler_admin: https://fleet:8905\n',
     'apps:\n- {"name": "web", "kind": "app"}\nscheduler_admin: https://fleet:8905\n',
     'apps:\n  - {"name": "web", "kind": "app"}  # placed by the scheduler\n# admin\nscheduler_admin: https://fleet:8905\n',
     'scheduler_admin: https://fleet:8905\napps:\n- {"name": "web", "kind": "app"}',
 ])
+
 def test_appended_entries_stay_in_the_list_before_the_keys_after_it(tmp_path, text):
     p=tmp_path/"apps.yaml";p.write_text(text)
     for name in ("first","second"):
@@ -745,7 +798,6 @@ def test_appended_entries_stay_in_the_list_before_the_keys_after_it(tmp_path, te
     for line in text.splitlines():
         assert line in p.read_text()
 
-
 def test_create_adds_a_disabled_app_and_refuses_a_taken_name(executor):
     entry={"name":"web","kind":"app","runtime":DOCKER,"namespace":"a"*32,"disabled":True,"image":"web:1","port_base":50100,"gpus":1}
     assert app_message(executor,"create-1",{"create":entry},app="web",ns="a"*32)==({"created":["web"]},None)
@@ -753,24 +805,21 @@ def test_create_adds_a_disabled_app_and_refuses_a_taken_name(executor):
     result,error=app_message(executor,"create-2",{"create":entry},app="web",ns="a"*32)
     assert error and "already configured" in str(error)
 
-
 def test_a_report_carries_a_create_done_only_with_its_entry(executor,monkeypatch):
     """A create that finishes while a report is read is reported with its entry, in the next one."""
-    monkeypatch.setattr(node.ray,"cluster_resources",lambda:{"GPU":8,"CPU":48})
-    monkeypatch.setattr(node.ray,"available_resources",lambda:{"GPU":8,"CPU":48})
     entry={"name":"web","kind":"app","runtime":DOCKER,"namespace":"a"*32,"disabled":True,"image":"web:1","port_base":50100}
+    names=executor.supervisor.names
     def running():
         # The create runs after this report read the configuration.
         if not (executor.journal/"create-1.json").exists():
             app_message(executor,"create-1",{"create":entry},app="web",ns="a"*32)
-        return {}
-    monkeypatch.setattr(reconcile,"running",running)
+        return names()
+    monkeypatch.setattr(executor.supervisor,"names",running)
     for report in [executor.report(),executor.report()]:
         done=[r["id"] for r in report["results"]]
         if "create-1" in done:
             assert "web" in [a["name"] for a in report["apps"]], report
     assert "create-1" in done
-
 
 def test_create_adds_a_prover_and_refuses_an_invalid_entry(executor):
     entry=packaged(name="proofs",namespace="a"*32,disabled=True,elf_id="b"*64)
@@ -778,3 +827,269 @@ def test_create_adds_a_prover_and_refuses_an_invalid_entry(executor):
     before=executor.apps_file.read_text()
     result,error=app_message(executor,"create-2",{"create":{**entry,"name":"other","elf_id":""}},app="other",ns="a"*32)
     assert error and "elf_id" in str(error) and executor.apps_file.read_text()==before
+
+
+# ── a restarted bridge ───────────────────────────────────────────────────────
+
+def test_a_restarted_bridge_adopts_its_replicas_with_the_gpus_they_hold(executor):
+    app=enable(executor)
+    executor.set_app({"app":app,"disabled":False},"start")
+    before={c.holder:c.gpus for c in executor.ledger.claims()}
+    restarted=new_executor(executor.apps_file.parent)
+    assert not restarted.supervisor.names()
+    restarted.adopt()
+    assert restarted.supervisor.names()=={"proof-0","proof-1"}
+    assert {c.holder:c.gpus for c in restarted.ledger.claims()}==before
+    for name in ("proof-0","proof-1"):
+        assert restarted.supervisor.running(name).spec.gpus==before[f"app:{name}"]
+    # The replayed start finds them supervised and binds nothing new.
+    assert restarted.set_app({"app":app,"disabled":False},"start-again")["ready"]
+    assert restarted.runtimes.read("proof-0").execution.lease_id=="start"
+
+
+def test_a_record_from_before_the_ledger_is_adopted_from_apps_yaml(executor,monkeypatch):
+    enable(executor,replicas=1)
+    executor.runtimes.bind(specs(executor)["proof-0"],"old")
+    record=executor.runtimes.read("proof-0")
+    record.replica,record.request=None,None
+    executor.runtimes.write("proof-0",record)
+    monkeypatch.setattr(shim,"container_gpus",lambda runtime_id:["3"])
+    restarted=new_executor(executor.apps_file.parent)
+    restarted.adopt()
+    assert restarted.ledger.get("app:proof-0").gpus==["3"]
+    assert restarted.supervisor.running("proof-0").spec.gpus==["3"]
+    assert [c["operation"] for c in executor.invoked]==["inspect"]
+
+
+def test_a_record_apps_yaml_no_longer_describes_waits_for_cleanup(executor):
+    enable(executor,replicas=1)
+    executor.runtimes.bind(specs(executor)["proof-0"],"old")
+    record=executor.runtimes.read("proof-0")
+    record.replica,record.request=None,None
+    executor.runtimes.write("proof-0",record)
+    enable(executor,replicas=1,image="packaged:2")
+    restarted=new_executor(executor.apps_file.parent)
+    restarted.adopt()
+    assert not restarted.supervisor.names() and not list(restarted.ledger.claims())
+
+
+def test_adoption_releases_the_claims_nothing_holds(executor):
+    app=enable(executor,replicas=1)
+    executor.set_app({"app":app,"disabled":False},"start")
+    for holder in ("app:gone-0","member:agents@x","job:no-such-job","disk:agents@nobody","something:else"):
+        executor.ledger.adopt(Claim(holder=holder,cpus=1))
+    restarted=new_executor(executor.apps_file.parent)
+    restarted.adopt()
+    assert [c.holder for c in restarted.ledger.claims()]==["app:proof-0"]
+
+
+def test_a_restarted_bridge_adopts_a_job_in_flight(executor,monkeypatch):
+    directory=executor.jobs_dir/"job-live"
+    (directory/"out").mkdir(parents=True)
+    JobSpec(id="job-live",batch="training",policy=Batch(image="training:latest"),command=["true"],gpus=1,cpus=1,
+            out=str(directory/"out")).write(str(directory/"spec.json"))
+    JobStatus(id="job-live",state=JobState.RUNNING,submitted_at=1,gpus_requested=1,cpus=1,gpus=["5"]).write(str(directory/"status.json"))
+    start=Mock();monkeypatch.setattr(jobs.runners,"start",start)
+    monkeypatch.setattr(jobs,"_going",lambda _:True)
+    restarted=new_executor(executor.apps_file.parent)
+    restarted.adopt()
+    runner=start.call_args.args[0]
+    assert (runner.spec.id,runner.gpus,runner.adopting)==("job-live",["5"],True)
+    assert restarted.ledger.get(jobs.holder("job-live")).gpus==["5"]
+
+
+# ── members ──────────────────────────────────────────────────────────────────
+
+from fleet_bridge import members as members_module  # noqa: E402
+from fleet_bridge.ledger import disk_image_bytes  # noqa: E402
+
+SMALL = {"cpus": 0, "cpu_limit": 1, "memory_limit_gb": 1, "disk_gb": 1}
+
+
+def member_app(**fields):
+    return {"name": "agents", "kind": "app", "runtime": dict(DOCKER), "namespace": "c" * 32, "app": "agents",
+            "image": "agent:1", "gpus": 0, "port_base": 0, "container_port": 8080, "user": "1000:1000",
+            "members": {"max": 2, "disk_target": "/home/agent", "shapes": {"small": SMALL}}, **fields}
+
+
+@pytest.fixture
+def agents(executor):
+    configure(executor, member_app())
+    return executor
+
+
+def member_params(executor, desired="running", key="m1", env=None, shape=None, env_once=None, app="agents"):
+    entry = next(e for e in yaml.safe_load(executor.apps_file.read_text())["apps"] if e["name"] == app)
+    template = members_module.template_of(entry)
+    return {"member": {"app": app, "key": key}, "revision": members_module.revision_of(template), "template": template,
+            "env": env or {}, "labels": {}, "extensions": {}, "shape": shape or SMALL, "desired": desired,
+            **({"env_once": env_once} if env_once else {})}
+
+
+def set_member(executor, ident, *args, **kwargs):
+    executor.execute({"id": ident, "operation": 8, "parameters": member_params(executor, *args, **kwargs)})
+    done = node.read_json(executor.journal / f"{ident}.json")
+    return done["result"], done["error"]
+
+
+def step(executor, name):
+    replica = executor.supervisor.running(name)
+    executor.supervisor._record(name, replica, replica.step())
+
+
+def test_a_member_start_claims_its_disk_and_run_and_binds_a_generation(agents):
+    assert set_member(agents, "s1", env={"A": "1"}) == ({"member": "m1", "state": "starting", "generation": 1}, None)
+    disk, run = agents.ledger.get("disk:agents@m1"), agents.ledger.get("member:agents@m1")
+    assert disk.disk_bytes == disk_image_bytes(1) and (disk.cpus, disk.memory_bytes) == (0, 0)
+    assert (run.cpus, run.memory_bytes, run.disk_bytes) == (0, GIB, 0)
+    assert agents.supervisor.names() == {"agents@m1"}
+    record = agents.runtimes.read("agents@m1")
+    assert (record.execution.workload, record.execution.allocation_id, record.execution.generation) == ("agents", "m1", 1)
+    options = record.request["driver_options"]
+    assert options["disks"] == [{"name": "home", "target": "/home/agent", "bytes": disk_image_bytes(1)}]
+    assert options["network"] == "isolated" and options["isolation"]["read_only_root"]
+    assert record.request["environment"]["A"] == "1" and record.request["environment"]["HOME"] == "/home/agent"
+    member = agents.members.read("agents", "m1")
+    assert (member.desired, member.state, member.generation, member.env) == ("running", "starting", 1, {"A": "1"})
+
+
+def test_a_member_started_again_unchanged_is_left_as_it_is(agents):
+    set_member(agents, "s1")
+    assert set_member(agents, "s2") == ({"member": "m1", "state": "starting", "generation": 1}, None)
+    assert agents.runtimes.read("agents@m1").execution.lease_id == "s1" and not agents.invoked
+
+
+def test_a_changed_member_runs_a_new_generation_on_the_same_disk(agents):
+    set_member(agents, "s1")
+    result, error = set_member(agents, "s2", env={"A": "2"})
+    assert error is None and result["generation"] == 2
+    assert [c["operation"] for c in agents.invoked] == ["delete"]
+    assert sorted(c.holder for c in agents.ledger.claims()) == ["disk:agents@m1", "member:agents@m1"]
+    assert agents.runtimes.read("agents@m1").request["environment"]["A"] == "2"
+
+
+def test_a_stopped_member_keeps_its_disk_only(agents):
+    set_member(agents, "s1")
+    assert set_member(agents, "s2", "stopped") == ({"member": "m1", "state": "stopped", "generation": 1}, None)
+    assert not agents.supervisor.names() and agents.runtimes.read("agents@m1").cleaned
+    assert [c.holder for c in agents.ledger.claims()] == ["disk:agents@m1"]
+    assert agents.members.read("agents", "m1").desired == "stopped"
+    # Started again, it runs the next generation.
+    assert set_member(agents, "s3")[0]["generation"] == 2
+
+
+def test_a_deleted_member_loses_its_disk_records_and_claims(agents, tmp_path):
+    set_member(agents, "s1")
+    log_dir = agents.config().cluster.log_dir
+    os.makedirs(log_dir, exist_ok=True)
+    for name in ("agents@m1.node.log", "agents@m1.node.log.1", "agents@m10.node.log"):
+        open(os.path.join(log_dir, name), "w").close()
+    assert set_member(agents, "d1", "deleted") == ({"member": "m1", "deleted": True}, None)
+    operations = [c["operation"] for c in agents.invoked]
+    assert operations == ["delete", "delete_disks"]
+    assert agents.invoked[1]["execution"] == agents.runtimes.read("agents@m1").execution
+    assert not list(agents.ledger.claims()) and agents.members.read("agents", "m1") is None
+    assert sorted(os.listdir(log_dir)) == ["agents@m10.node.log"]
+    assert not list(agents.members.revisions.glob("*.json"))
+    # The report carries its deletion for a while; deleting it again does nothing.
+    assert [r["state"] for r in agents.report()["members"]] == ["deleted"]
+    assert set_member(agents, "d2", "deleted") == ({"member": "m1", "deleted": True}, None)
+    # Made again, it goes on counting generations.
+    assert set_member(agents, "s2")[0]["generation"] == 2
+
+
+def test_env_once_goes_into_one_generation_and_only_its_names_are_kept(agents):
+    assert "env_once goes with a start only" in set_member(agents, "x1", "stopped", env_once={"TOKEN": "t"})[1]
+    set_member(agents, "s1", env_once={"TOKEN": "secret-1"})
+    member = agents.members.read("agents", "m1")
+    assert member.env_once_keys == ["TOKEN"] and "secret-1" not in str(member.dump())
+    assert agents.runtimes.read("agents@m1").request["environment"]["TOKEN"] == "secret-1"
+    # Each start with it is a generation of its own.
+    assert set_member(agents, "s2", env_once={"TOKEN": "secret-2"})[0]["generation"] == 2
+
+
+def test_a_member_command_carried_out_before_a_restart_is_not_repeated(agents):
+    params = member_params(agents, env_once={"TOKEN": "t"})
+    first = agents.set_member(params, "s1")
+    assert agents.set_member(params, "s1") == first
+    assert agents.runtimes.read("agents@m1").execution.generation == 1 and not agents.invoked
+
+
+def test_an_app_holds_at_most_its_members(agents):
+    set_member(agents, "s1", key="m1")
+    set_member(agents, "s2", key="m2", desired="stopped")
+    result, error = set_member(agents, "s3", key="m3")
+    assert "most members (2)" in error and agents.members.read("agents", "m3") is None
+
+
+def test_a_members_disk_does_not_shrink(agents):
+    set_member(agents, "s1", shape={**SMALL, "disk_gb": 2})
+    result, error = set_member(agents, "s2", shape=SMALL)
+    assert "does not shrink" in error
+    assert agents.ledger.get("disk:agents@m1").disk_bytes == disk_image_bytes(2)
+    # It grows in place.
+    assert set_member(agents, "s3", shape={**SMALL, "disk_gb": 3})[1] is None
+    assert agents.ledger.get("disk:agents@m1").disk_bytes == disk_image_bytes(3)
+
+
+def test_a_member_the_node_has_no_room_for_claims_no_run(agents):
+    result, error = set_member(agents, "s1", shape={**SMALL, "memory_limit_gb": 65})
+    assert "no room" in error and "memory" in error
+    assert agents.ledger.get("member:agents@m1") is None and not agents.supervisor.names()
+
+
+def test_only_a_member_mode_app_has_members(executor):
+    result, error = set_member(executor, "s1", app="proof")
+    assert "not a member-mode app" in error
+
+
+def test_disabling_a_member_mode_app_stops_its_members(agents):
+    set_member(agents, "s1", key="m1")
+    set_member(agents, "s2", key="m2")
+    entry = yaml.safe_load(agents.apps_file.read_text())["apps"][0]
+    assert agents.set_app({"app": entry, "disabled": True})["cleaned"]
+    assert not agents.supervisor.names()
+    assert sorted(c.holder for c in agents.ledger.claims()) == ["disk:agents@m1", "disk:agents@m2"]
+    assert {m.desired for m in agents.members.all()} == {"stopped"}
+
+
+def test_removing_a_member_mode_app_stops_its_members_and_deleting_it_removes_them(agents):
+    set_member(agents, "s1")
+    assert app_message(agents, "remove-1", {"remove": True}, app="agents", ns="c" * 32) == ({"removed": ["agents"]}, None)
+    assert not agents.supervisor.names() and [c.holder for c in agents.ledger.claims()] == ["disk:agents@m1"]
+    assert agents.members.read("agents", "m1").state == "stopped"
+    configure(agents, member_app())
+    result, error = app_message(agents, "remove-2", {"remove": True, "delete": {}}, app="agents", ns="c" * 32)
+    assert error is None and result["removed"] == ["agents"]
+    assert "delete_disks" in [c["operation"] for c in agents.invoked]
+    assert not list(agents.ledger.claims()) and not list(agents.members.all())
+
+
+def test_reports_carry_member_rows_and_list_every_member_now_and_then(agents, monkeypatch):
+    set_member(agents, "s1")
+    first = agents.report()
+    assert first["members_full"] and [(r["key"], r["state"]) for r in first["members"]] == [("m1", "starting")]
+    step(agents, "agents@m1")
+    second = agents.report()
+    assert not second["members_full"] and [(r["key"], r["state"]) for r in second["members"]] == [("m1", "running")]
+    # A ready member's execution is a runtime instance of its app's entry.
+    [instance] = second["runtime_instances"]
+    assert instance["entry_name"] == "agents" and instance["execution"]["allocation_id"] == "m1"
+    # Unchanged for the window, its row goes; the next full listing carries it again.
+    member = agents.members.read("agents", "m1")
+    member.updated_at -= members_module.CHANGED_WINDOW_S + 1
+    agents.members.write(member)
+    assert agents.report()["members"] == []
+    agents.members_listed -= members_module.FULL_LISTING_S
+    third = agents.report()
+    assert third["members_full"] and [r["key"] for r in third["members"]] == ["m1"]
+
+
+def test_a_restarted_bridge_adopts_its_running_members(agents):
+    set_member(agents, "s1")
+    set_member(agents, "s2", key="m2")
+    set_member(agents, "s3", key="m2", desired="stopped")
+    restarted = new_executor(agents.apps_file.parent)
+    restarted.adopt()
+    assert restarted.supervisor.names() == {"agents@m1"}
+    assert sorted(c.holder for c in restarted.ledger.claims()) == ["disk:agents@m1", "disk:agents@m2", "member:agents@m1"]

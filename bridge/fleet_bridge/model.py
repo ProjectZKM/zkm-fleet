@@ -517,8 +517,28 @@ class ControlPlaneConfig(Record):
     shim_openshell: ShimOpenShellConfig | None = None
     shim_machine_labels: dict[str, str] = field(default_factory=dict)
     shim_tee: ShimTeeConfig | None = None
+    # trusted-shim-disk, installed root-owned and allowed through sudo: members' disks need it.
+    shim_disk_helper: str | None = None
+    # The node ledger's capacity. CPUs and GPU ids default to the machine's own.
+    node_cpus: float | None = None
+    node_gpus: list[str] | None = None
+    # Memory the node's own processes keep; the rest is the ledger's.
+    reserved_memory_gb: float = 4
+    # What members' disks may take of the node's disk, in GiB; none without it.
+    disk_budget_gb: float = 0
+    # A member counts its memory_gb, its request, instead of its memory_limit_gb.
+    memory_overcommit: bool = False
 
     def __post_init__(self) -> None:
+        if self.node_cpus is not None and not 0 < self.node_cpus <= MAX_CPUS:
+            raise ModelError(f"node_cpus must be positive and at most {MAX_CPUS}")
+        if self.node_gpus is not None and (len(set(self.node_gpus)) != len(self.node_gpus)
+                or not all(re.fullmatch(r"[0-9]{1,3}", g) for g in self.node_gpus)):
+            raise ModelError("node_gpus lists distinct GPU indexes")
+        if self.shim_disk_helper is not None and not (os.path.isabs(self.shim_disk_helper) and self.shim_daemon):
+            raise ModelError("shim_disk_helper is an absolute path, for the persistent shim daemon")
+        if self.reserved_memory_gb < 0 or self.disk_budget_gb < 0:
+            raise ModelError("reserved_memory_gb and disk_budget_gb are not negative")
         if (self.shim_machine_labels or self.shim_tee) and not self.shim_daemon:
             raise ModelError("machine labels require the persistent shim daemon")
         if self.shim_openshell is not None and not self.shim_daemon:
@@ -653,6 +673,78 @@ MIN_CPU_LIMIT = 0.01
 MAX_CPUS = 2**32 / 1000
 # The smallest hard memory limit shim accepts.
 MIN_MEMORY_LIMIT_BYTES = 6 * 1024**2
+# A path in a container: absolute and normal, without the separators of Docker's mount syntax.
+CONTAINER_PATH = re.compile(r"(/[A-Za-z0-9_.@+-]+)+")
+
+
+def container_path(path: str) -> bool:
+    return bool(CONTAINER_PATH.fullmatch(path)) and not any(p in (".", "..") for p in path.split("/")) and len(path) <= 1024
+
+
+@dataclass(kw_only=True)
+class Isolation(Record):
+    """The shim's `isolation` launch option, for code the node's operator does not control:
+    every capability dropped but `capabilities` (from Docker's default set), no new
+    privileges, at most `pids` processes, and optionally a read-only root that writes only
+    to its tmpfs mounts (`tmpfs_mb`, MiB by path, counted against the memory limit)."""
+
+    read_only_root: bool = False
+    tmpfs_mb: dict[str, int] = field(default_factory=dict)
+    capabilities: list[str] = field(default_factory=list)
+    pids: int = 1024
+
+    def __post_init__(self) -> None:
+        if (not 16 <= self.pids <= 2**20 or len(self.tmpfs_mb) > 16
+                or any(not container_path(t) or not 1 <= mb <= 2**20 for t, mb in self.tmpfs_mb.items())
+                or len(set(self.capabilities)) != len(self.capabilities)
+                or any(not re.fullmatch(r"[A-Z_]{2,32}", c) for c in self.capabilities)):
+            raise ModelError("isolation: pids 16..1048576, tmpfs_mb container paths of 1 MiB..1 TiB, capabilities by name")
+
+    def to_shim(self) -> dict[str, Any]:
+        return {"read_only_root": self.read_only_root, "tmpfs": {t: mb * 2**20 for t, mb in self.tmpfs_mb.items()},
+                "capabilities": sorted(self.capabilities), "pids": self.pids}
+
+
+# What a member gets unless its app's entry sets `isolation`.
+MEMBER_ISOLATION = Isolation(read_only_root=True, tmpfs_mb={"/tmp": 64})
+
+
+@dataclass(kw_only=True)
+class MemberShape(Record):
+    """What one member of a member-mode app reserves and may use."""
+
+    cpus: float = 0
+    cpu_limit: float | None = None
+    memory_gb: float | None = None
+    memory_limit_gb: float
+    # The space its disk gives it, in GiB; the image holds the filesystem's overhead too.
+    disk_gb: float
+
+    def __post_init__(self) -> None:
+        if (not 0 <= self.cpus <= MAX_CPUS or self.cpu_limit is not None and not MIN_CPU_LIMIT <= self.cpu_limit <= MAX_CPUS
+                or self.cpus == 0 and self.cpu_limit is None
+                or not MIN_MEMORY_LIMIT_BYTES <= self.memory_limit_gb * 2**30 < 2**63
+                or self.memory_gb is not None and not 0 < self.memory_gb <= self.memory_limit_gb
+                or not 0 < self.disk_gb <= 16 * 1024):
+            raise ModelError("a member shape sets memory_limit_gb and disk_gb (at most 16 TiB), memory_gb no more "
+                             "than its limit, and cpu_limit when it reserves no cpus")
+
+
+@dataclass(kw_only=True)
+class MemberMode(Record):
+    """An app run as keyed members, each with its own environment, shape, disk and
+    lifecycle, instead of as replicas."""
+
+    max: int
+    # Where each member's disk is mounted; HOME and TMPDIR point there.
+    disk_target: str
+    shapes: dict[str, MemberShape]
+
+    def __post_init__(self) -> None:
+        if not 1 <= self.max <= 100_000 or not self.shapes or not container_path(self.disk_target):
+            raise ModelError("members: max 1..100000, at least one shape, and disk_target a container path")
+        if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", name) for name in self.shapes):
+            raise ModelError("members: a shape's name is lowercase letters, digits and -")
 
 
 @dataclass(kw_only=True)
@@ -669,8 +761,12 @@ class AppSpec(Record):
     service_protocol: ServiceProtocol = ServiceProtocol.HTTP1
     ingress: dict[str, HttpIngress] = field(default_factory=dict)
     container_port: int | None = None
-    # A prover's own: `host` puts it on the host's network, listening on container_port itself.
+    # A prover's own `host` puts it on the host's network, listening on container_port itself.
+    # An app's `isolated` puts it on the shim's network, where containers can't reach each other.
     network: str | None = None
+    isolation: Isolation | None = None
+    # Member mode: keyed members instead of replicas.
+    members: MemberMode | None = None
     entrypoint: str | None = None
     namespace: str = "00000000000000000000000000000000"
     tag: str | None = None
@@ -685,7 +781,7 @@ class AppSpec(Record):
     # GPU prover, optional for a CPU one.
     elf_id: str = ""
     proof_storage_root: str | None = None
-    # What Ray reserves for each replica.
+    # What the node ledger reserves for each replica.
     gpus: float = 1
     cpus: float = 1
     memory_gb: float | None = None
@@ -787,8 +883,19 @@ class AppSpec(Record):
                 raise ModelError("packaged SDK workers expose only a private HTTP health port")
             if self.network not in (None, "host") or self.network and (self.port_base or self.replicas != 1):
                 raise ModelError("a prover's network is host: one replica, with port_base 0, listening on container_port itself")
-        elif self.network is not None:
-            raise ModelError("network is a setting of a prover on shim Docker")
+        elif self.network not in (None, "isolated") or self.network and self.runtime.driver != "docker":
+            raise ModelError("network is a prover's host network, or an app's isolated one on shim Docker")
+        if self.isolation is not None and (self.runtime.driver != "docker" or self.native_access):
+            raise ModelError("isolation applies to shim Docker")
+        if self.members is not None:
+            if (self.kind is not AppRuntime.APP or self.runtime.driver != "docker" or self.native_access or self.gpus
+                    or self.replicas not in (0, 1) or not re.fullmatch(r"[0-9]{1,10}:[0-9]{1,10}", self.user or "")
+                    or self.port_base != 0 or self.container_port is None or self.extensions):
+                raise ModelError(f"{self.name}: members run on shim Docker as kind: app, without GPUs, replicas or "
+                                 "extensions, with a numeric user uid:gid that owns their disks, and port_base 0 "
+                                 "with the container_port they listen on")
+            # A member-mode app runs no replicas.
+            self.replicas = 0
         if type(self.priority) is not int or not -(2**31) <= self.priority < 2**31:
             raise ModelError("priority must be a signed 32-bit integer")
         self.app = self.app or self.name
@@ -887,43 +994,33 @@ class AppReplicaSpec(Record):
     app: AppSpec
     cluster: ControlPlaneConfig
     config: dict[str, Any] = field(default_factory=dict)
-    # Pinned machine allocation, supplied before entering Ray.
+    # Pinned machine allocation, supplied by the bind.
     execution: RuntimeIdentity | None = None
     # How the shim launch request for `execution` is formed (shim.LAUNCH_REVISION),
-    # supplied with it; specs pickled for a running actor carry none and mean 1.
+    # supplied with it; a record without one means 1.
     launch_revision: int = 1
+    # The GPU ids the node ledger holds for it.
+    gpus: list[str] = field(default_factory=list)
+    # A member's key: its execution's allocation id. A replica's is its name.
+    member: str | None = None
+    # A member's disk, in bytes of its image.
+    disk_bytes: int | None = None
 
     @property
     def kind(self) -> AppRuntime:
         return self.app.kind
+
+    @property
+    def allocation_id(self) -> str:
+        return self.member or self.name
 
     def node_log_path(self) -> str:
         return os.path.join(self.cluster.log_dir, f"{self.name}.node.log")
 
 
 @dataclass(kw_only=True)
-class ResourceRequest(Record):
-    """One machine's share of a placement group, in Ray's resource names."""
-
-    cpu: float
-    gpu: float = 0
-    memory: float | None = None
-    pin: str | None = None  # a `node:<ip>` resource that fixes the machine
-
-    def to_ray(self) -> dict[str, float]:
-        out: dict[str, float] = {"CPU": self.cpu}
-        if self.gpu:
-            out["GPU"] = self.gpu
-        if self.memory:
-            out["memory"] = self.memory
-        if self.pin:
-            out[self.pin] = 0.001
-        return out
-
-
-@dataclass(kw_only=True)
 class ReplicaHealth(Record):
-    """What an actor answers to `health()`."""
+    """A replica's last probe."""
 
     name: str
     executor: ExecutorKind = ExecutorKind.SHIM
@@ -941,8 +1038,14 @@ class ReplicaHealth(Record):
     native_observation_base64: str | None = None
     # A permanent launch refusal: the shim rejected this launch as a bad request
     # (an invalid contract), so retrying it cannot help. `fatal` carries the shim's
-    # reason; the actor stays alive reporting it instead of crash-restarting.
+    # reason; the replica stays registered reporting it and is never launched again.
     fatal: str | None = None
+    # Why its last launch or probe failed; the supervisor tries again.
+    error: str | None = None
+    # How its container last exited, as the shim reports it.
+    exit: dict[str, Any] | None = None
+    # When it was probed, in Unix seconds.
+    probed_at: float | None = None
 
     @property
     def is_ready(self) -> bool:

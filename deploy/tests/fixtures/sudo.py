@@ -30,7 +30,7 @@ if sys.argv[1:3] in (["systemctl", "enable"], ["systemctl", "disable"]):
     names = {a for a in sys.argv[3:] if not a.startswith("-")}
     units = units | names if sys.argv[2] == "enable" else units - names
     enabled.write_text("\n".join(sorted(units)))
-# Started Ray/shim units persist too; PREACTIVE names units already running before the install.
+# Started shim units persist too; PREACTIVE names units already running before the install.
 active_file = root / "active"
 active = set(active_file.read_text().split()) if active_file.exists() else set(os.getenv("PREACTIVE", "").split())
 if sys.argv[1:3] in (["systemctl", "start"], ["systemctl", "stop"]):

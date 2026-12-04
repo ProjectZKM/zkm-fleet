@@ -37,17 +37,6 @@ def test_compose_uses_the_release_file_alone(tmp_path):
     assert calls == [f"compose --env-file {prefix}/compose.env -p zkm-fleet -f {prefix}/deploy/docker-compose.yml ps"]
 
 
-def test_ray_watch_retries_a_failed_pass_without_exiting(tmp_path):
-    calls=tmp_path/'calls'; home=tmp_path/'node'; commands=tmp_path/'bin'
-    executable(home/'deploy/fleet-watchdog.sh', f'echo pass >> {calls}\n[ "$(wc -l < {calls})" -gt 1 ]\n')
-    executable(commands/'sleep', f'if [ "$(wc -l < {calls})" -ge 2 ]; then kill -TERM "$PPID"; fi\n')
-    env=tmp_path/'watchdog.env';env.write_text(f'FLEET_HOME={home}\n')
-    result=subprocess.run(['bash',str(ROOT/'deploy/ray-watch.sh')],
-        env={**os.environ,'PATH':str(commands)+':'+os.environ['PATH'],'FLEET_ENV':str(env)},capture_output=True,text=True,timeout=10)
-    assert calls.read_text().splitlines() == ['pass','pass']
-    assert 'retaining Ray and retrying' in result.stderr
-
-
 def test_compose_applies_the_site_override_after_the_release_file(tmp_path):
     override = tmp_path / "fleet/deploy/docker-compose.override.yml"
     override.parent.mkdir(parents=True)
@@ -143,9 +132,8 @@ def node_fixture(tmp_path):
     (prefix / "etc/apps.yaml").write_text("apps: []\n")
     executable(prefix / "bin/fleet-node", "echo old-node\n")
     executable(prefix / "venv/bin/python", "exit 0\n")
-    for name, body in [("node-start.sh", "old node-start"), ("ray-start.sh", "old ray-start"),
-                       ("fleet-watchdog.sh", "old watchdog"), ("shim-start.sh", "old shim"),
-                       ("ray-watch.sh", "old ray watch"), ("install-node-services.sh", "old install")]:
+    for name, body in [("node-start.sh", "old node-start"), ("fleet-watchdog.sh", "old watchdog"),
+                       ("shim-start.sh", "old shim"), ("install-node-services.sh", "old install")]:
         (prefix / "deploy" / name).write_text(body + "\n")
     commands = tmp_path / "bin"
     executable(commands / "sudo", "exec \"$@\"\n")
@@ -165,54 +153,77 @@ def test_node_upgrade_replaces_the_launch_scripts_and_rollback_restores_them(tmp
     (prefix / "bridge/fleet_bridge/dropped.py").write_text("")
     newscripts = tmp_path / "scripts"
     newscripts.mkdir()
-    for name in ["node-start.sh", "ray-start.sh", "fleet-watchdog.sh", "shim-start.sh", "ray-watch.sh", "install-node-services.sh"]:
+    for name in ["node-start.sh", "fleet-watchdog.sh", "shim-start.sh", "install-node-services.sh"]:
         (newscripts / name).write_text(f"new {name}\n")
     environment = {**os.environ, "PATH": f"{commands}:{os.environ['PATH']}", "FLEET_PREFIX": str(prefix),
                    "FLEET_CTL_ENV": str(tmp_path / "none.env"), "FLEET_CTL_ON_NODE": "1", "FLEET_NODE_SSH": ""}
     args = ["bash", str(ROOT / "deploy/fleet-ctl.sh"), "node", "upgrade", str(newbin), str(newbridge), "", str(newscripts)]
     result = subprocess.run(args, env=environment, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    assert (prefix / "deploy/ray-start.sh").read_text() == "new ray-start.sh\n"
-    for name in ["shim-start.sh", "ray-watch.sh", "install-node-services.sh"]:
+    for name in ["node-start.sh", "fleet-watchdog.sh", "shim-start.sh", "install-node-services.sh"]:
         assert (prefix / "deploy" / name).read_text() == f"new {name}\n"
     assert (prefix / "bin/fleet-node").read_text() == "#!/bin/bash\necho new-node\n"
     installed = lambda: sorted(p.name for p in (prefix / "bridge/fleet_bridge").glob("*.py"))
     assert "added.py" in installed() and "dropped.py" not in installed(), "the bridge is the release's, whole"
     backup = next((prefix / "backup").glob("node-*"))
-    assert (backup / "scripts/ray-start.sh").read_text() == "old ray-start\n"
+    assert (backup / "scripts/node-start.sh").read_text() == "old node-start\n"
     result = subprocess.run(["bash", str(ROOT / "deploy/fleet-ctl.sh"), "node", "rollback"],
                             env=environment, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    assert (prefix / "deploy/ray-start.sh").read_text() == "old ray-start\n"
+    assert (prefix / "deploy/node-start.sh").read_text() == "old node-start\n"
     assert (prefix / "deploy/fleet-watchdog.sh").read_text() == "old watchdog\n"
     assert (prefix / "deploy/shim-start.sh").read_text() == "old shim\n"
-    assert (prefix / "deploy/ray-watch.sh").read_text() == "old ray watch\n"
     assert (prefix / "deploy/install-node-services.sh").read_text() == "old install\n"
     assert (prefix / "bin/fleet-node").read_text() == "#!/bin/bash\necho old-node\n"
     assert "dropped.py" in installed() and "added.py" not in installed(), "and the backup's after a rollback"
 
 
-def test_watchdog_repairs_a_dead_ray_link(tmp_path):
-    home = tmp_path / "home"
-    work = home / "work"
-    (work / "ray").mkdir(parents=True)
-    (work / "logs").mkdir()
-    (home / "deploy").mkdir()
-    executable(home / "deploy/ray-start.sh", f"echo started >> {tmp_path / 'ray.log'}\n")
-    (home / "etc").mkdir()
-    (home / "etc/watchdog.env").write_text(
-        f"FLEET_HOME={home}\nFLEET_LOG={work / 'logs'}\nFLEET_WORKDIR={work}\nFLEET_NODE_SUPERVISED=1\n")
-    link = tmp_path / "zkf-ray-link"
-    link.symlink_to(tmp_path / "gone")  # a dead target, as after a cleaned-up temp workspace
-    environment = {**os.environ, "FLEET_ENV": str(home / "etc/watchdog.env"), "FLEET_RAY_LINK": str(link)}
-    result = subprocess.run(["bash", str(ROOT / "deploy/fleet-watchdog.sh")],
-                            env=environment, capture_output=True, text=True, timeout=30)
+def test_node_upgrade_retires_a_local_ray_and_rollback_brings_it_back(tmp_path):
+    prefix, commands = node_fixture(tmp_path)
+    calls, unit = tmp_path / "calls", tmp_path / "ray.service"
+    unit.write_text("[Unit]\nDescription=Fleet local Ray watchdog\n")
+    present = tmp_path / "ray-unit-present"
+    present.touch()
+    ray_unit = "/etc/systemd/system/zkm-fleet-ray.service"
+    # The Ray unit lives in a stand-in file; every other sudo command runs as itself.
+    executable(commands / "sudo", f'''case "$*" in
+  "test -e {ray_unit}") [ -e {present} ];;
+  "cp {ray_unit} "*) cp {unit} "$3";;
+  "rm -f {ray_unit}") rm -f {present};;
+  "install -m 644 "*" {ray_unit}") cp "$4" {unit}; touch {present};;
+  *) exec "$@";;
+esac
+''')
+    executable(commands / "systemctl", f'echo "systemctl $*" >> {calls}\ncase "$*" in *"--property=InvocationID"*) echo 0123456789abcdef0123456789abcdef;; esac\n')
+    executable(prefix / "venv/bin/ray", f'echo "ray $*" >> {calls}\n')
+    newbin, newbridge = tmp_path / "fleet-node", tmp_path / "bridge"
+    executable(newbin, "echo new-node\n")
+    (newbridge / "fleet_bridge").mkdir(parents=True)
+    environment = {**os.environ, "PATH": f"{commands}:{os.environ['PATH']}", "FLEET_PREFIX": str(prefix),
+                   "FLEET_CTL_ENV": str(tmp_path / "none.env"), "FLEET_CTL_ON_NODE": "1", "FLEET_NODE_SSH": ""}
+    ctl = ["bash", str(ROOT / "deploy/fleet-ctl.sh"), "node"]
+    result = subprocess.run([*ctl, "upgrade", str(newbin), str(newbridge)], env=environment, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
-    if link.resolve() != (work / "ray").resolve():
-        import pytest
-        pytest.skip("a live fleet watchdog on this machine held the lock; nothing ran")
-    assert link.is_symlink() and link.resolve() == (work / "ray").resolve()
-    assert (tmp_path / "ray.log").exists(), "the repaired link let the watchdog start Ray"
+    lines = [l for l in calls.read_text().splitlines() if "--property" not in l and "is-active" not in l]
+    # Ray goes, with its unit, after the agent stops and before the new one starts.
+    assert lines == ["systemctl stop zkm-fleet-node.service", "systemctl disable --now zkm-fleet-ray.service",
+                     "ray stop --force", "systemctl daemon-reload", "systemctl start zkm-fleet-node.service"], lines
+    assert not present.exists()
+    backup = next((prefix / "backup").glob("node-*"))
+    assert (backup / "zkm-fleet-ray.service").read_text() == unit.read_text()
+    calls.unlink()
+    result = subprocess.run([*ctl, "rollback"], env=environment, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    lines = [l for l in calls.read_text().splitlines() if "--property" not in l and "is-active" not in l]
+    assert lines == ["systemctl stop zkm-fleet-node.service", "systemctl daemon-reload",
+                     "systemctl enable --now zkm-fleet-ray.service", "systemctl start zkm-fleet-node.service"], lines
+    assert present.exists()
+    # Upgrading again finds no Ray only once it is gone: here it is back.
+    calls.unlink()
+    present.unlink()
+    result = subprocess.run([*ctl, "upgrade", str(newbin), str(newbridge)], env=environment, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert "ray" not in calls.read_text()
 
 
 def test_node_upgrade_and_rollback_do_not_restart_proof_endpoints(tmp_path):
@@ -326,8 +337,7 @@ def test_upgrade_refuses_apps_yaml_the_new_bridge_cannot_load(tmp_path, apps, br
 def release_scripts(tmp_path):
     scripts = tmp_path / "release/deploy"
     scripts.mkdir(parents=True)
-    for name in ("node-start.sh", "ray-start.sh", "fleet-watchdog.sh", "shim-start.sh", "ray-watch.sh",
-                 "install-node-services.sh"):
+    for name in ("node-start.sh", "fleet-watchdog.sh", "shim-start.sh", "install-node-services.sh"):
         (scripts / name).write_text((ROOT / "deploy" / name).read_text())
     return scripts
 
@@ -519,7 +529,7 @@ def test_a_dry_run_on_the_node_takes_the_files_it_never_shipped_for_local_files(
     assert f"+ install -m 755 {stage}/fleet-node {prefix}/bin/fleet-node.new" in result.stdout, result.stdout
     assert (f"+ rm -rf {prefix}/bridge/fleet_bridge\n+ cp -a {stage}/bridge/fleet_bridge {prefix}/bridge/"
             in result.stdout), result.stdout
-    assert "fleet-proof-app" not in result.stdout and "ray-start.sh" not in result.stdout, result.stdout
+    assert "fleet-proof-app" not in result.stdout and "node-start.sh" not in result.stdout, result.stdout
     assert (prefix / "bin/fleet-node").read_text() == "#!/bin/bash\necho old-node\n", "a dry run changes nothing"
 
 
@@ -531,7 +541,7 @@ def test_remote_upgrade_preserves_scripts_position_without_a_proof_app(tmp_path)
     (newbridge / "fleet_bridge").mkdir(parents=True)
     newscripts = tmp_path / "scripts"
     newscripts.mkdir()
-    for name in ("node-start.sh", "ray-start.sh", "fleet-watchdog.sh", "shim-start.sh", "ray-watch.sh", "install-node-services.sh"):
+    for name in ("node-start.sh", "fleet-watchdog.sh", "shim-start.sh", "install-node-services.sh"):
         (newscripts / name).write_text("#!/bin/bash\n")
     remote_command = tmp_path / "remote-command"
     executable(commands / "scp", "exit 0\n")

@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from fleet_bridge import jobs, node, shim
+from fleet_bridge.ledger import Capacity
 from fleet_bridge.model import Batch, ControlPlaneConfig, FailureCause, JobSpec, JobState, JobStatus, Mount, ModelError
 
 ON_SHIM = {"executor": "shim", "driver": "docker"}
@@ -60,7 +61,6 @@ class FakeShim:
 
 @pytest.fixture(autouse=True)
 def local(monkeypatch):
-    monkeypatch.setattr(jobs.ray, "get_gpu_ids", lambda: [3])
     monkeypatch.setattr(shim, "image_present", lambda image: True)
     monkeypatch.setattr(shim, "pull_image", lambda *a: pytest.fail("the image is here"))
 
@@ -86,7 +86,7 @@ def test_a_job_gets_its_command_environment_mounts_and_cards_and_ends_with_its_p
     fake = FakeShim(monkeypatch)
     fake.output = [b"epoch 1\n", b"epoch 2\n"]
     job, spec = queued(tmp_path)
-    rank = jobs._Rank(spec, job.path, cluster(tmp_path))
+    rank = jobs._Rank(spec, job.path, cluster(tmp_path), ["3"])
     assert rank.start(1) is None and rank.name == "trusted-shim-" + "a" * 64
     request = fake.runs[1]["request"]
     execution = request["execution"]
@@ -118,7 +118,7 @@ def test_an_attempt_reports_how_it_ended_and_the_next_one_is_a_new_run(tmp_path,
     fake = FakeShim(monkeypatch)
     monkeypatch.setattr(jobs, "_holders", lambda gpus: "none")
     job, spec = queued(tmp_path)
-    rank = jobs._Rank(spec, job.path, cluster(tmp_path))
+    rank = jobs._Rank(spec, job.path, cluster(tmp_path), ["3"])
     fake.exit, fake.output = exit_status, output
     assert rank.start(1) is None
     result = rank.wait()
@@ -132,7 +132,7 @@ def test_an_attempt_reports_how_it_ended_and_the_next_one_is_a_new_run(tmp_path,
 def test_a_missing_image_is_pulled_first_and_a_stopped_job_starts_nothing(tmp_path, monkeypatch):
     fake = FakeShim(monkeypatch)
     job, spec = queued(tmp_path)
-    rank = jobs._Rank(spec, job.path, cluster(tmp_path))
+    rank = jobs._Rank(spec, job.path, cluster(tmp_path), ["3"])
     pulls = []
     monkeypatch.setattr(shim, "image_present", lambda image: False)
     monkeypatch.setattr(shim, "pull_image", lambda name, image: pulls.append(image))
@@ -149,7 +149,7 @@ def test_a_missing_image_is_pulled_first_and_a_stopped_job_starts_nothing(tmp_pa
 def test_a_shim_that_refuses_the_launch_fails_the_attempt_and_leaves_nothing_behind(tmp_path, monkeypatch):
     fake = FakeShim(monkeypatch)
     job, spec = queued(tmp_path)
-    rank = jobs._Rank(spec, job.path, cluster(tmp_path))
+    rank = jobs._Rank(spec, job.path, cluster(tmp_path), ["3"])
     fake.down = True
     assert "shim daemon unavailable" in rank.start(1)
     run = shim.JobRun(job.path)
@@ -159,13 +159,13 @@ def test_a_shim_that_refuses_the_launch_fails_the_attempt_and_leaves_nothing_beh
     rank.kill()
     assert run.record().cleaned and run.gone()
     assert rank.start(2) is None and sorted(fake.runs) == [2], "a later run never reuses a generation"
-    assert jobs._Rank(spec, job.path, ControlPlaneConfig()).start(3) == "shim is not configured"
+    assert jobs._Rank(spec, job.path, ControlPlaneConfig(), ["3"]).start(3) == "shim is not configured"
 
 
 def test_a_run_whose_shim_stops_answering_is_lost_and_one_whose_container_is_gone_has_failed(tmp_path, monkeypatch):
     fake = FakeShim(monkeypatch)
     job, spec = queued(tmp_path)
-    rank = jobs._Rank(spec, job.path, cluster(tmp_path))
+    rank = jobs._Rank(spec, job.path, cluster(tmp_path), ["3"])
     assert rank.start(1) is None
     fake.down = True
     with pytest.raises(RuntimeError):
@@ -181,12 +181,8 @@ def test_a_run_whose_shim_stops_answering_is_lost_and_one_whose_container_is_gon
 def test_a_cancel_stops_the_shim_run_with_its_grace_and_removes_it(tmp_path, monkeypatch):
     fake = FakeShim(monkeypatch)
     job, spec = queued(tmp_path)
-    assert jobs._Rank(spec, job.path, cluster(tmp_path)).start(1) is None
+    assert jobs._Rank(spec, job.path, cluster(tmp_path), ["3"]).start(1) is None
     job.update(state=JobState.RUNNING, node_ip="10.0.0.1", started_at=2)
-    monkeypatch.setattr(jobs, "_alive", lambda _: False)
-    monkeypatch.setattr(jobs, "_end_actors", lambda *a: None)
-    monkeypatch.setattr(jobs, "remove_placement_group", lambda pg: None)
-    monkeypatch.setattr(jobs.ray.util, "get_placement_group", lambda name: name)
     assert not jobs.execution_stopped(job), "its container still runs"
     fake.calls.clear()
     assert jobs.cancel(str(tmp_path), "job-1").state is JobState.CANCELLED
@@ -215,12 +211,11 @@ def test_only_a_shim_with_every_batch_feature_takes_batch_jobs(tmp_path, monkeyp
 def test_a_node_launches_a_job_only_when_its_shim_runs_batch_jobs(tmp_path, monkeypatch):
     (tmp_path / "batches.yaml").write_text("batches: {}\n")
     (tmp_path / "apps.yaml").write_text(f"shim_binary: /opt/trusted-shim-runtime\nshim_state_dir: {tmp_path}/shim\nshim_daemon: true\napps: []\n")
-    executor = node.NodeExecutor(str(tmp_path / "apps.yaml"), str(tmp_path / "batches.yaml"), str(tmp_path / "jobs"))
+    executor = node.NodeExecutor(str(tmp_path / "apps.yaml"), str(tmp_path / "batches.yaml"), str(tmp_path / "jobs"),
+        capacity=Capacity(cpus=4, gpus=(), memory_bytes=2**34, disk_bytes=0))
     executor.pool.shutdown()
-    monkeypatch.setattr(node.ray, "nodes", lambda: [{"Alive": True}])
-    monkeypatch.setattr(jobs, "prepare_launch", lambda _: True)
     launch = Mock()
-    monkeypatch.setattr(jobs, "launch", launch)
+    monkeypatch.setattr(jobs.runners, "start", launch)
     parameters = lambda ident, runtime: {"id": ident, "lease": "lease-1", "owner": "owner", "namespace": "a" * 32,
         "batch": "training", "submitted_at": 1, "request": {"command": ["true"], "gpus": 0, "cpus": 1},
         "policy": {"image": "trainer:1", "namespace": "a" * 32, **({"runtime": runtime} if runtime else {})}}
@@ -233,6 +228,9 @@ def test_a_node_launches_a_job_only_when_its_shim_runs_batch_jobs(tmp_path, monk
         launch.assert_not_called()
         monkeypatch.setattr(shim, "capabilities", lambda config: ["shim-docker-v1", shim.BATCH_CAPABILITY])
         executor.launch(parameters(ident, runtime))
-        _, _, config = launch.call_args.args
-        assert (config.shim_binary, config.shim_daemon) == ("/opt/trusted-shim-runtime", True)
+        runner = launch.call_args.args[0]
+        config = runner.local.cluster
+        assert (runner.spec.id, config.shim_binary, config.shim_daemon) == (ident, "/opt/trusted-shim-runtime", True)
+        # The node ledger holds the job's CPU from its launch.
+        assert executor.ledger.get(jobs.holder(ident)).cpus == 1
         launch.reset_mock()

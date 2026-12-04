@@ -1,5 +1,5 @@
 #!/bin/bash
-# One control plane, independent local Ray instances on execution machines.
+# One control plane; execution machines each run a node agent that supervises its own workloads.
 # control --public-url https://fleet.example:8905 [--tls-names stage,fleet.example] [--no-mcp]
 # node --scheduler https://fleet.example:8905 --cluster-token FILE [--cuda 0,1]
 # Common: --prefix DIR --etc DIR --bin DIR --workdir DIR --no-cron
@@ -122,7 +122,7 @@ else
     docker info 2>/dev/null | grep -qi nvidia || die "configure nvidia-container-toolkit first"
   fi
 fi
-# Copy execution code only to execution machines. The control plane has no Ray dependency.
+# Copy execution code only to execution machines.
 mkdir -p "$PREFIX/deploy"
 if [ "$ROLE" = control ]; then
   cp "$SRC"/deploy/{docker-compose.yml,gateway.yaml.in} "$PREFIX/deploy/"
@@ -213,8 +213,7 @@ EOF
     *) echo "[install] OpenShell gateway: off; run $PREFIX/deploy/fleet-ctl.sh openshell up once policy_gateway.openshell is configured";;
   esac
 else
-  cp "$SRC"/deploy/{fleet-watchdog.sh,ray-start.sh,node-start.sh} "$PREFIX/deploy/"
-  cp "$SRC"/deploy/{shim-start.sh,ray-watch.sh,install-node-services.sh} "$PREFIX/deploy/"
+  cp "$SRC"/deploy/{fleet-watchdog.sh,node-start.sh,shim-start.sh,install-node-services.sh} "$PREFIX/deploy/"
   # The node holds the cluster token, never the administrator or user tokens.
   [ "$(readlink -f "$TOKEN")" = "$(readlink -m "$ETC/cluster.token")" ] || install -m 600 "$TOKEN" "$ETC/cluster.token"
   if [ -n "$CA" ]; then
@@ -235,42 +234,55 @@ cluster_token_file: $ETC/cluster.token
 log_dir: $WORKDIR/logs
 apps: [] # configured proof servers and persistent apps for this machine
 EOF
-  # A different --scheduler reaches apps.yaml too; only its scheduler line changes.
-  (cd "$PREFIX/bridge" && "$PREFIX/venv/bin/python" - "$ETC/apps.yaml" "$SCHEDULER" <<'PY'
+  # A different --scheduler reaches apps.yaml too, and --cpus and --cuda set the CPUs and GPUs
+  # the node hands out (a machine shared with other work keeps the rest): only their lines change.
+  SETTINGS=("scheduler=$SCHEDULER")
+  [ -z "$CPUS" ] || SETTINGS+=("node_cpus=$CPUS")
+  [ -z "$CUDA" ] || SETTINGS+=("node_gpus=$CUDA")
+  (cd "$PREFIX/bridge" && "$PREFIX/venv/bin/python" - "$ETC/apps.yaml" "${SETTINGS[@]}" <<'PY'
 import json, re, sys, yaml
 from pathlib import Path
-path, url = Path(sys.argv[1]), sys.argv[2]
-refuse = f'[install] cannot change scheduler in {path} safely; set it to {url} there and rerun'
+path = Path(sys.argv[1])
+def parse(key, value):
+    if key == 'node_cpus':
+        number = float(value)
+        return int(number) if number.is_integer() else number
+    return [g for g in value.split(',') if g] if key == 'node_gpus' else value
+settings = {k: parse(k, v) for k, _, v in (a.partition('=') for a in sys.argv[2:])}
 text = path.read_text()
 try:
     data = yaml.safe_load(text) or {}
 except yaml.YAMLError:
-    sys.exit(refuse)
-if not isinstance(data, dict):
-    sys.exit(refuse)
-if data.get('scheduler') == url:
-    sys.exit(0)
-lines = text.splitlines(keepends=True)
-own = [i for i, line in enumerate(lines) if re.match(r'scheduler\s*:', line)]
-new = None
-if 'scheduler' not in data and not own:
-    new = f'scheduler: {json.dumps(url)}\n' + text
-elif len(own) == 1:
-    # Keep a comment after a plain value; quoted or multi-line values fail the check below.
-    m = re.match(r'scheduler\s*:\s*(?:[^\'"\s#][^#]*?)?(\s+#.*)?\s*$', lines[own[0]].rstrip('\r\n'))
-    comment = (m.group(1) or '') if m else ''
-    lines[own[0]] = f'scheduler: {json.dumps(url)}{comment}\n'
-    new = ''.join(lines)
-try:
-    safe = new is not None and yaml.safe_load(new) == {**data, 'scheduler': url}
-except yaml.YAMLError:
-    safe = False
-if not safe:
-    sys.exit(refuse)
-from fleet_bridge.node import _replace
-_replace(path, new)
+    data = None
+for key, value in settings.items():
+    refuse = f'[install] cannot change {key} in {path} safely; set it to {json.dumps(value)} there and rerun'
+    if not isinstance(data, dict):
+        sys.exit(refuse)
+    if data.get(key) == value:
+        continue
+    lines = text.splitlines(keepends=True)
+    own = [i for i, line in enumerate(lines) if re.match(rf'{key}\s*:', line)]
+    new = None
+    if key not in data and not own:
+        new = f'{key}: {json.dumps(value)}\n' + text
+    elif len(own) == 1:
+        # Keep a comment after a plain value; quoted or multi-line values fail the check below.
+        m = re.match(rf'{key}\s*:\s*(?:[^\'"\s#\[{{][^#]*?)?(\s+#.*)?\s*$', lines[own[0]].rstrip('\r\n'))
+        comment = (m.group(1) or '') if m else ''
+        lines[own[0]] = f'{key}: {json.dumps(value)}{comment}\n'
+        new = ''.join(lines)
+    try:
+        safe = new is not None and yaml.safe_load(new) == {**data, key: value}
+    except yaml.YAMLError:
+        safe = False
+    if not safe:
+        sys.exit(refuse)
+    text, data = new, {**data, key: value}
+if text != path.read_text():
+    from fleet_bridge.node import _replace
+    _replace(path, text)
 PY
-  ) || die "apps.yaml and watchdog.env still name the previous scheduler"
+  ) || die "apps.yaml and watchdog.env still name the previous settings"
   if [ -n "$CA" ] && ! grep -q '^scheduler_ca_file:' "$ETC/apps.yaml"; then
     printf '\nscheduler_ca_file: %s\n' "$CA" >> "$ETC/apps.yaml"
   fi
@@ -296,7 +308,6 @@ PY
   owned FLEET_SCHEDULER --scheduler "$SCHEDULER"; owned FLEET_NODE_NAME --name "$NAME"
   owned FLEET_JOBS_DIR --jobs-dir "$JOBS_DIR"; owned FLEET_SCHEDULER_CA --scheduler-ca "$CA"
   [ ! -f "$ETC/proof-storage-roots" ] || owned FLEET_PROOF_STORAGE_ROOTS_FILE --proof-storage-roots "$ETC/proof-storage-roots"
-  owned RAY_NUM_CPUS --cpus "$CPUS"; owned CUDA_VISIBLE_DEVICES --cuda "$CUDA"
   {
     if [ -f "$ETC/watchdog.env" ]; then
       awk -v keys=" ${REWRITE[*]} " '{ k = $0; sub(/^export /, "", k); sub(/=.*/, "", k) }
@@ -311,7 +322,7 @@ PY
   elif [ "$CRON" = 1 ]; then
     FLEET_ENV="$ETC/watchdog.env" "$PREFIX/deploy/fleet-watchdog.sh"
   else # the operator's supervisor starts them; a nohup agent here would hold its lock
-    echo "[install] --no-cron: nothing was started. Supervise both $PREFIX/deploy/node-start.sh and Ray ($PREFIX/deploy/ray-start.sh) yourself, with the settings in $ETC/watchdog.env"
+    echo "[install] --no-cron: nothing was started. Supervise $PREFIX/deploy/node-start.sh yourself, with the settings in $ETC/watchdog.env"
   fi
   if [ "$CRON" = 1 ]; then
     command -v crontab >/dev/null || die "install cron or supervise node-start.sh yourself with --no-cron"
@@ -320,5 +331,5 @@ PY
       (crontab -l 2>/dev/null || true; echo "$LINE") | crontab -
     fi
   fi
-  echo "[install] node $NAME uses local Ray and outbound HTTPS heartbeats to $SCHEDULER"
+  echo "[install] node $NAME sends outbound HTTPS heartbeats to $SCHEDULER"
 fi

@@ -115,7 +115,7 @@ jobs:
           git -C "$SRC" fetch -q --depth 1 https://github.com/attestx/trusted-shim "$TRUSTED_SHIM_REV"
           git -C "$SRC" checkout -q --detach FETCH_HEAD
           cargo install --locked --force --path "$SRC" \
-            --features ziren --bin trusted-shim-runtime --root target/shim
+            --features ziren --bin trusted-shim-runtime --bin trusted-shim-disk --root target/shim
           locked() { awk -v n="name = \"$1\"" '$0 == n { f = 1; next } f && /^source = / { sub(/.*#/, ""); sub(/"$/, ""); print; exit }' "$2"; }
           SHIM_ROUTER=$(locked trusted-router-transport "$SRC/Cargo.lock")
           FLEET_ROUTER=$(locked trusted-router-transport Cargo.lock)
@@ -147,9 +147,10 @@ jobs:
           install -m 755 target/release/fleet-proof-app "$DIST/bin/"
           install -m 755 target/shim/bin/trusted-shim-runtime "$DIST/bin/"
           install -m 755 target/shim/bin/trusted-router-tunnel "$DIST/bin/"
+          install -m 755 target/shim/bin/trusted-shim-disk "$DIST/bin/"
           cp -a deploy/docker-compose.yml deploy/gateway.yaml.in \
-            deploy/install.sh deploy/setup.sh deploy/fleet-watchdog.sh deploy/ray-start.sh deploy/node-start.sh deploy/fleet-ctl.sh \
-            deploy/shim-start.sh deploy/ray-watch.sh deploy/install-node-services.sh "$DIST/deploy/"
+            deploy/install.sh deploy/setup.sh deploy/fleet-watchdog.sh deploy/node-start.sh deploy/fleet-ctl.sh \
+            deploy/shim-start.sh deploy/install-node-services.sh "$DIST/deploy/"
           cp -a deploy/trustee "$DIST/deploy/"
           cp -a bridge/pyproject.toml bridge/fleet_bridge "$DIST/bridge/"
           # README.md links docs/*.md, so they keep their place beside it.

@@ -1,4 +1,4 @@
-//! Outbound machine heartbeats. A slim Python child performs local Ray operations.
+//! Outbound machine heartbeats. A slim Python child, the bridge, runs the node's workloads.
 mod hardware;
 mod logs;
 mod runtime_delivery;
@@ -40,8 +40,6 @@ struct NodeAgentArgs {
     bridge: PathBuf,
     #[arg(long)]
     python: PathBuf,
-    #[arg(long, default_value = "127.0.0.1:6379")]
-    ray_address: String,
     /// Private persistent companion, configured through the existing apps.yaml.
     #[arg(long)]
     shim_socket: Option<PathBuf>,
@@ -130,10 +128,6 @@ async fn main() -> Result<()> {
                 && matches!(url.host_str(), Some("127.0.0.1" | "localhost"))),
         "node connections require HTTPS outside loopback"
     );
-    anyhow::ensure!(
-        a.ray_address.starts_with("127.0.0.1:") || a.ray_address.starts_with("localhost:"),
-        "Ray must run locally"
-    );
     if let Some(path) = &a.shim_socket { runtime_delivery::validate_socket(path)?; }
     let secret = tokio::fs::read_to_string(&a.cluster_token_file).await?;
     let secret = secret.trim().to_owned();
@@ -165,16 +159,14 @@ async fn main() -> Result<()> {
         .arg("--batches")
         .arg(&a.batches)
         .arg("--jobs-dir")
-        .arg(&a.jobs_dir)
-        .arg("--address")
-        .arg(&a.ray_address);
+        .arg(&a.jobs_dir);
     let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .kill_on_drop(true)
         .spawn()
-        .context("starting local Ray bridge")?;
+        .context("starting the bridge")?;
     let input = Arc::new(Mutex::new(child.stdin.take().unwrap()));
     // The hardware does not change under a running agent: detect it once.
     let hardware = serde_json::to_value(tokio::task::spawn_blocking(hardware::detect).await?)?;
@@ -340,7 +332,7 @@ async fn main() -> Result<()> {
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())
     };
-    tokio::select! {result=heartbeat=>{result?;},_=stopped()=>{},status=child.wait()=>{anyhow::bail!("local Ray bridge exited: {:?}",status?);}}
+    tokio::select! {result=heartbeat=>{result?;},_=stopped()=>{},status=child.wait()=>{anyhow::bail!("the bridge exited: {:?}",status?);}}
     log_task.abort();
     reader.abort();
     let _ = child.kill().await;

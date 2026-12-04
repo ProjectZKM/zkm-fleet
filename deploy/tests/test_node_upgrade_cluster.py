@@ -1,4 +1,4 @@
-"""Opt-in, real systemd/Fleet/Ray/Docker/relay node upgrade acceptance.
+"""Opt-in, real systemd/Fleet/Docker/relay node upgrade acceptance.
 
 Requires passwordless sudo and explicit companion binaries. All services, files,
 credentials and workloads are test-owned; production units are never touched.
@@ -60,7 +60,6 @@ def http(url, token='', data=None, method=None, headers=None):
 
 
 def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
-    ray = None
     fleet_bin=Path(os.environ['TRUSTED_FLEET_TEST_BIN'])
     shim_bin=Path(os.environ['TRUSTED_SHIM_TEST_BINARY'])
     router_bin=Path(os.environ['TRUSTED_ROUTER_TEST_BINARY'])
@@ -92,14 +91,9 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
             subprocess.run(['sudo','-n','systemctl','start',name],check=True)
         def pid(name):return int(subprocess.check_output(['systemctl','show','--property=MainPID','--value',name]))
         def inspect(name):return json.loads(subprocess.check_output(['docker','inspect',name]))[0]
-        saved_env={k:os.environ.get(k) for k in ['RAY_AUTH_TOKEN','RAY_AUTH_MODE','RAY_AUTH_TOKEN_PATH']}
+        started=False
         try:
-            ray_secret=write('ray.secret',secrets.token_hex(32))
-            os.environ.pop('RAY_AUTH_TOKEN',None);os.environ['RAY_AUTH_MODE']='token';os.environ['RAY_AUTH_TOKEN_PATH']=str(ray_secret)
-            import ray
             from fleet_bridge import shim
-            from ray._raylet import AuthenticationTokenLoader
-            AuthenticationTokenLoader.instance().reset_cache()
             control,api_port,gateway_port,relay_port=[port() for _ in range(4)]
             api=f'http://127.0.0.1:{api_port}';gateway=f'http://127.0.0.1:{gateway_port}';relay=f'http://127.0.0.1:{relay_port}'
             cluster=write('cluster.secret',secrets.token_hex(32))
@@ -147,13 +141,11 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
             unit(shim_unit,[shim_bin,'--serve','--state-dir',state,'--node-id',socket.gethostname()],{})
             wait(lambda:Path(state,'control.sock').exists())
             shim_pid=pid(shim_unit)
-            ray.init(address='local',num_cpus=2,num_gpus=0,include_dashboard=False,object_store_memory=80*1024*1024,
-                _node_ip_address='127.0.0.1',_temp_dir=str(root/'ray'),namespace='zkm-fleet',log_to_driver=False)
-            ray_address='127.0.0.1:'+ray.get_runtime_context().gcs_address.rsplit(':',1)[1]
             node_args=[prefix/'bin/fleet-node','--scheduler',f'http://127.0.0.1:{control}',
                 '--cluster-token-file',cluster,'--name',socket.gethostname(),'--apps',apps,'--batches',batches,
-                '--jobs-dir',root/'jobs','--bridge',prefix/'bridge','--python',os.sys.executable,'--ray-address',ray_address]
-            unit(node_unit,node_args,{'RAY_AUTH_MODE':'token','RAY_AUTH_TOKEN_PATH':str(ray_secret),'RUST_LOG':'info'})
+                '--jobs-dir',root/'jobs','--bridge',prefix/'bridge','--python',os.sys.executable]
+            unit(node_unit,node_args,{'RUST_LOG':'info'})
+            started=True
             wait(lambda:any(n.get('report',{}).get('ready',n.get('ready',False)) for n in http(api+'/status',admin).get('nodes',[])))
             name='upgrade-web-'+suffix
             path=api+'/apps/'+name+'?namespace='+namespace
@@ -166,8 +158,10 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
             execution=view['runtime_instances'][0]['execution']
             status=shim.daemon_call(state,socket.gethostname(),{'operation':'inspect','execution':execution})
             before=inspect(status['runtime_id'])
-            reservations={key for key,value in ray.util.placement_group_table().items() if value['state']=='CREATED'}
-            available_cpus=ray.available_resources().get('CPU',0)
+            # What the node's ledger holds: the upgrades below change none of it.
+            claims=lambda:sorted(p.read_text() for p in (root/'jobs/.node/claims').glob('*.json'))
+            reservations=claims()
+            assert reservations
             connection=http(gateway+'/v1/runtime/connections',delegate.read_text().strip(),{
                 'service':{'namespace':namespace,'workload':name,'service':'http'},
                 'identity':{'principal':hashlib.sha256(b'film-workspace').hexdigest(),'session':hashlib.sha256(b'upgrade-test').hexdigest()}})[0]
@@ -228,8 +222,7 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
             after=inspect(status['runtime_id'])
             assert (after['Id'],after['State']['Pid'],after['State']['StartedAt'])==(before['Id'],before['State']['Pid'],before['State']['StartedAt'])
             assert http(path,admin)['runtime_instances'][0]['execution']==execution
-            assert {key for key,value in ray.util.placement_group_table().items() if value['state']=='CREATED'}==reservations
-            assert ray.available_resources().get('CPU',0)==available_cpus
+            assert claims()==reservations
             assert http(base+'/jobs','business-key',headers=headers)==[1]
             # An incompatible candidate cannot stop the node or affect traffic.
             incompatible=root/'incompatible';(incompatible/'fleet_bridge').mkdir(parents=True)
@@ -246,7 +239,7 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
             if stream:stream.close()
             if node_unit in units:
                 subprocess.run(['sudo','-n','systemctl','stop',node_unit],check=False)
-            if ray is not None and ray.is_initialized():
+            if started:
                 try:
                     from fleet_bridge.node import NodeExecutor
                     from fleet_bridge import reconcile
@@ -256,7 +249,6 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
                     errors.append(error)
                 finally:
                     if executor:executor.pool.shutdown()
-                    ray.shutdown()
             for name in reversed(units):
                 journal=subprocess.run(['journalctl','-u',name,'--no-pager','-n','200'],capture_output=True,text=True)
                 (root/(name+'.log')).write_text(journal.stdout)
@@ -272,6 +264,4 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
             if artifact_dir := os.environ.get('FLEET_UPGRADE_ARTIFACTS'):
                 destination=Path(artifact_dir);destination.mkdir(parents=True,exist_ok=True)
                 for log in root.glob('*.log'):shutil.copy2(log,destination/log.name)
-            for key,value in saved_env.items():
-                if value is None:os.environ.pop(key,None)
-                else:os.environ[key]=value
+

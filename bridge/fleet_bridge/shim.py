@@ -26,19 +26,26 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
-import ray
-
-from .model import AppReplicaSpec, AppRuntime, ControlPlaneConfig, ExecutorKind, Record, ReplicaHealth, RuntimeIdentity, ServiceProtocol, to_dict
+from .model import (MEMBER_ISOLATION, AppReplicaSpec, AppRuntime, ControlPlaneConfig, ExecutorKind, Record,
+                    ReplicaHealth, RuntimeIdentity, ServiceProtocol, to_dict)
 
 CAPABILITY = "shim-docker-v1"
 
-# How a launch request is formed. Revision 2 runs a Docker container with `cpus`
-# and `memory_gb` as Ray reservations, not container limits, and gives a GPU app
-# every NVIDIA driver capability. Revision 1
-# sets them as hard limits and adds nothing to the environment. The shim replays
-# a launch only when the request is identical, so an allocation keeps the
-# revision it was launched with.
-LAUNCH_REVISION = 2
+# How a launch request is formed. Revision 3 adds a rotated container log
+# (LOG_LIMIT) to every Docker launch, on a node whose shim isolates. Revision 2
+# runs a Docker container with `cpus` and `memory_gb` as ledger reservations,
+# not container limits, and gives a GPU app every NVIDIA driver capability.
+# Revision 1 sets them as hard limits and adds nothing to the environment. The
+# shim replays a launch only when the request is identical, so an allocation
+# keeps the revision it was launched with, and its record keeps the request.
+LAUNCH_REVISION = 3
+# Docker's log of a revision 3 container: 16 MiB per file, three files.
+LOG_LIMIT = {"bytes": 16 * 2**20, "files": 3}
+# A node whose shim isolates containers: capabilities, privileges, processes,
+# a read-only root, rotated logs and the isolated network.
+ISOLATION_CAPABILITY = "shim-isolation-v1"
+# A node that runs members: an isolating shim with image-file disks, and a disk budget.
+MEMBERS_CAPABILITY = "shim-members-v1"
 # The CPU weight of a container that reserves no CPU (`cpus: 0`), Docker's
 # `--cpu-shares`; the default weight is 1024. Under contention such a replica
 # yields to reserved ones, and its `cpu_limit` caps it either way.
@@ -67,13 +74,6 @@ def binding_hash(spec: AppReplicaSpec) -> str:
 
 def spec_hash(spec: AppReplicaSpec) -> str:
     return binding_hash(spec)[:16]
-
-
-def _granted_gpus() -> list[str]:
-    gpus = [str(int(g)) for g in ray.get_gpu_ids()]
-    if not gpus:
-        raise RuntimeError("actor was granted no GPU")
-    return gpus
 
 
 def _http_ok(url: str) -> bool:
@@ -137,6 +137,9 @@ def required_capabilities(spec: AppReplicaSpec) -> set[str]:
             (CPU_SHARES_CAPABILITY, app.cpus == 0),
             (HOST_NETWORK_CAPABILITY, app.network is not None),
             (TEE_CPU_OVERCOMMIT_CAPABILITY, app.cpus == 0 and app.runtime.driver in TEE_DRIVERS),
+            # A member is isolated on the isolated network whether or not its entry says so.
+            (ISOLATION_CAPABILITY, app.isolation is not None or app.network == "isolated" or app.members is not None),
+            (MEMBERS_CAPABILITY, app.members is not None),
         ) if needed)
     return required
 
@@ -196,6 +199,7 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
                     if "openshell-ingress-v1" in features:
                         native.append("shim-openshell-ingress-v1")
         local = "docker" in value.get("drivers", [])
+        isolating = config.shim_daemon and "docker" in value.get("drivers", []) and "runtime-isolation-v1" in features
         if config.shim_tee and config.shim_tee.driver in value.get("drivers", []) and "tee-startup-v1" in features:
             native.append("shim-" + config.shim_tee.driver + "-v1")
             if config.shim_tee.allow_cpu_overcommit:
@@ -221,6 +225,8 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
             (CPU_SHARES_CAPABILITY, "runtime-cpu-shares-v1" in features),
             (HOST_NETWORK_CAPABILITY, "docker" in value.get("drivers", []) and "runtime-network-v1" in features),
             (BATCH_CAPABILITY, "docker" in value.get("drivers", []) and all(f in features for f in BATCH_FEATURES)),
+            (ISOLATION_CAPABILITY, isolating),
+            (MEMBERS_CAPABILITY, isolating and "runtime-disks-v1" in features and config.disk_budget_gb > 0),
         ) if supported and local]
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return []
@@ -347,6 +353,14 @@ class Allocation(Record):
     launch_revision: int = 1
     # The grace the app was launched with; its removal waits for it.
     stop_timeout_s: int = 30
+    # The replica as bound (its spec, with execution, revision and GPU ids) and the launch
+    # request sent for it: what a restarted node adopts and replays, whatever apps.yaml
+    # says by then. Records written before the node ledger have neither.
+    replica: dict[str, Any] | None = None
+    request: dict[str, Any] | None = None
+
+    def bound(self) -> AppReplicaSpec | None:
+        return AppReplicaSpec.load(self.replica) if self.replica is not None else None
 
 
 class RuntimeBook:
@@ -380,7 +394,9 @@ class RuntimeBook:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
 
-    def bind(self, spec: AppReplicaSpec, command_id: str | None) -> AppReplicaSpec:
+    def bind(self, spec: AppReplicaSpec, command_id: str | None, *, revision: int = LAUNCH_REVISION) -> AppReplicaSpec:
+        """The replica's allocation: the uncleaned one it has, unchanged, or the next
+        generation, launched with request `revision` and the GPU ids `spec` names."""
         previous = self.read(spec.name)
         if not command_id:
             raise ValueError("shim launch requires a durable command id")
@@ -388,20 +404,22 @@ class RuntimeBook:
             if (previous.spec != binding_hash(spec) or previous.binary != spec.cluster.shim_binary
                     or previous.state_dir != spec.cluster.shim_state_dir or previous.daemon != spec.cluster.shim_daemon):
                 raise ValueError("active shim allocation differs; drain and clean it before changing settings")
-            return replace(spec, execution=previous.execution, launch_revision=previous.launch_revision)
+            return previous.bound() or replace(spec, execution=previous.execution, launch_revision=previous.launch_revision)
         if previous and previous.execution.lease_id == command_id:
             raise ValueError("completed allocation cannot be relaunched by replay")
         execution = RuntimeIdentity(namespace=spec.app.namespace, workload=spec.app.app,
-            allocation_id=spec.name, lease_id=command_id,
+            allocation_id=spec.allocation_id, lease_id=command_id,
             generation=previous.execution.generation + 1 if previous else 1,
             node_id=socket.gethostname())
         if not spec.cluster.shim_binary or not spec.cluster.shim_state_dir:
             raise ValueError("shim is not configured")
+        bound = replace(spec, execution=execution, launch_revision=revision)
         self.write(spec.name, Allocation(executor=ExecutorKind.SHIM, execution=execution,
             spec=binding_hash(spec), binary=spec.cluster.shim_binary, state_dir=spec.cluster.shim_state_dir,
             daemon=spec.cluster.shim_daemon, driver=spec.app.runtime.driver, access_policy_sha256=spec.app.access_policy_sha256,
-            launch_revision=LAUNCH_REVISION, stop_timeout_s=spec.app.stop_timeout_s))
-        return replace(spec, execution=execution, launch_revision=LAUNCH_REVISION)
+            launch_revision=revision, stop_timeout_s=spec.app.stop_timeout_s, replica=bound.dump(),
+            request=None if spec.app.native_access else launch_request(bound)))
+        return bound
 
     def cleanup(self, name: str) -> None:
         record = self.read(name)
@@ -451,8 +469,8 @@ def launch_limits(spec: AppReplicaSpec) -> dict[str, int | None]:
     return limits
 
 
-def launch_request(spec: AppReplicaSpec, gpus: list[str]) -> dict[str, Any]:
-    app = spec.app
+def launch_request(spec: AppReplicaSpec) -> dict[str, Any]:
+    app, gpus = spec.app, spec.gpus
     if spec.execution is None or app.port_base is None or not app.image:
         raise ValueError("shim needs a persisted execution, image and port_base")
     # On the host's network nothing maps a port: the container listens on its own.
@@ -492,6 +510,22 @@ def launch_request(spec: AppReplicaSpec, gpus: list[str]) -> dict[str, Any]:
     if driver == "docker" and revision >= 2 and gpus and spec.kind is AppRuntime.APP:
         # The app's own value wins.
         environment.setdefault("NVIDIA_DRIVER_CAPABILITIES", "all")
+    isolation = app.isolation or (MEMBER_ISOLATION if app.members else None)
+    revised: dict[str, Any] = {}
+    if driver == "docker" and revision >= 3:
+        revised["log"] = LOG_LIMIT
+    if isolation is not None:
+        revised["isolation"] = isolation.to_shim()
+    if app.network == "isolated" or app.members:
+        revised["network"] = "isolated"
+    if app.members:
+        if spec.disk_bytes is None:
+            raise ValueError("a member launches with its disk")
+        target = app.members.disk_target
+        revised["disks"] = [{"name": "home", "target": target, "bytes": spec.disk_bytes}]
+        # Its home and temporary files are on its disk: a rename from /tmp, a tmpfs, would cross filesystems.
+        environment.setdefault("HOME", target)
+        environment.setdefault("TMPDIR", target)
     return {"execution": spec.execution, "driver": driver, "image": app.image,
         **({"access_policy_sha256": app.access_policy_sha256} if app.access_policy_sha256 is not None else {}),
         # Carried to the shim with the launch, never into the container (env/labels/files); the shim enforces it.
@@ -511,7 +545,7 @@ def launch_request(spec: AppReplicaSpec, gpus: list[str]) -> dict[str, Any]:
             **({"ingress": {name:{k:v for k,v in to_dict(rule).items() if k!="single_use" or v} for name,rule in app.ingress.items()}} if app.ingress else {}),
             "gpus": gpus, "volumes": volumes,
             "user": app.user, "workdir": app.workdir, "stop_timeout_s": app.stop_timeout_s,
-            "shm_bytes": (app.shm_gb if app.shm_gb is not None else 16) * 2**30}}
+            "shm_bytes": (app.shm_gb if app.shm_gb is not None else 16) * 2**30, **revised}}
 
 
 # How long a running job's shim may leave its questions unanswered before the attempt counts as lost.
@@ -531,6 +565,8 @@ class JobRun:
 
     def __init__(self, job_dir: str) -> None:
         self.book = RuntimeBook(Path(job_dir) / ".shim")
+        # Where the run's output copied so far ends, so a restarted bridge copies on from there.
+        self.since_path = Path(job_dir) / ".shim" / "logs-since"
 
     def record(self) -> Allocation | None:
         return self.book.read(self.NAME)
@@ -554,6 +590,7 @@ class JobRun:
             execution=RuntimeIdentity(namespace=namespace, workload=workload, allocation_id=allocation_id,
                 lease_id=f"run-{generation}", generation=generation, node_id=socket.gethostname()))
         self.book.write(self.NAME, record)
+        self.since_path.unlink(missing_ok=True)
         return invoke(record.binary, record.state_dir, socket.gethostname(), {"operation": "launch", "request": {
             "execution": record.execution, "driver": "docker", "image": image, "command": command,
             "environment": environment, "limits": limits,
@@ -567,7 +604,7 @@ class JobRun:
         record = self.record()
         if record is None:
             raise RuntimeError("the job has no shim run")
-        since: str | None = None
+        since = self.since_path.read_text().strip() if self.since_path.exists() else None
         unanswered = 0.0
         while True:
             try:
@@ -595,6 +632,8 @@ class JobRun:
                 log.write(line.partition(b" ")[2])  # after the line's timestamp
             log.flush()
             since = window.get("next_since") or since
+            if since:
+                self.since_path.write_text(since)
             if not window.get("more"):
                 return since
 
@@ -709,15 +748,30 @@ class _DockerConnection(http.client.HTTPConnection):
         self.sock.connect(self.socket_path)
 
 
+# A node log's size before it is rotated, and how many files it keeps with the rotated ones.
+NODE_LOG_BYTES = 64 * 2**20
+NODE_LOG_FILES = 3
+
+
+def rotate(path: str) -> None:
+    """Moves `path` to `path.1`, `path.1` to `path.2` and so on, dropping the oldest."""
+    for index in range(NODE_LOG_FILES - 1, 0, -1):
+        source = path if index == 1 else f"{path}.{index - 1}"
+        if os.path.exists(source):
+            os.replace(source, f"{path}.{index}")
+
+
 class LogFollower:
     """Appends a container's stdout and stderr to the replica's node log, the file
     `fleetctl app logs` reads.
 
-    A thread of this actor streams the container's log from the Docker daemon
-    the shim uses, while the container runs, and stops with the actor. A cursor
-    file beside the log holds the timestamp of the last line written, so a
-    resumed container or a restarted actor appends what follows it. Nothing is
+    A bridge thread streams the container's log from the Docker daemon the shim
+    uses, while the container runs. A cursor file beside the log holds the
+    timestamp of the last line written, so a resumed container or a restarted
+    bridge appends what follows it. Nothing is
     skipped; after a crash, up to CURSOR_INTERVAL_S of output can appear twice.
+    A log that reaches NODE_LOG_BYTES moves to `<log>.1` (and that one to `<log>.2`),
+    so a replica's logs take at most NODE_LOG_FILES times that.
     The follower's own failures go to the bridge log, never the node log, and
     never reach the app's health; repeated ones back off (FOLLOW_BACKOFF_S)."""
 
@@ -789,7 +843,8 @@ class LogFollower:
                 detail = response.read(500).decode(errors="replace").strip()
                 raise RuntimeError(f"Docker answered {response.status}: {detail}")
             stream.settimeout(None)
-            with open(self.path, "ab") as log:
+            log = open(self.path, "ab")
+            try:
                 for message in self.messages(response):
                     stamp_text, _, line = message.partition(b" ")
                     stamp = _stamp_ns(stamp_text)
@@ -800,9 +855,15 @@ class LogFollower:
                     log.write(line)
                     log.flush()
                     delivered, written = True, stamp
+                    if log.tell() >= NODE_LOG_BYTES:
+                        log.close()
+                        rotate(self.path)
+                        log = open(self.path, "ab")
                     if time.monotonic() - saved >= CURSOR_INTERVAL_S:
                         self.save_cursor(written)
                         saved = time.monotonic()
+            finally:
+                log.close()
         finally:
             connection.close()
             if written != cursor:
@@ -824,47 +885,118 @@ class LogFollower:
             yield payload
 
 
-class _ShimApp:
-    # Crash recovery state; class defaults keep pre-upgrade instances valid.
-    resumable = False
-    resumes = 0
-    resume_at = 0.0
-    resumed_at = 0.0
-    logs: LogFollower | None = None
+# The shim's refusals of a request itself: making the same request again cannot help.
+PERMANENT_REFUSALS = ("invalid runtime or trust contract", "unsupported runtime or trust requirement")
 
-    # A permanent launch refusal; a non-fatal actor keeps this None.
+
+def permanent_refusal(refusal: ShimRejected) -> bool:
+    return any(reason in str(refusal) for reason in PERMANENT_REFUSALS)
+
+
+def container_gpus(runtime_id: str) -> list[str] | None:
+    """The GPU ids a shim container was created with, sorted; None if Docker cannot tell."""
+    if not CONTAINER_NAME.fullmatch(runtime_id):
+        return None
+    try:
+        result = subprocess.run([*DOCKER, "container", "inspect", "--format", "{{json .HostConfig.DeviceRequests}}",
+            "--", runtime_id], capture_output=True, text=True, env=_docker_env(), timeout=IMAGE_CHECK_TIMEOUT_S)
+        if result.returncode != 0:
+            return None
+        requests = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return sorted(str(d) for r in requests or [] for d in r.get("DeviceIDs") or [])
+
+
+class Replica:
+    """One bound app replica or member under the node's supervision (reconcile.Supervisor).
+
+    `launch` makes its execution run, or finds it running; `probe` observes it and keeps
+    it going: it resumes an exited container, reconnects the connector and follows the
+    logs. A permanent refusal of the launch is kept as `fatal`, and nothing is tried again."""
+
     fatal: str | None = None
 
     def __init__(self, spec: AppReplicaSpec) -> None:
         self.spec = spec
-        supported = capabilities(spec.cluster)
-        if not required_capabilities(spec).issubset(supported):
-            raise RuntimeError("shim no longer supports the admitted runtime")
+        self.launched = False
+
+    def health(self, **fields: Any) -> ReplicaHealth:
+        spec = self.spec
+        return ReplicaHealth(name=spec.name, spec=spec_hash(spec), executor=ExecutorKind.SHIM, execution=spec.execution,
+                             machine=socket.gethostname(), gpus=spec.gpus, fatal=self.fatal, probed_at=time.time(), **fields)
+
+    def launch(self) -> None:
+        raise NotImplementedError
+
+    def probe(self) -> ReplicaHealth:
+        raise NotImplementedError
+
+    def started(self, health: ReplicaHealth) -> bool:
+        """Whether a start of it is done: it is ready."""
+        return health.is_ready
+
+    def step(self) -> ReplicaHealth:
+        """Launches the replica if it isn't, then probes it. A failure is its health's `error`."""
+        if self.fatal is not None:
+            return self.health()
+        try:
+            if not self.launched:
+                try:
+                    self.launch()
+                except ShimRejected as refusal:
+                    if not permanent_refusal(refusal):
+                        raise
+                    self.fatal = str(refusal)
+                    logging.getLogger(__name__).warning("shim permanently refused %s: %s", self.spec.name, refusal)
+                    return self.health()
+                self.launched = True
+            return self.probe()
+        except Exception as error:
+            logging.getLogger(__name__).warning("%s: %s", self.spec.name, error)
+            return self.health(error=str(error)[:500])
+
+    def close(self) -> None:
+        """Stops what the bridge runs for it; its execution is the shim's."""
+
+
+class ShimReplica(Replica):
+    """A replica that the shim launches from its record's request."""
+
+    def __init__(self, spec: AppReplicaSpec, request: dict[str, Any], capabilities: list[str]) -> None:
+        super().__init__(spec)
+        self.request, self.capabilities = request, capabilities
         docker = spec.app.runtime.driver == "docker"
         # Only a daemon-managed runtime can be resumed in place; a TEE one only
         # behind a fresh attestation admission.
-        self.resumable = spec.cluster.shim_daemon and (docker and "shim-resume-v1" in supported
-            or spec.app.runtime.driver in TEE_DRIVERS and "shim-resume-tee-v1" in supported)
-        self.gpus = _granted_gpus() if spec.app.gpus and spec.kind.takes_gpus else []
-        request = launch_request(spec, self.gpus)
+        self.resumable = spec.cluster.shim_daemon and (docker and "shim-resume-v1" in capabilities
+            or spec.app.runtime.driver in TEE_DRIVERS and "shim-resume-tee-v1" in capabilities)
+        self.resumes, self.resume_at, self.resumed_at = 0, 0.0, 0.0
+        self.logs: LogFollower | None = None
+        self.network: subprocess.Popen[bytes] | None = None
+        self.port: int | None = None
+        self.exit: dict[str, Any] | None = None
+
+    def launch(self) -> None:
+        spec, docker = self.spec, self.spec.app.runtime.driver == "docker"
+        if missing := required_capabilities(spec) - set(self.capabilities):
+            raise RuntimeError(f"shim no longer supports the admitted runtime: it lacks {', '.join(sorted(missing))}")
         try:
-            status = self.launch(request, pull=docker)
+            status = self.start(pull=docker)
         except ShimRejected as refusal:
-            # The shim refused this launch as a bad request (an invalid contract); retrying it
-            # cannot help. Stay alive reporting the reason instead of raising, so Ray does not
-            # crash-restart forever and the node learns why and can clean the allocation.
-            self.fatal = str(refusal)
-            logging.getLogger(__name__).warning("shim permanently refused launch of %s: %s", spec.name, refusal)
-            return
-        resumed = status.get("state") == "stopped" and self.resumable
-        if resumed:
-            # The actor started again (a Ray restart, a reboot) after this
-            # replica's container exited. The replayed launch starts nothing:
-            # start that same container again, as a health probe would.
+            if OWNERSHIP_REFUSAL not in str(refusal):
+                raise
+            # A record from before the node ledger replays a request formed again, which
+            # the shim refuses if it differs from the one it runs. The execution is still
+            # this allocation's: adopt it as it runs.
+            status = self.call({"operation": "inspect", "execution": spec.execution})
+            logging.getLogger(__name__).info("adopted the running execution of %s", spec.name)
+        if status.get("state") == "stopped" and self.resumable:
+            # Its container exited while nothing watched it (a restart, a reboot): the
+            # replayed launch starts nothing, so start that same container again.
             status = self.resume(status, timeout=None)
         state = status.get("state")
-        # A resume still being admitted continues in the daemon; readiness waits for it.
-        if state != "ready" and not (resumed and state == "starting"):
+        if state not in ("ready", "starting"):
             feature = "runtime-resume-v1" if docker else "runtime-resume-tee-v1"
             reason = ("its container exited and the shim did not start it again" if state == "stopped" and self.resumable
                 else f"its container exited; only the persistent shim with {feature} starts it again"
@@ -872,22 +1004,12 @@ class _ShimApp:
             raise RuntimeError(f"shim execution of {spec.name} is not running: {reason}; explicit cleanup is required")
         if docker and CONTAINER_NAME.fullmatch(str(status.get("runtime_id"))):
             self.logs = LogFollower(status["runtime_id"], spec.node_log_path())
-            self.logs.ensure()
-        self.port = status.get("port") or request["driver_options"]["port"]
+        self.port = status.get("port") or self.request["driver_options"]["port"]
         if not self.port:
             raise RuntimeError("shim did not report its assigned service port")
-        self.health_url = f"http://127.0.0.1:{self.port}{spec.app.health_path}"
-        self.network = None
         self.start_network()
-        deadline = time.monotonic() + spec.app.ready_timeout_s
-        while not self.application_ready():
-            # `starting` is a container being created or started, or a resume being admitted.
-            if time.monotonic() >= deadline or self.call({"operation": "inspect", "execution": spec.execution}).get(
-                    "state") not in ("ready", "starting"):
-                raise RuntimeError("shim app did not become healthy; allocation retained for confirmed cleanup")
-            time.sleep(0.5)
 
-    def launch(self, request: dict[str, Any], *, pull: bool) -> dict[str, Any]:
+    def start(self, *, pull: bool) -> dict[str, Any]:
         """Launches the allocation, or replays its launch, which finds the
         container it made and needs no image or registry.
 
@@ -897,7 +1019,7 @@ class _ShimApp:
         again. Only then is the image pulled, as `docker run` would."""
         name = self.spec.name
         try:
-            return self.call({"operation": "launch", "request": request})
+            return self.call({"operation": "launch", "request": self.request})
         except ShimRejected:
             raise  # a definitive refusal; neither a retry nor an image pull can help
         except RuntimeError as error:
@@ -905,14 +1027,13 @@ class _ShimApp:
                 raise self.launch_failed(error) from None
         pull_image(name, self.spec.app.image)
         try:
-            return self.call({"operation": "launch", "request": request})
+            return self.call({"operation": "launch", "request": self.request})
         except ShimRejected:
             raise
         except RuntimeError as error:
             raise self.launch_failed(error) from None
 
     def launch_failed(self, error: Exception) -> RuntimeError:
-        logging.getLogger(__name__).warning("shim did not launch %s: %s", self.spec.name, error)
         return RuntimeError(f"shim did not launch {self.spec.name} ({error}); if its allocation was stopped or "
                             "deleted, it needs explicit cleanup and a new generation")
 
@@ -925,9 +1046,10 @@ class _ShimApp:
                           timeout=timeout)
                 return
             # The Rust shim owns endpoints, grant verification, reconnect and
-            # stream drain. Ray supervises only this local process.
+            # stream drain. The bridge supervises only this local process.
             self.network = subprocess.Popen([spec.cluster.shim_binary, "--state-dir", spec.cluster.shim_state_dir,
                 "--node-id", socket.gethostname()], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            assert self.network.stdin is not None
             self.network.stdin.write(json.dumps(to_dict({"operation": "network", "execution": spec.execution,
                 "config": spec.cluster.shim_network})).encode())
             self.network.stdin.close()
@@ -965,11 +1087,10 @@ class _ShimApp:
             logging.getLogger(__name__).warning("shim resume failed for %s", self.spec.name)
             return status
 
-    def health(self) -> dict[str, Any]:
-        if self.fatal is not None:
-            return ReplicaHealth(name=self.spec.name, spec=spec_hash(self.spec), executor=ExecutorKind.SHIM,
-                execution=self.spec.execution, machine=socket.gethostname(), ready=False, fatal=self.fatal).dump()
+    def probe(self) -> ReplicaHealth:
         status = self.call({"operation": "inspect", "execution": self.spec.execution})
+        if status.get("exit"):
+            self.exit = status["exit"]
         if status.get("state") == "stopped" and self.resumable:
             status = self.resume(status)
         if status.get("state") == "ready" and (self.spec.cluster.shim_daemon or
@@ -987,51 +1108,41 @@ class _ShimApp:
         ready = status.get("state") == "ready" and self.application_ready()
         if ready and self.resumes and time.monotonic() - self.resumed_at >= RESUME_STABLE_S:
             self.resumes, self.resume_at = 0, 0.0
-        return ReplicaHealth(name=self.spec.name, spec=spec_hash(self.spec), executor=ExecutorKind.SHIM,
-            execution=self.spec.execution,
-            gpus=self.gpus, port=self.port, machine=socket.gethostname(),
-            management_ready=status.get("state") == "ready", ready=ready).dump()
+        return self.health(port=self.port, management_ready=status.get("state") == "ready", ready=ready, exit=self.exit)
 
     def application_ready(self) -> bool:
         if self.spec.app.service_protocol is ServiceProtocol.HTTP1:
-            return _http_ok(self.health_url)
+            return _http_ok(f"http://127.0.0.1:{self.port}{self.spec.app.health_path}")
         try:
             with socket.create_connection(("127.0.0.1", self.port), timeout=3):
                 return True
         except OSError:
             return False
 
+    def close(self) -> None:
+        if self.network is not None and self.network.poll() is None:
+            self.network.terminate()
 
-ShimApp = ray.remote(_ShimApp)
 
-
-class _ProvisionedApp:
-    """Holds Ray resources; private creation credentials never enter the actor."""
-    # A permanent launch refusal; a non-fatal actor keeps this None.
-    fatal: str | None = None
-    def __init__(self, spec: AppReplicaSpec) -> None:
-        self.spec = spec
-        # Reported to Fleet, which requires the native launch to attach exactly these.
-        self.gpus = _granted_gpus() if spec.app.gpus else []
-        try:
-            status = self.call("allocate")
-        except ShimRejected as refusal:
-            # A permanent refusal: stay alive reporting it (see _ShimApp).
-            self.fatal = str(refusal)
-            logging.getLogger(__name__).warning("shim permanently refused allocation of %s: %s", spec.name, refusal)
-            return
-        if status.get("phase") not in ("reserved", "authorizing", "dispatched", "created"):
-            raise RuntimeError("native allocation requires explicit cleanup")
+class ProvisionedReplica(Replica):
+    """A native OpenShell replica: the shim holds its allocation; private creation
+    credentials never reach the bridge."""
 
     def call(self, operation: str, timeout: float | None = None, **fields: Any) -> dict[str, Any]:
         return invoke(self.spec.cluster.shim_binary, self.spec.cluster.shim_state_dir, socket.gethostname(),
             {"operation": operation, "execution": self.spec.execution, "driver": self.spec.app.runtime.driver, **fields},
             daemon=True, timeout=timeout)
 
-    def health(self) -> dict[str, Any]:
-        if self.fatal is not None:
-            return ReplicaHealth(name=self.spec.name, spec=spec_hash(self.spec), executor=ExecutorKind.SHIM,
-                execution=self.spec.execution, machine=socket.gethostname(), ready=False, fatal=self.fatal).dump()
+    def launch(self) -> None:
+        if self.call("allocate").get("phase") not in NATIVE_RESERVED:
+            raise RuntimeError("native allocation requires explicit cleanup")
+
+    def started(self, health: ReplicaHealth) -> bool:
+        """Its start is done once the shim holds its allocation: its compute and its
+        readiness are the owner's to bring about."""
+        return health.allocation_reserved or health.is_ready
+
+    def probe(self) -> ReplicaHealth:
         status = self.call("inspect")
         if self.spec.app.services and status.get("platform_ready"):
             try:
@@ -1041,13 +1152,19 @@ class _ProvisionedApp:
         # A local health verdict is independent of connector registration.
         # Fleet joins it with authenticated gateway policy readiness.
         ready = bool(self.spec.app.services and status.get("platform_ready") and status.get("application_ready"))
-        return ReplicaHealth(name=self.spec.name, spec=spec_hash(self.spec), executor=ExecutorKind.SHIM,
-            execution=self.spec.execution, machine=socket.gethostname(), ready=ready, gpus=self.gpus,
-            native_observation_base64=status.get("native_observation_base64"),
-            allocation_reserved=status.get("phase") in ("reserved", "authorizing", "dispatched", "created")).dump()
+        return self.health(ready=ready, native_observation_base64=status.get("native_observation_base64"),
+                           allocation_reserved=status.get("phase") in NATIVE_RESERVED)
 
 
-ProvisionedApp = ray.remote(_ProvisionedApp)
+# The phases of a native allocation that hold its reservation.
+NATIVE_RESERVED = ("reserved", "authorizing", "dispatched", "created")
+
+
+def replica(record: Allocation, spec: AppReplicaSpec, capabilities: list[str]) -> Replica:
+    """The runtime that supervises `record`'s execution of `spec`."""
+    if spec.app.native_access:
+        return ProvisionedReplica(spec)
+    return ShimReplica(spec, record.request or launch_request(spec), capabilities)
 
 
 def daemon_config(path: Path) -> ControlPlaneConfig:
@@ -1059,11 +1176,14 @@ def daemon_config(path: Path) -> ControlPlaneConfig:
     if not isinstance(data, dict):
         raise ValueError("apps.yaml must contain a mapping")
     return from_dict(ControlPlaneConfig, {key:data[key] for key in
-        ("shim_binary", "shim_state_dir", "shim_daemon", "shim_openshell", "shim_machine_labels", "shim_tee") if key in data})
+        ("shim_binary", "shim_state_dir", "shim_daemon", "shim_openshell", "shim_machine_labels", "shim_tee",
+         "shim_disk_helper") if key in data})
 
 
 def daemon_options(config: ControlPlaneConfig) -> dict[str, Any]:
-    options = {"machine": machine_options(config)} if config.shim_machine_labels or config.shim_tee else {}
+    options: dict[str, Any] = {"machine": machine_options(config)} if config.shim_machine_labels or config.shim_tee else {}
+    if config.shim_disk_helper is not None:
+        options["disks"] = {"helper": config.shim_disk_helper}
     if config.shim_openshell is None:
         return options
     native = to_dict(config.shim_openshell)
