@@ -35,8 +35,8 @@ fs2 = "0.4"
 prost-native = { package = "prost", version = "0.14" }
 tonic-native = { package = "tonic", version = "0.14", features = ["transport", "tls-ring"] }
 # The OpenShell gateway, embedded in this process (ZactoAI fork: run_embedded).
-openshell-server = { git = "https://github.com/ZactoAI/openshell", rev = "40414ea7314fb660878784ba0de2da6b7172f025", default-features = false }
-openshell-core = { git = "https://github.com/ZactoAI/openshell", rev = "40414ea7314fb660878784ba0de2da6b7172f025", default-features = false }
+openshell-server = { git = "https://github.com/ZactoAI/openshell", rev = "240dd74f62853e215b221b06a2f76dac2e28bc34", default-features = false }
+openshell-core = { git = "https://github.com/ZactoAI/openshell", rev = "240dd74f62853e215b221b06a2f76dac2e28bc34", default-features = false }
 tokio-stream = { version = "0.1", features = ["net"] }
 trusted-shim = { git = "https://github.com/attestx/trusted-shim", branch = "main", features = ["ziren"] }
 

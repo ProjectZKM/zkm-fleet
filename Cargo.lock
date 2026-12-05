@@ -923,44 +923,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "aws-config"
-version = "1.13.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc9f8505240e2371ce912cb5b0c5f99754f32ba7187b77c6c6ba74b56f97f4fa"
-dependencies = [
- "aws-credential-types",
- "aws-runtime",
- "aws-sdk-sts",
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-json",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "aws-types",
- "bytes",
- "fastrand",
- "http 1.5.0",
- "time",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "aws-credential-types"
-version = "1.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "576e8da35751dc85409ec1cd15999f692c277a1fbe9336780fe6f15e49dd637d"
-dependencies = [
- "aws-smithy-async",
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "zeroize",
-]
-
-[[package]]
 name = "aws-lc-rs"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -982,279 +944,6 @@ dependencies = [
  "dunce",
  "fs_extra",
  "pkg-config",
-]
-
-[[package]]
-name = "aws-runtime"
-version = "1.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de8930c11353c72ae54aa24dc94d692df74d59814839cbaf8069d63dbcb4c519"
-dependencies = [
- "aws-credential-types",
- "aws-sigv4",
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "aws-types",
- "bytes",
- "bytes-utils",
- "fastrand",
- "http 1.5.0",
- "http-body 1.1.0",
- "percent-encoding",
- "pin-project-lite",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "aws-sdk-sts"
-version = "1.130.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a08c6cd0304172f42fcfd618a606f26fd00bd6cab248bc22a492f6c821b31dd1"
-dependencies = [
- "arc-swap",
- "aws-credential-types",
- "aws-runtime",
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-json",
- "aws-smithy-observability",
- "aws-smithy-query",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "aws-smithy-xml",
- "aws-types",
- "fastrand",
- "http 1.5.0",
- "regex-lite",
- "tracing",
-]
-
-[[package]]
-name = "aws-sigv4"
-version = "1.6.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c5aa04c533733a77879294f1854c27b3715cc50ea71756d1f6a958702b1a9fb"
-dependencies = [
- "aws-credential-types",
- "aws-smithy-http",
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "bytes",
- "form_urlencoded",
- "hex",
- "hmac 0.13.0",
- "http 1.5.0",
- "percent-encoding",
- "sha2 0.11.1",
- "time",
- "tracing",
-]
-
-[[package]]
-name = "aws-smithy-async"
-version = "1.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de681a9df7ff79823b759ee17061076ec049cd61a8fa28ece4293d89c9f6964e"
-dependencies = [
- "futures-util",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
-name = "aws-smithy-http"
-version = "0.64.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19af609dd5edf8b056cd0bb001c706c8b3b1458055328b334ec13d7f46f6aaa8"
-dependencies = [
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "bytes",
- "bytes-utils",
- "futures-core",
- "futures-util",
- "http 1.5.0",
- "http-body 1.1.0",
- "http-body-util",
- "percent-encoding",
- "pin-project-lite",
- "tracing",
-]
-
-[[package]]
-name = "aws-smithy-http-client"
-version = "1.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "203e36a754ced29dab0d710dab8c4fecf181d78f229e90fa6e75c6406ecb55a3"
-dependencies = [
- "aws-smithy-async",
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "h2 0.4.19",
- "http 1.5.0",
- "hyper 1.11.1",
- "hyper-rustls 0.27.10",
- "hyper-util",
- "pin-project-lite",
- "rustls 0.23.45",
- "rustls-native-certs 0.8.5",
- "rustls-pki-types",
- "tokio",
- "tokio-rustls 0.26.6",
- "tower 0.5.3",
- "tracing",
-]
-
-[[package]]
-name = "aws-smithy-json"
-version = "0.65.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b45f9fc77ffe92c92c341165a01a565bd30c39ecf5aa8c0719b41719009604f9"
-dependencies = [
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
-]
-
-[[package]]
-name = "aws-smithy-observability"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a416257d7b1b0f32a517a470a8c1dd354d8c4aa697ccab81a11a1e6cfb7418e3"
-dependencies = [
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "tracing",
-]
-
-[[package]]
-name = "aws-smithy-query"
-version = "0.64.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "165f6265342a313ad6f7a1ac17a0cdba30c522039d3f41d8d6871ce8a2b34ecd"
-dependencies = [
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "aws-smithy-xml",
- "urlencoding",
-]
-
-[[package]]
-name = "aws-smithy-runtime"
-version = "1.16.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ed38b842f93dd8220cc8816750c72ce914b22c6eb3df02beb9632333ccb366d"
-dependencies = [
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-http-client",
- "aws-smithy-observability",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "bytes",
- "fastrand",
- "http 1.5.0",
- "http-body 1.1.0",
- "http-body-util",
- "pin-project-lite",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "aws-smithy-runtime-api"
-version = "1.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20b0ce5fd8f8ec576f6737cf9a3a02172fddad2b90b8874577a4647fab11425c"
-dependencies = [
- "aws-smithy-async",
- "aws-smithy-runtime-api-macros",
- "aws-smithy-types",
- "bytes",
- "http 1.5.0",
- "pin-project-lite",
- "tokio",
- "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "aws-smithy-runtime-api-macros"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce237f890a2283c9b328955c3b0918d2d5bf66a1cb6ceccd36a0047246fbc6e6"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "aws-smithy-schema"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7ef30d39e131651359b60a1c560de9a9502a4c3754172ab2d6e8734fe21bcba"
-dependencies = [
- "aws-smithy-runtime-api",
- "aws-smithy-types",
- "http 1.5.0",
-]
-
-[[package]]
-name = "aws-smithy-types"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2085f9721fb3755821f8db7611a67ed15f4d6fdba6785b4db8ed7cd18eebee0f"
-dependencies = [
- "base64-simd",
- "bytes",
- "bytes-utils",
- "futures-core",
- "http 1.5.0",
- "http-body 1.1.0",
- "http-body-util",
- "itoa",
- "pin-project-lite",
- "ryu",
- "serde",
- "time",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "aws-smithy-xml"
-version = "0.64.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "590fdc1a70546b2f7f2061c42eaf173fb6f26d935330d069edc04dbd8f01d924"
-dependencies = [
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "xmlparser",
-]
-
-[[package]]
-name = "aws-types"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba0d970d3947bb064d2ae1d823efa186c1dbde88f88afa8f6549946e5d8deee"
-dependencies = [
- "aws-credential-types",
- "aws-smithy-async",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "rustc_version 0.4.1",
- "tracing",
 ]
 
 [[package]]
@@ -1477,16 +1166,6 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
-
-[[package]]
-name = "base64-simd"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "339abbe78e73178762e23bea9dfd08e697eb3f3301cd4be981c0f78ba5859195"
-dependencies = [
- "outref",
- "vsimd",
-]
 
 [[package]]
 name = "base64ct"
@@ -1797,16 +1476,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "bytes-utils"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dafe3a8757b027e2be6e4e5601ed563c55989fcf1546e933c66c8eb3a058d35"
-dependencies = [
- "bytes",
- "either",
 ]
 
 [[package]]
@@ -5934,7 +5603,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openshell-bootstrap"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "bytes",
  "miette",
@@ -5951,7 +5620,7 @@ dependencies = [
 [[package]]
 name = "openshell-core"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5990,11 +5659,9 @@ dependencies = [
 [[package]]
 name = "openshell-credential-issuer"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "async-trait",
- "aws-config",
- "aws-sdk-sts",
  "futures",
  "hyper-util",
  "jsonwebtoken 10.4.0",
@@ -6019,7 +5686,7 @@ dependencies = [
 [[package]]
 name = "openshell-crypto"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "aws-lc-rs",
  "jsonwebtoken 10.4.0",
@@ -6038,7 +5705,7 @@ dependencies = [
 [[package]]
 name = "openshell-driver-db-credstore"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6054,7 +5721,7 @@ dependencies = [
 [[package]]
 name = "openshell-driver-kubernetes-secrets"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "clap",
  "futures",
@@ -6075,7 +5742,7 @@ dependencies = [
 [[package]]
 name = "openshell-driver-vault"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "clap",
  "futures",
@@ -6098,7 +5765,7 @@ dependencies = [
 [[package]]
 name = "openshell-extension-core"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "hyper-util",
  "serde",
@@ -6111,7 +5778,7 @@ dependencies = [
 [[package]]
 name = "openshell-gateway-interceptors"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "json-patch 1.4.0",
  "metrics",
@@ -6131,7 +5798,7 @@ dependencies = [
 [[package]]
 name = "openshell-isolation-interface"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "openshell-core",
  "serde",
@@ -6143,7 +5810,7 @@ dependencies = [
 [[package]]
 name = "openshell-ocsf"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "chrono",
  "serde",
@@ -6157,7 +5824,7 @@ dependencies = [
 [[package]]
 name = "openshell-otel"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6189,7 +5856,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "hickory-proto 0.26.4",
  "miette",
@@ -6203,7 +5870,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy-schema"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "miette",
  "noyalib",
@@ -6216,7 +5883,7 @@ dependencies = [
 [[package]]
 name = "openshell-prover"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "glob",
  "include_dir",
@@ -6225,13 +5892,12 @@ dependencies = [
  "openshell-policy-schema",
  "owo-colors",
  "serde",
- "z3",
 ]
 
 [[package]]
 name = "openshell-providers"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "glob",
  "noyalib",
@@ -6247,7 +5913,7 @@ dependencies = [
 [[package]]
 name = "openshell-sandbox-backend"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6279,7 +5945,7 @@ dependencies = [
 [[package]]
 name = "openshell-server"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -6366,7 +6032,7 @@ dependencies = [
 [[package]]
 name = "openshell-supervisor-control"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "openshell-core",
  "openshell-otel",
@@ -6384,7 +6050,7 @@ dependencies = [
 [[package]]
 name = "openshell-supervisor-middleware"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "futures",
  "miette",
@@ -6401,7 +6067,7 @@ dependencies = [
 [[package]]
 name = "openshell-supervisor-middleware-builtins"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=40414ea7314fb660878784ba0de2da6b7172f025#40414ea7314fb660878784ba0de2da6b7172f025"
+source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
 dependencies = [
  "async-trait",
  "miette",
@@ -6518,12 +6184,6 @@ checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
 dependencies = [
  "num-traits",
 ]
-
-[[package]]
-name = "outref"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 
 [[package]]
 name = "owo-colors"
@@ -8091,12 +7751,6 @@ dependencies = [
  "memchr",
  "regex-syntax",
 ]
-
-[[package]]
-name = "regex-lite"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "regex-syntax"
@@ -11119,12 +10773,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "urlencoding"
-version = "2.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
-
-[[package]]
 name = "utf8_iter"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11241,12 +10889,6 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
-
-[[package]]
-name = "vsimd"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "vstd"
@@ -11935,12 +11577,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "xmlparser"
-version = "0.13.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
-
-[[package]]
 name = "yamux"
 version = "0.13.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11996,25 +11632,6 @@ dependencies = [
  "quote",
  "syn 3.0.6",
  "synstructure 0.14.0",
-]
-
-[[package]]
-name = "z3"
-version = "0.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "602314e47f55c051a0844ae386f20fdb22a36d8475bea38a2c222eb411749f58"
-dependencies = [
- "log",
- "z3-sys",
-]
-
-[[package]]
-name = "z3-sys"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c38c58e9de00b081506ec9266daccca60bfb315d0fdd8d709317cc1b835d81c"
-dependencies = [
- "pkg-config",
 ]
 
 [[package]]
