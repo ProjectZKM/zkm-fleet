@@ -1152,7 +1152,6 @@ const APP_COLS: &[out::TableColumn] = &[
     col("CPU LIMIT", "/resources/cpu_limit"),
     col("MEMORY LIMIT GB", "/resources/memory_limit_gb"),
     col("NODE", "/resources/nodes"),
-    col("LAST JOB", "last_at"),
     col("DETAIL", "detail"),
     col("IMAGE", "image"),
 ];
