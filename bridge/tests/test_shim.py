@@ -530,6 +530,29 @@ def test_cleanup_treats_an_unowned_refused_allocation_as_cleaned(tmp_path, monke
     assert not book2.read(s.name).cleaned
 
 
+def test_a_new_generation_has_the_shim_delete_the_previous_one_first(tmp_path, monkeypatch):
+    # The node's record can say cleaned while the shim still runs that generation; the shim
+    # gives the allocation to the next one only after it deletes it, so bind has it deleted.
+    s = spec(tmp_path); book = shim.RuntimeBook(tmp_path / "runtimes")
+    first = book.bind(s, "first")
+    record = book.read(s.name); record.cleaned = True; book.write(s.name, record)
+    call = Mock(return_value={"cleaned": True}); monkeypatch.setattr(shim, "invoke", call)
+    second = book.bind(s, "second")
+    assert call.call_count == 1
+    assert call.call_args.args[3] == {"operation": "delete", "execution": first.execution}
+    assert second.execution.generation == first.execution.generation + 1
+    # The shim holding another execution of the allocation leaves its launch to refuse.
+    record = book.read(s.name); record.cleaned = True; book.write(s.name, record)
+    call.side_effect = shim.ShimRejected(shim.OWNERSHIP_REFUSAL)
+    assert book.bind(s, "third").execution.generation == second.execution.generation + 1
+    # A delete the shim cannot confirm binds nothing.
+    record = book.read(s.name); record.cleaned = True; book.write(s.name, record)
+    call.side_effect = RuntimeError("offline")
+    with pytest.raises(RuntimeError):
+        book.bind(s, "fourth")
+    assert book.read(s.name).execution.lease_id == "third"
+
+
 def test_cleanup_waits_for_the_grace_the_app_was_launched_with(tmp_path, monkeypatch):
     s = spec(tmp_path)
     s = replace(s, app=replace(s.app, stop_timeout_s=600))

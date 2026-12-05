@@ -684,6 +684,8 @@ configuration changes. Directly
 editing a live app's runtime cannot replace its running allocation. An uncertain shim launch or
 cleanup retains its reservation and never falls back to Docker directly. A stopped
 or lost shim execution needs explicit cleanup and a new generation to run again.
+Before it binds a Docker allocation's new generation, the node has the shim delete the
+previous one, so a generation the shim still runs never holds the allocation from the next.
 With the persistent shim (`runtime-resume-v1`), a Docker runtime whose container
 exited is started again in place: by a health probe, and when a restarted bridge
 takes it up again, after a reboot for example. A TEE runtime is started again the same way when the

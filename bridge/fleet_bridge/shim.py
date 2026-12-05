@@ -428,12 +428,18 @@ class RuntimeBook:
             return bound
         if previous and previous.execution.lease_id == command_id:
             raise ValueError("completed allocation cannot be relaunched by replay")
+        if not spec.cluster.shim_binary or not spec.cluster.shim_state_dir:
+            raise ValueError("shim is not configured")
+        if previous and previous.driver == spec.app.runtime.driver == "docker":
+            # Every generation of a Docker allocation runs in the same shim slot, which the
+            # shim gives the next one only once the slot's own is deleted. The node's record
+            # can say cleaned while the shim still runs it; the shim's delete settles that.
+            self.delete(previous.execution, binary=spec.cluster.shim_binary, state_dir=spec.cluster.shim_state_dir,
+                        daemon=spec.cluster.shim_daemon, driver="docker", timeout=previous.stop_timeout_s + 120)
         execution = RuntimeIdentity(namespace=spec.app.namespace, workload=spec.app.app,
             allocation_id=spec.allocation_id, lease_id=command_id,
             generation=previous.execution.generation + 1 if previous else 1,
             node_id=socket.gethostname())
-        if not spec.cluster.shim_binary or not spec.cluster.shim_state_dir:
-            raise ValueError("shim is not configured")
         bound = replace(spec, execution=execution, launch_revision=revision)
         self.write(spec.name, Allocation(executor=ExecutorKind.SHIM, execution=execution,
             spec=binding_hash(spec), binary=spec.cluster.shim_binary, state_dir=spec.cluster.shim_state_dir,
@@ -460,22 +466,30 @@ class RuntimeBook:
             # Bind-before-actor failures still need a durable cancellation fence.
             invoke(record.binary, record.state_dir, socket.gethostname(),
                 {"operation": "allocate", "execution": record.execution, "driver": record.driver}, daemon=record.daemon)
+        self.delete(record.execution, binary=record.binary, state_dir=record.state_dir, daemon=record.daemon,
+                    driver=record.driver, timeout=record.stop_timeout_s + 120)
+        record.cleaned = True
+        self.write(name, record)
+
+    @staticmethod
+    def delete(execution: RuntimeIdentity, *, binary: str, state_dir: str, daemon: bool, driver: str, timeout: float) -> None:
+        """Has the shim delete `execution`, which it confirms; deleting a deleted one does nothing."""
         try:
-            result = invoke(record.binary, record.state_dir, socket.gethostname(),
-                {"operation": "delete", "execution": record.execution, **({"driver": record.driver} if record.driver != "docker" else {})},
-                daemon=record.daemon, timeout=record.stop_timeout_s + 120)
+            result = invoke(binary, state_dir, socket.gethostname(),
+                {"operation": "delete", "execution": execution, **({"driver": driver} if driver != "docker" else {})},
+                daemon=daemon, timeout=timeout)
         except ShimRejected as refusal:
             # The shim does not own this execution: a launch it refused (an invalid contract)
             # left an allocation it never took, so there is nothing of this execution to clean.
-            # Record it cleaned so the app can be deleted and re-enabled; a running container
-            # always belongs to the execution the shim does own, cleaned under that record.
+            # A running container always belongs to the execution the shim does own.
             if OWNERSHIP_REFUSAL not in str(refusal):
                 raise
-            result = {"cleaned": True}
+            logging.getLogger(__name__).warning("shim holds another execution of allocation %s/%s/%s; "
+                "nothing of generation %s to delete", execution.namespace, execution.workload,
+                execution.allocation_id, execution.generation)
+            return
         if result.get("cleaned") is not True:
             raise RuntimeError("shim cleanup is not confirmed")
-        record.cleaned = True
-        self.write(name, record)
 
 
 def launch_limits(spec: AppReplicaSpec) -> dict[str, int | None]:
