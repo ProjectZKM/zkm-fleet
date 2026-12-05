@@ -71,7 +71,7 @@ Both run their worker beside a Ziren GPU server in the stock GPU image, with
 ## Access, policy and TEEs
 
 - **OpenShell** is the access layer for the Docker and TEE drivers; without user rules
-  it adds no limits beyond the driver's. Its gateway is the `openshell` Compose profile
+  it adds no limits beyond the driver's. The scheduler runs its gateway
   ([installation](docs/installation.md#openshell-gateway)).
 - **Policy**: the scheduler can embed Rail's policy evaluation, with proofs from a remote
   proof guest ([central policy ledger](docs/reference.md#central-policy-ledger),

@@ -2,11 +2,11 @@
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -47,33 +47,26 @@ def test_scheduler_health_check_allows_a_slow_start(control_compose):
     assert "--start-period=300s" in healthcheck.split(" CMD ")[0]
 
 
-@pytest.mark.parametrize("control_compose", ["openshell"], indirect=True)
-def test_openshell_gateway_keeps_control_host_and_health_port_private(control_compose):
+def test_the_embedded_openshell_gateway_is_reached_only_through_the_https_gateway(control_compose):
     services = control_compose["services"]
-    assert "trustee-as" not in services
-    gateway = services["openshell-gateway"]
-    assert gateway["profiles"] == ["openshell"]
-    upstream = re.search(r'\[\[package\]\]\nname = "openshell-core"\n.*?source = "[^"]+#([0-9a-f]+)"',
-                         (ROOT / "Cargo.lock").read_text(), re.S)
-    assert upstream and gateway["image"].endswith(":" + upstream[1])
-    assert gateway["user"] == services["scheduler"]["user"] == "12345:12346"
-    assert gateway["read_only"] and "ALL" in gateway["cap_drop"]
-    assert len(gateway["ports"]) == 1
-    assert gateway["ports"][0]["host_ip"] == "127.0.0.1"
-    assert gateway["ports"][0]["target"] == 17670
-    mounts = {v["target"]: v for v in gateway["volumes"]}
-    assert set(mounts) == {"/etc/openshell", "/var/lib/openshell", "/run/zkm-fleet/openshell"}
-    assert mounts["/etc/openshell"]["read_only"]
-    socket = next(v for v in services["scheduler"]["volumes"]
-                  if v["target"] == "/run/zkm-fleet/openshell")
-    assert socket["source"] == mounts[socket["target"]]["source"]
-    # Image copy-up must not reset the operator-initialized UID on empty volumes.
-    for volume in (socket, mounts[socket["target"]], mounts["/var/lib/openshell"]):
-        assert volume["volume"]["nocopy"]
-    command = gateway["command"]
-    assert "--disable-tls" not in command
-    for flag in ("--enable-mtls-auth", "--enable-operator-auth"):
-        assert command[command.index(flag) + 1] == "true"
+    scheduler, gateway = services["scheduler"], services["gateway"]
+    # The scheduler publishes only its loopback API; the gateway's 17670 stays on the network,
+    # under the name its server certificate carries.
+    assert [p["published"] for p in scheduler["ports"]] == ["9191"]
+    assert scheduler["ports"][0]["host_ip"] == "127.0.0.1"
+    assert scheduler["networks"]["fleet"]["aliases"] == ["openshell-gateway"]
+    # The OpenShell gateway trusts forwarded client certificates from this fixed address only.
+    assert gateway["networks"]["fleet"]["ipv4_address"] == "172.28.250.12"
+    envoy = yaml.safe_load((ROOT / "deploy/gateway.yaml.in").read_text())
+    hcm = envoy["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
+    assert hcm["forward_client_cert_details"] == "SANITIZE_SET"
+    assert hcm["set_current_client_cert_details"] == {"cert": True}
+    routes = hcm["route_config"]["virtual_hosts"][0]["routes"]
+    assert {"prefix": "/openshell."} in [r["match"] for r in routes]
+    assert next(r for r in routes if r["match"] == {"prefix": "/openshell."})["route"]["cluster"] == "openshell"
+    cluster = next(c for c in envoy["static_resources"]["clusters"] if c["name"] == "openshell")
+    tls = cluster["transport_socket"]["typed_config"]
+    assert tls["sni"] == "openshell-gateway"
 
 
 @pytest.mark.parametrize("control_compose", ["trustee"], indirect=True)

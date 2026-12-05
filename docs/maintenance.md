@@ -343,7 +343,7 @@ Nothing here monitors itself. Check these on a schedule, such as a five-minute t
 and alert when they change:
 
 - **Control host:** the gateway's `/healthz`; the scheduler, MCP, Postgres and gateway
-  containers running, and `openshell-gateway` and `trustee-as` where enabled; no
+  containers running, and `trustee-as` where enabled; no
   repeated `job dispatch retained durable intents` in the scheduler log (a [blocked scale](#an-app-is-stuck-starting-failed-or-a-job-waits-on-quota));
   the root disk under 90%, since upgrades stage about 400 MB in /tmp.
 - **Each node:** READY in `fleetctl node`, with a fresh heartbeat and the expected
@@ -411,8 +411,8 @@ has:
 
 Back up the control host's Postgres and `data_dir` together, since batch records and
 app intents are under `data_dir/workloads/` and the policy ledger is in
-`data_dir/policy`, and keep tokens private. Where they're enabled, back up the
-`openshell-data` and `trustee-data` volumes too ([installation](installation.md#openshell-gateway)).
+`data_dir/policy`, and keep tokens private. With the [OpenShell gateway](installation.md#openshell-gateway),
+`data_dir` also holds its database. Where it's enabled, back up the `trustee-data` volume too.
 Across any update, keep `etc/`, Postgres, the control `data_dir`, those volumes and
 each node's `work/`, and back them up first: rollbacks restore programs, not data.
 Delete old build packages and logs only after checking running processes and rollback
