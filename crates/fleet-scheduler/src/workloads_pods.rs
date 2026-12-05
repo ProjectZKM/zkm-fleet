@@ -109,7 +109,7 @@ impl Pod {
 
 /// A pod's settings, as `PUT /apps/{app}/pods/{key}` gives them. A new pod needs
 /// its shape; a change keeps what it does not give. A launch field set to null returns
-/// to its template's.
+/// to its template's, and a null `env` or `labels` clears it.
 #[derive(Default)]
 struct PodSettings {
     shape: Option<String>,
@@ -122,7 +122,11 @@ impl PodSettings {
     fn parse(body: &[u8]) -> anyhow::Result<Self> {
         let invalid = |e: String| fail(400, format!("invalid pod: {e}"));
         let mut fields: serde_json::Map<String, Value> = serde_json::from_slice(body).map_err(|e| invalid(e.to_string()))?;
-        let mut take = |key: &str| fields.remove(key).filter(|v| !v.is_null());
+        if fields.get("shape").is_some_and(Value::is_null) {
+            return Err(invalid("a pod always has a shape".into()));
+        }
+        // A null map clears it, as a null launch field returns to the template's.
+        let mut take = |key: &str| fields.remove(key).map(|v| if v.is_null() { json!({}) } else { v });
         let shape = take("shape").map(serde_json::from_value).transpose().map_err(|e| invalid(e.to_string()))?;
         let env = take("env").map(serde_json::from_value).transpose().map_err(|e| invalid(e.to_string()))?;
         let labels = take("labels").map(serde_json::from_value).transpose().map_err(|e| invalid(e.to_string()))?;

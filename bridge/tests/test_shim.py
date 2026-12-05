@@ -1629,6 +1629,22 @@ def test_a_failed_pull_names_the_image(monkeypatch, pull, message):
         PULL_IMAGE("web-0", "web:1", 5)
 
 
+def test_a_public_pull_uses_no_registry_login(monkeypatch, tmp_path):
+    monkeypatch.setattr(shim, "pull_image", PULL_IMAGE)
+    login = tmp_path / "docker"
+    monkeypatch.setenv("DOCKER_CONFIG", str(login))
+    seen = {}
+    def run(args, **kwargs):
+        config = kwargs["env"]["DOCKER_CONFIG"]
+        seen.update(args=args, config=config, files=os.listdir(config))
+        return Mock(returncode=0, stdout="", stderr="")
+    monkeypatch.setattr(shim.subprocess, "run", run)
+    shim.pull_public("agents@m1", "agent:1")
+    assert seen["args"] == ["docker", "--host=unix:///var/run/docker.sock", "pull", "--", "agent:1"]
+    # An empty client configuration of its own, gone after the pull.
+    assert seen["config"] != str(login) and seen["files"] == [] and not os.path.exists(seen["config"])
+
+
 REFUSED = RuntimeError("shim daemon unavailable or rejected operation")
 
 

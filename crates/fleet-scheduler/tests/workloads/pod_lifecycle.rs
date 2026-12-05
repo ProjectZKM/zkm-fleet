@@ -289,6 +289,12 @@ async fn a_pod_carries_its_own_launch_over_a_template_without_image_or_user() {
     assert_eq!(status, StatusCode::CREATED, "{a1}");
     assert_eq!(a1["launch"]["image"], "openclaw:1");
     assert_eq!(a1["launch"]["disk_target"], "/home/node");
+    // A null env or labels clears it; a pod always has a shape.
+    let (_, a1) = call(&c, "PUT", &path("a1", ""), json!({"env":{"A":"1"},"labels":{"t":"x"}})).await;
+    assert_eq!((&a1["env"], &a1["labels"]), (&json!(["A"]), &json!({"t":"x"})));
+    let (status, a1) = call(&c, "PUT", &path("a1", ""), json!({"env":null,"labels":null})).await;
+    assert_eq!((status, &a1["env"], &a1["labels"], &a1["shape"]), (StatusCode::OK, &json!([]), &json!({}), &json!("small")));
+    assert_eq!(call(&c, "PUT", &path("a1", ""), json!({"shape":null})).await.0, StatusCode::BAD_REQUEST);
 
     // Its node runs its effective template, named by that template's own hash.
     let create = c.inner.lock().commands.open().find(|o| o.created().is_some()).cloned().unwrap();

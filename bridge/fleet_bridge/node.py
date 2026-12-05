@@ -610,6 +610,9 @@ class NodeExecutor:
         image = spec.disk_bytes or 0
         if disk is not None and disk.disk_bytes > image:
             raise ValueError(f"a pod's disk does not shrink: it holds {disk.disk_bytes / 2**30:g} GiB of image")
+        # Its image as anyone may pull it, before anything changes: a pod runs only public
+        # images, never one the node holds or pulls with its own registry login.
+        shim.pull_public(pod.name, spec.app.image)
         # The disk first: a pod keeps it while stopped. Its run's share is claimed anew.
         self._stop_pod(pod)
         self.ledger.claim(pod.disk_holder, Need(disk_bytes=image), replace=True)
