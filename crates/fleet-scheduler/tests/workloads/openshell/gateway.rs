@@ -111,6 +111,10 @@ fn credentials(root: &Path, allow_driver_config: bool, extra: &str) {
     }
     config.push_str(extra);
     std::fs::write(root.join("gateway.toml"), config).unwrap();
+    // Fleet refuses certificates others may write, whatever the umask.
+    for name in ["ca.pem", "client.pem"] {
+        std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
 }
 
 pub(super) async fn start(
@@ -175,9 +179,6 @@ pub(super) async fn start_at(
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    for name in ["ca.pem", "client.pem"] {
-        std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
-    }
     let client = operator(root, api_port, || {
         assert!(
             gateway.try_wait().unwrap().is_none(),
@@ -229,6 +230,8 @@ pub(super) struct Embedded {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<anyhow::Result<()>>,
     envoy: String,
+    /// The gateway's own listener, which the scheduler calls as an operator.
+    pub api_port: u16,
     /// Envoy's HTTPS listener, the stand-in for port 8905.
     pub envoy_port: u16,
     pub ca: Vec<u8>,
@@ -293,7 +296,7 @@ pub(super) async fn start_embedded(
         .unwrap();
     assert!(run.status.success(), "docker run: {}", String::from_utf8_lossy(&run.stderr));
     let ca = std::fs::read(root.join("ca.pem")).unwrap();
-    let embedded = Embedded { stop: Some(stop), task, envoy, envoy_port, ca };
+    let embedded = Embedded { stop: Some(stop), task, envoy, api_port, envoy_port, ca };
     tokio::time::timeout(Duration::from_secs(60), async {
         while tokio::net::TcpStream::connect(("127.0.0.1", envoy_port)).await.is_err() {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -327,7 +330,7 @@ impl Embedded {
         String::from_utf8_lossy(&out.stderr).into_owned()
     }
 
-    pub(super) async fn stop(mut self) {
+    pub(super) async fn stop(&mut self) {
         let _ = Command::new("docker").args(["rm", "-f", &self.envoy]).output();
         self.stop.take().unwrap().send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(30), &mut self.task)

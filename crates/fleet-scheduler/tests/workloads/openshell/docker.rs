@@ -52,10 +52,26 @@ impl Drop for DockerScope {
     }
 }
 
+/// The gateway under test: the pinned stock binary, or the one the scheduler embeds.
+enum Gateway {
+    Stock(tokio::process::Child),
+    Embedded(gateway::Embedded),
+}
+impl Gateway {
+    async fn stop(&mut self) {
+        match self {
+            Gateway::Stock(process) => process.kill().await.unwrap(),
+            Gateway::Embedded(embedded) => embedded.stop().await,
+        }
+    }
+}
+
+/// `supervisor_port` is where supervisors reach the gateway: its own port, or Envoy's.
 async fn driver(
     root: &Path,
     socket: &Path,
     port: u16,
+    supervisor_port: u16,
     scope: &DockerScope,
     allow_driver_config: bool,
 ) -> tokio::process::Child {
@@ -66,7 +82,7 @@ async fn driver(
     let supervisor =
         std::env::var("OPENSHELL_TEST_SUPERVISOR_IMAGE").expect("pinned supervisor image");
     std::fs::write(root.join("driver.toml"), format!(
-        "sandbox_label={:?}\ngrpc_endpoint=\"https://127.0.0.1:{port}\"\nsupervisor_network_mode=\"host\"\nguest_tls_ca={:?}\nsandbox_runtime_image={runtime:?}\nsupervisor_image={supervisor:?}\nallow_driver_config={allow_driver_config}\n",
+        "sandbox_label={:?}\ngrpc_endpoint=\"https://127.0.0.1:{supervisor_port}\"\nsupervisor_network_mode=\"host\"\nguest_tls_ca={:?}\nsandbox_runtime_image={runtime:?}\nsupervisor_image={supervisor:?}\nallow_driver_config={allow_driver_config}\n",
         scope.0, root.join("ca.pem")
     )).unwrap();
     let log = std::fs::File::create(root.join("driver.log")).unwrap();
@@ -101,22 +117,30 @@ async fn driver(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires stock gateway/driver binaries, supervisor with shim socket helper, pinned images, Docker and openssl"]
 async fn stock_docker_startup_reaches_gateway_readiness_and_cleans_up_offline() {
-    startup(Mode::Http).await;
+    startup(Mode::Http, false).await;
+}
+
+/// The same launch with the gateway the scheduler embeds: supervisors reach it only
+/// through the packaged Envoy, with the tokens it mints for their sandboxes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the stock driver binary, supervisor with shim socket helper, pinned images, Docker and openssl"]
+async fn docker_supervisors_reach_the_embedded_gateway_through_envoy() {
+    startup(Mode::Http, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires stock gateway/driver binaries, supervisor with shim socket helper, pinned images, Docker and openssl"]
 async fn stock_docker_tcp_services_require_banner_and_drain_on_revocation() {
-    startup(Mode::Tcp).await;
+    startup(Mode::Tcp, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires stock gateway/driver binaries, supervisor with shim socket helper, pinned images, Docker and openssl"]
 async fn stock_docker_ingress_logs_exec_and_durable_volume() {
-    startup(Mode::Services).await;
+    startup(Mode::Services, false).await;
 }
 
-async fn startup(mode: Mode) {
+async fn startup(mode: Mode, embedded: bool) {
     let tcp = mode == Mode::Tcp;
     let services_mode = mode == Mode::Services;
     let service_names: Vec<String> = if services_mode {
@@ -192,9 +216,15 @@ async fn startup(mode: Mode) {
     let path = compute_socket.clone();
     let compute = tokio::spawn(async move { crate::openshell::serve(cc, path).await.unwrap() });
     socket_ready(&compute_socket).await;
-    let api_port = gateway::port();
-    let (mut gateway_process, mut gateway) =
-        gateway::start_at(&root, &compute_socket, api_port, services_mode).await;
+    let (mut gateway_process, mut gateway, api_port, supervisor_port) = if embedded {
+        let (embedded, client) = gateway::start_embedded(&root, c.clone()).await;
+        let (api, envoy) = (embedded.api_port, embedded.envoy_port);
+        (Gateway::Embedded(embedded), client, api, envoy)
+    } else {
+        let api_port = gateway::port();
+        let (process, client) = gateway::start_at(&root, &compute_socket, api_port, services_mode).await;
+        (Gateway::Stock(process), client, api_port, api_port)
+    };
     let gateway_config = crate::config::OpenShellGatewayConfig {
         endpoint: format!("https://127.0.0.1:{api_port}"),
         ca_file: root.join("ca.pem"),
@@ -206,7 +236,7 @@ async fn startup(mode: Mode) {
         assert!(late.0.set(crate::openshell::StockGateway::new(&gateway_config).unwrap()).is_ok());
     }
     let native_socket = root.join("native.sock");
-    let mut native = driver(&root, &native_socket, api_port, &scope, services_mode).await;
+    let mut native = driver(&root, &native_socket, api_port, supervisor_port, &scope, services_mode).await;
     let state = root.join("shim");
     let shim_socket = state.join("control.sock");
     let start_daemon = || {
@@ -300,7 +330,7 @@ async fn startup(mode: Mode) {
         }),
     )
     .await;
-    assert_eq!(response.status(), 200);
+    // json_body reports a refusal's status and reason.
     let prepared = json_body(response).await;
     let bytes = STANDARD
         .decode(prepared["create_request_base64"].as_str().unwrap())
@@ -513,7 +543,7 @@ async fn startup(mode: Mode) {
         stop.cancel();
         daemon.await.unwrap();
         native.kill().await.unwrap();
-        gateway_process.kill().await.unwrap();
+        gateway_process.stop().await;
         compute.abort();
         http.abort();
         return;
@@ -526,7 +556,7 @@ async fn startup(mode: Mode) {
         stop.cancel();
         daemon.await.unwrap();
         native.kill().await.unwrap();
-        gateway_process.kill().await.unwrap();
+        gateway_process.stop().await;
         compute.abort();
         http.abort();
         return;
@@ -823,7 +853,7 @@ async fn startup(mode: Mode) {
     .await
     .expect("lost Fleet owner must revoke joined readiness");
     // Cleanup must not require the gateway or central ledger to be available.
-    gateway_process.kill().await.unwrap();
+    gateway_process.stop().await;
     observer.refresh(&c).await;
     assert_eq!(published(), 0);
     observation.abort();

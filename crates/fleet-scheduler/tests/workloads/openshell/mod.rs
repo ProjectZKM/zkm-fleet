@@ -797,7 +797,7 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
         child.kill().await.unwrap();
         child.wait().await.unwrap();
     }
-    if let Some((gateway, _)) = embedded {
+    if let Some((mut gateway, _)) = embedded {
         gateway.stop().await;
     }
     stop.cancel();
