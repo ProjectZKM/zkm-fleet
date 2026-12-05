@@ -1042,6 +1042,30 @@ def test_env_once_goes_into_one_generation_and_only_its_names_are_kept(agents):
     assert set_pod(agents, "s2", env_once={"TOKEN": "secret-2"})[0]["generation"] == 2
 
 
+def test_a_policy_bound_pod_is_reported_as_its_reservation_for_the_scheduler_to_launch(agents, monkeypatch):
+    apps = yaml.safe_load(agents.apps_file.read_text())
+    apps.update(shim_daemon=True, shim_openshell={"socket": "/run/openshell.sock", "admission_policy": "approved",
+                                                   "ledger_endpoint": "http://127.0.0.1:8905"})
+    apps["apps"] = [pod_app(access_policy_sha256="a" * 64, services=["app"])]
+    agents.apps_file.write_text(yaml.safe_dump(apps))
+    monkeypatch.setattr(shim, "capabilities", lambda _: [*CAPABILITIES, "shim-openshell-access-v1",
+                        "shim-openshell-services-v1", shim.POD_NATIVE_DISKS_CAPABILITY])
+    # Fleet holds its launch to what it keeps of it, which a one-off environment is not.
+    assert "without env_once" in set_pod(agents, "s0", env_once={"TOKEN": "t"})[1]
+    monkeypatch.setattr(FakeReplica, "probe", lambda self: self.health(ready=False, allocation_reserved=True))
+    assert set_pod(agents, "s1") == ({"pod": "m1", "state": "starting", "generation": 1}, None)
+    assert agents.runtimes.read("agents@m1").request is None, "the scheduler, not the node, makes its launch"
+    run = agents.ledger.get("pod:agents@m1")
+    assert (run.cpus, run.memory_bytes) == (0, GIB), "its shape's CPUs and memory limit"
+    step(agents, "agents@m1")
+    [instance] = agents.report()["runtime_instances"]
+    assert (instance["entry_name"], instance["ready"], instance["execution"]["allocation_id"]) == ("agents", False, "m1")
+    monkeypatch.setattr(FakeReplica, "probe", lambda self: self.health(ready=True, allocation_reserved=True))
+    step(agents, "agents@m1")
+    [instance] = agents.report()["runtime_instances"]
+    assert instance["ready"] and instance["services"] == ["app"]
+
+
 def test_a_pod_command_carried_out_before_a_restart_is_not_repeated(agents):
     params = pod_params(agents, env_once={"TOKEN": "t"})
     first = agents.set_pod(params, "s1")

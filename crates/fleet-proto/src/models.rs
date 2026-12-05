@@ -492,8 +492,10 @@ impl RegisterAppRequest {
 
     /// An app's `pods`: at most `max` pods, each with its disk at
     /// `disk_target` and one of `shapes`. Its pods run on shim Docker as `kind: app`,
-    /// without GPUs, replicas, extensions or a native policy, on `port_base: 0` with a
-    /// `container_port`, as a numeric `user` that owns their disks.
+    /// without GPUs, mounts or replicas, on `port_base: 0` with a `container_port`, as a numeric
+    /// `user` that owns their disks. With an access policy or `extensions` they are
+    /// policy-bound: they run their image's own entrypoint and workdir as their policy's
+    /// user, and each pod may give its own payload for the extensions named.
     /// The node checks the same.
     pub fn validate_pods(spec: &serde_json::Map<String, Value>) -> anyhow::Result<()> {
         let Some(pods) = spec.get("pods").filter(|m| !m.is_null()) else { return Ok(()) };
@@ -501,12 +503,14 @@ impl RegisterAppRequest {
         let entry = crate::workload::Entry(&value);
         let user = entry.0.get("user").filter(|u| !u.is_null());
         anyhow::ensure!(entry.is_container() && entry.0["runtime"] == serde_json::json!({"executor":"shim","driver":"docker"})
-            && !entry.native_access() && entry.0.get("extensions").is_none_or(Value::is_null)
+            && entry.0["mandates"].is_null() && entry.0.get("mounts").is_none_or(|m| m.as_array().is_some_and(Vec::is_empty))
+            && !(entry.native_access() && ["entrypoint", "workdir"].iter().any(|k| !entry.0[*k].is_null()))
             && entry.0["port_base"].as_u64() == Some(0) && entry.0["container_port"].as_u64().is_some()
             && entry.0["replicas"].as_u64().is_none_or(|r| r == 0) && entry.gpus().is_none_or(|g| g == 0.0)
             && user.is_none_or(|u| u.as_str().is_some_and(crate::workload::valid_pod_user)),
-            "pods run on shim Docker as kind: app, without GPUs, replicas, extensions or a native policy, on port_base 0 with \
-            a container_port, as a numeric user uid:gid other than root that owns their disks (the app's, or each pod's own)");
+            "pods run on shim Docker as kind: app, without GPUs, mounts or replicas, on port_base 0 with a container_port, \
+            as a numeric user uid:gid other than root that owns their disks (the app's, or each pod's own); policy-bound, \
+            with their image's own entrypoint and workdir");
         let fields = pods.as_object().ok_or_else(|| anyhow::anyhow!("pods must be an object"))?;
         anyhow::ensure!(fields.keys().all(|k| ["max", "disk_target", "shapes"].contains(&k.as_str())),
             "pods takes max, disk_target and shapes");
@@ -603,10 +607,14 @@ impl RegisterAppRequest {
             anyhow::ensure!(!attached || matches!(spec["runtime"]["driver"].as_str(), Some("docker" | "openshell")),
                 "native GPUs and durable mounts require a non-TEE driver");
             anyhow::ensure!(spec.get("mounts").is_none_or(Self::valid_durable_mounts), "invalid durable mounts");
-            anyhow::ensure!(gpus.is_some_and(|g| g >= 0.0 && g <= Self::MAX_NATIVE_ATTACHMENTS as f64 && g.fract() == 0.0)
-                && spec.get("cpus").and_then(Value::as_u64).is_some_and(|v| v > 0 && v <= u32::MAX as u64 / 1000)
-                && spec.get("memory_gb").and_then(Value::as_f64).is_some_and(|v| v.is_finite() && v * (1u64 << 30) as f64 >= (6 * 1024 * 1024) as f64 && v * ((1u64 << 30) as f64) < u64::MAX as f64)
-                && ["port_base", "entrypoint", "user", "workdir", "shm_gb"].iter().all(|k| !spec.contains_key(*k))
+            // A policy-bound pod takes its resources from its shape and runs as its policy's
+            // user, which owns its disk, without a host port: `validate_pods` checks those.
+            let pod = spec.get("pods").is_some_and(|p| !p.is_null());
+            anyhow::ensure!(gpus.or(pod.then_some(0.0)).is_some_and(|g| g >= 0.0 && g <= Self::MAX_NATIVE_ATTACHMENTS as f64 && g.fract() == 0.0)
+                && (pod || spec.get("cpus").and_then(Value::as_u64).is_some_and(|v| v > 0 && v <= u32::MAX as u64 / 1000)
+                    && spec.get("memory_gb").and_then(Value::as_f64).is_some_and(|v| v.is_finite() && v * (1u64 << 30) as f64 >= (6 * 1024 * 1024) as f64 && v * ((1u64 << 30) as f64) < u64::MAX as f64)
+                    && ["port_base", "user"].iter().all(|k| !spec.contains_key(*k)))
+                && ["entrypoint", "workdir", "shm_gb"].iter().all(|k| !spec.contains_key(*k))
                 && spec.get("volumes").is_none_or(|v| v.as_array().is_some_and(|a| a.is_empty()))
                 // A native node holds no application credential: the caller sends its own.
                 && spec.get("ingress").and_then(Value::as_object).is_none_or(|i| i.values().all(|r| r.get("bearer_env").is_none_or(Value::is_null)))

@@ -300,6 +300,9 @@ impl Shape<'_> {
 /// A node whose bridge runs pods of apps with pods: its shim isolates and gives disks,
 /// and it has a disk budget for them.
 pub const PODS_CAPABILITY: &str = "shim-pods-v1";
+/// A node whose shim gives a policy-bound pod (an access policy or extensions) its disk
+/// through the native OpenShell driver.
+pub const POD_NATIVE_DISKS_CAPABILITY: &str = "shim-openshell-disks-v1";
 
 /// A pod's key, which its client picks: lowercase letters, digits and `-`, at most 63.
 /// It is its execution's allocation id.
@@ -322,7 +325,7 @@ pub fn pod_template(entry: &Value) -> Value {
 }
 
 /// What a pod may set of its own launch, over its app's template.
-pub const POD_LAUNCH: [&str; 7] = ["image", "entrypoint", "command", "workdir", "user", "health_path", "disk_target"];
+pub const POD_LAUNCH: [&str; 8] = ["image", "entrypoint", "command", "workdir", "user", "health_path", "disk_target", "extensions"];
 
 /// A numeric `uid:gid`, neither of them root: the user a pod runs as and owns its disk.
 pub fn valid_pod_user(user: &str) -> bool {
@@ -350,11 +353,17 @@ pub fn validate_pod_launch(launch: &serde_json::Map<String, Value>) -> Result<()
             "user" => value.as_str().is_some_and(valid_pod_user),
             "health_path" => value.as_str().is_some_and(|p| p.starts_with('/') && p.len() <= 1024
                 && !p.chars().any(|c| c.is_whitespace() || c.is_control())),
+            // Payloads for extensions its app's template names; see `pod_extensions_allowed`.
+            "extensions" => value.as_object().is_some_and(|e| e.len() <= 8 && e.iter().all(|(k, v)| v.is_object()
+                && k.len() <= 64 && k.starts_with(|c: char| c.is_ascii_lowercase())
+                && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+                && value.to_string().len() <= 65536),
             _ => return Err(format!("{key}: a pod sets only {}", POD_LAUNCH.join(", "))),
         };
         if !ok {
             return Err(format!("invalid {key}: image a reference, entrypoint a string, command a list of strings, \
-                workdir and disk_target absolute container paths, user a numeric uid:gid other than root, health_path a path"));
+                workdir and disk_target absolute container paths, user a numeric uid:gid other than root, health_path a path, \
+                extensions an object of at most 8 payload objects"));
         }
     }
     Ok(())
@@ -366,6 +375,11 @@ pub fn pod_effective(template: &Value, launch: &serde_json::Map<String, Value>) 
     for (key, value) in launch {
         if key == "disk_target" {
             effective["pods"]["disk_target"] = value.clone();
+        } else if key == "extensions" {
+            // Each payload replaces the template's for its key.
+            for (name, payload) in value.as_object().into_iter().flatten() {
+                effective["extensions"][name.as_str()] = payload.clone();
+            }
         } else {
             effective[key.as_str()] = value.clone();
         }
@@ -373,9 +387,18 @@ pub fn pod_effective(template: &Value, launch: &serde_json::Map<String, Value>) 
     effective
 }
 
-/// Whether `effective` can run: it names an image and a user.
+/// Whether every extension a pod's `launch` gives a payload for is one its app's
+/// `template` names: the template, which an administrator sets, says which exist.
+pub fn pod_extensions_allowed(template: &Value, launch: &serde_json::Map<String, Value>) -> bool {
+    launch.get("extensions").and_then(Value::as_object).into_iter().flatten()
+        .all(|(name, _)| template["extensions"].get(name).is_some_and(Value::is_object))
+}
+
+/// Whether `effective` can run: it names an image and a user, and when policy-bound
+/// keeps its image's entrypoint and workdir, which the native driver runs.
 pub fn pod_launchable(effective: &Value) -> bool {
     effective["image"].as_str().is_some_and(|i| !i.is_empty()) && effective["user"].as_str().is_some_and(valid_pod_user)
+        && !(Entry(effective).native_access() && ["entrypoint", "workdir"].iter().any(|k| !effective[*k].is_null()))
 }
 
 /// A template's revision: the SHA-256 of its canonical JSON. The node computes the same.
@@ -509,6 +532,7 @@ impl NodeReport {
         let has = |cap: &str| self.runtime_capabilities.iter().any(|v| v == cap);
         if !entry.runtime_capability().is_none_or(has) { return false; }
         if entry.pods().is_some() && !has(PODS_CAPABILITY) { return false; }
+        if entry.pods().is_some() && entry.native_access() && !has(POD_NATIVE_DISKS_CAPABILITY) { return false; }
         // A legacy bound record cannot silently become an unbound launch.
         if !entry.0["mandates"].is_null() { return false; }
         if let Some(extensions) = entry.0.get("extensions") {

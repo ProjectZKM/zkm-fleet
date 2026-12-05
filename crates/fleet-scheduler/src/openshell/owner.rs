@@ -346,6 +346,7 @@ fn launch_request(r: &Reservation, bundle: &PolicyBundle) -> Result<LaunchReques
         "policy": bundle.policy,
         "trust": {"attestation": {"mode": "skip_non_tee"}, "policy_proof": "not_required", "attestation_proof": "not_required"},
         "services": services, "driver_options": options, "gpus": r.gpus, "mounts": or("mounts", json!([])),
+        "disks": or("disks", json!([])),
     });
     if spec["access_policy_sha256"].is_string() {
         launch["access_policy_sha256"] = spec["access_policy_sha256"].clone();
@@ -354,6 +355,14 @@ fn launch_request(r: &Reservation, bundle: &PolicyBundle) -> Result<LaunchReques
         launch["extensions"] = spec["extensions"].clone();
     }
     serde_json::from_value(launch).map_err(|_| Error::InvalidInput)
+}
+
+/// Whether a native policy runs its process as `user`, a pod's numeric `uid:gid`.
+fn runs_as(native_policy_base64: &str, user: &serde_json::Value) -> bool {
+    let process = STANDARD.decode(native_policy_base64).ok()
+        .and_then(|raw| SandboxPolicy::decode(raw.as_slice()).ok())
+        .and_then(|policy| policy.process);
+    process.is_some_and(|p| user.as_str() == Some(&format!("{}:{}", p.run_as_user, p.run_as_group)))
 }
 
 /// One attempt to get `r` created. Every step repeats safely: activation with
@@ -386,6 +395,9 @@ async fn launch(
                     let bundle = selection.bundle().map_err(|_| "its policy is invalid")?;
                     let launch = launch_request(&r, &bundle)
                         .map_err(|_| "its entry has no launch on this path (a TEE driver, or a setting the native profile lacks)")?;
+                    if !launch.disks.is_empty() && !runs_as(&selection.policy.native_policy_base64, &r.spec["user"]) {
+                        return Err("its policy must run it as its user, run_as_user and run_as_group its uid and gid: its disk is theirs");
+                    }
                     let policy = c.policy.clone().ok_or("the policy ledger is not configured")?;
                     let (controller, e, context, root) =
                         (c.clone(), r.execution.clone(), selection.policy.context.0.clone(), selection.root().to_owned());

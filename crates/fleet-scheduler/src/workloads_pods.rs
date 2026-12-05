@@ -5,8 +5,8 @@
 //! sends that node one SET_POD command whenever that changes; the node reports how it is.
 use super::*;
 use fleet_proto::model::v1::PodReport;
-use fleet_proto::workload::{pod_effective, pod_launchable, pod_template, revision, valid_pod_key, validate_pod_launch,
-    Resources, Shape, POD_LAUNCH};
+use fleet_proto::workload::{disk_image_bytes, pod_effective, pod_extensions_allowed, pod_launchable, pod_template, revision,
+    valid_pod_key, validate_pod_launch, Resources, Shape, POD_LAUNCH};
 use serde::Deserialize;
 
 /// The most environment variables and labels a pod has.
@@ -86,18 +86,19 @@ impl Pod {
     }
     /// Its runtime instance while it runs ready on a live node: the execution identity
     /// (allocation `key`, its generation) and services the data router reaches it by.
-    fn instance(&self, i: &WorkloadState) -> Option<Value> {
+    /// A policy-bound pod's also needs its launch's policy route ready (`routed`).
+    fn instance(&self, i: &WorkloadState, routed: impl Fn(&fleet_proto::model::v1::RuntimeInstance) -> bool) -> Option<Value> {
         if self.state != "running" {
             return None;
         }
         let worker = i.workers.get(&self.node).filter(|w| !w.ended && w.report.ready && now() - w.seen < 30.0)?;
         worker.report.runtime_instances.iter()
             .find(|r| r.ready && r.entry_name == self.app && r.execution.namespace == self.namespace
-                && r.execution.allocation_id == self.key && r.execution.generation == self.generation)
+                && r.execution.allocation_id == self.key && r.execution.generation == self.generation && routed(r))
             .map(|r| json!({"execution": r.execution, "services": r.services}))
     }
-    fn value(&self, latest: &str, i: &WorkloadState) -> Value {
-        json!({"runtime_instance": self.instance(i),"app": self.app, "key": self.key, "namespace": self.namespace, "tag": self.tag, "node": self.node,
+    fn value(&self, latest: &str, instance: Option<Value>) -> Value {
+        json!({"runtime_instance": instance,"app": self.app, "key": self.key, "namespace": self.namespace, "tag": self.tag, "node": self.node,
             "shape": self.shape, "env": self.env.keys().collect::<Vec<_>>(), "labels": self.labels,
             "launch": self.launch, "revision": self.revision,
             "latest": self.revision == latest, "desired": self.desired,
@@ -105,6 +106,31 @@ impl Pod {
             "generation": self.generation, "error": self.error, "exit": self.exit, "env_once_keys": self.env_once_keys,
             "updated_at": (self.updated_at > 0.0).then_some(self.updated_at), "created_at": self.created_at})
     }
+}
+
+/// What Fleet admits a policy-bound pod's launch on `worker` as, with the quota allocation
+/// it runs under: its pod's effective template with its own environment, its shape's limits
+/// and its disk, as the shim's own drivers run a pod. None unless pod `key` of app `entry`
+/// in `namespace` is to run on `worker`.
+pub(super) fn native_pod_launch(i: &WorkloadState, worker: &str, entry: &str, namespace: &str, key: &str)
+    -> Option<(Value, String)> {
+    let m = i.pods.get(&pod_id(entry, key)).filter(|m| m.node == worker && m.namespace == namespace && m.desired == "running")?;
+    let effective = pod_effective(&i.revisions.get(&m.revision)?.template, &m.launch);
+    let pods = Entry(&effective).pods()?;
+    let shape = pods.shape(&m.shape)?;
+    let mut env = effective["env"].as_object().cloned().unwrap_or_default();
+    env.extend(m.env.iter().map(|(k, v)| (k.clone(), json!(v))));
+    // Its home and temporary files are on its disk.
+    for name in ["HOME", "TMPDIR"] {
+        env.entry(name).or_insert_with(|| json!(pods.disk_target()));
+    }
+    let mut spec = effective.clone();
+    spec["env"] = Value::Object(env);
+    spec["cpus"] = json!(shape.0["cpu_limit"].as_f64().unwrap_or(shape.cpus()));
+    spec["memory_gb"] = json!(shape.memory_limit_gb());
+    spec["disks"] = json!([{"name": "home", "target": pods.disk_target(),
+        "bytes": disk_image_bytes(shape.disk_gb(), shape.bytes_per_inode()), "bytes_per_inode": shape.bytes_per_inode()}]);
+    Some((spec, m.allocation()))
 }
 
 /// A pod's settings, as `PUT /apps/{app}/pods/{key}` gives them. A new pod needs
@@ -348,9 +374,13 @@ impl WorkloadController {
                 m.launch.insert(key, value);
             }
         }
+        if !pod_extensions_allowed(&template, &m.launch) {
+            return Err(fail(400, "extensions: a pod gives payloads only for the extensions its app's template names"));
+        }
         let effective = pod_effective(&template, &m.launch);
         if !pod_launchable(&effective) {
-            return Err(fail(400, "a pod runs an image as a numeric user other than root: give image and user, or have the app's template give them"));
+            return Err(fail(400, "a pod runs an image as a numeric user other than root: give image and user, or have the app's template give them; \
+                a policy-bound pod runs its image's own entrypoint and workdir"));
         }
         // A pod that has started has its disk, made for its user at its home.
         if m.disk_owner.as_ref().is_some_and(|owner| *owner != disk_owner(&effective)) {
@@ -406,9 +436,18 @@ impl WorkloadController {
             m.revision = self.pin(&app)?;
         }
         let template = self.template_of(&m.revision).ok_or_else(|| fail(409, "the pod's revision is gone"))?;
+        if !pod_extensions_allowed(&template, &m.launch) {
+            return Err(fail(409, "the pod gives payloads for extensions its revision's template does not name: \
+                set its extensions anew first"));
+        }
         let effective = pod_effective(&template, &m.launch);
         if !pod_launchable(&effective) {
-            return Err(fail(409, "the pod has no image or user: give them to it, or to the app's template"));
+            return Err(fail(409, "the pod has no image or user, or is policy-bound with an entrypoint or workdir: give it an image and user, \
+                or have the app's template give them"));
+        }
+        // Fleet holds a policy-bound pod's launch to what it keeps of it, which a one-off environment is not.
+        if Entry(&effective).native_access() && !start.env_once.is_empty() {
+            return Err(fail(400, "env_once: a policy-bound pod starts with its own environment only"));
         }
         let shape = Entry(&effective).pods().and_then(|s| s.shape(&m.shape)).ok_or_else(|| fail(409, "the pod's shape is gone"))?;
         // A pod its node holds has its disk there already; one already up has its room.
@@ -633,6 +672,13 @@ impl WorkloadController {
         self.fleet.release_job(&m.namespace, &m.allocation()).await
     }
 
+    /// Pod `m` as its client sees it: with its runtime instance once that is reachable, a
+    /// policy-bound pod's once its launch's policy route is ready too.
+    fn pod_value(&self, m: &Pod, latest: &str, i: &WorkloadState) -> Value {
+        let native = i.revisions.get(&m.revision).is_some_and(|r| Entry(&pod_effective(&r.template, &m.launch)).native_access());
+        m.value(latest, m.instance(i, |r| !native || self.native_route_ready(i, r)))
+    }
+
     /// `/apps/{app}/pods[/{key}[/start|/stop]]` of app `app`, an app with pods.
     pub(super) async fn pod_request(&self, app: &WorkloadTemplate, path: &[&str], q: &BTreeMap<String, String>,
         method: &Method, request: Request,
@@ -646,14 +692,14 @@ impl WorkloadController {
             return Err(fail(400, format!("invalid pod key {key:?}: lowercase letters, digits and -, at most 63")));
         }
         let body = |limit| async move { to_bytes(request.into_body(), limit).await.map_err(anyhow::Error::from) };
-        let view = |m: &Pod| Json(m.value(&latest, &self.inner.lock())).into_response();
+        let view = |m: &Pod| Json(self.pod_value(m, &latest, &self.inner.lock())).into_response();
         match (method, key, path.get(1).copied()) {
             (&Method::GET, None, None) => {
                 let label = q.get("label").map(|l| l.split_once('=').unwrap_or((l, "")));
                 let i = self.inner.lock();
                 let pods: Vec<Value> = i.pods.values()
                     .filter(|m| m.app == app.name && label.is_none_or(|(k, v)| m.labels.get(k).is_some_and(|l| l == v)))
-                    .map(|m| m.value(&latest, &i)).collect();
+                    .map(|m| self.pod_value(m, &latest, &i)).collect();
                 Ok(Json(pods).into_response())
             }
             (&Method::GET, Some(key), None) => Ok(view(&self.pod(&app.name, key)?)),
