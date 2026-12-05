@@ -50,7 +50,8 @@ pub struct PolicyGatewayConfig {
     pub program_elf: PathBuf,
     pub program_sha256: String,
     pub program_vkey: String,
-    /// Remote policy-receipt worker. When absent, preflight admission is disabled.
+    /// Remote policy-receipt worker. When absent, preflight admission is disabled, and
+    /// OpenShell admits its launches and execs on native decisions, with no proof.
     #[serde(default)]
     pub preflight: Option<PreflightConfig>,
     /// Stock gateway compute extension, embedded in this scheduler process.
@@ -179,8 +180,8 @@ impl SchedulerConfig {
                     "invalid preflight proof-network configuration");
             }
             if let Some(o) = &policy.openshell {
-                anyhow::ensure!(!o.embedded_args.is_empty() && !o.admission_policy.is_empty()
-                    && policy.preflight.is_some(), "OpenShell requires the gateway's arguments, an admission policy and a remote proof network");
+                anyhow::ensure!(!o.embedded_args.is_empty() && !o.admission_policy.is_empty(),
+                    "OpenShell requires the gateway's arguments and an admission policy");
                 if let Some(g) = &o.gateway { g.validate()?; }
             }
         }

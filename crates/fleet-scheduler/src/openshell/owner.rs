@@ -504,8 +504,8 @@ pub(crate) fn native_rules_hash(policy: &AppPolicy) -> Result<String> {
     Ok(deterministic_policy_hash(&native))
 }
 
-/// `PUT /apps/NAME/policy` and the `policy` of `POST /apps`.
-pub(crate) fn set_app_policy(
+/// `PUT /apps/NAME/policy` and the `policy` of `POST /apps`. Storing it proves the change.
+pub(crate) async fn set_app_policy(
     c: &WorkloadController,
     namespace: &str,
     app: &str,
@@ -522,13 +522,36 @@ pub(crate) fn set_app_policy(
     let launches = launches(c).ok().filter(|l| l.control.is_some()).ok_or(Error::Unavailable)?;
     selection.check(spec)?;
     if store {
+        prove_change(c, &launches, namespace, app, Some(&selection.policy)).await?;
         launches.select(selection)?;
     }
     Ok(())
 }
 
+/// `DELETE /apps/NAME/policy`: proves the removal, then removes it.
+pub(crate) async fn unset_app_policy(c: &WorkloadController, namespace: &str, app: &str) -> Result<()> {
+    prove_change(c, launches(c)?.as_ref(), namespace, app, None).await?;
+    remove_app_policy(c, namespace, app)
+}
+
+/// When its app is deleted.
 pub(crate) fn remove_app_policy(c: &WorkloadController, namespace: &str, app: &str) -> Result<()> {
     launches(c)?.deselect(namespace, app)
+}
+
+async fn prove_change(
+    c: &WorkloadController,
+    launches: &Launches,
+    namespace: &str,
+    app: &str,
+    to: Option<&AppPolicy>,
+) -> Result<()> {
+    let prover = c.policy.as_ref().and_then(|p| p.prover.clone()).ok_or(Error::Unavailable)?;
+    let from = launches.selection(namespace, app);
+    prover
+        .policy_change(&PolicyChange { namespace, app, from: from.as_ref().map(|s| &s.policy), to })
+        .await
+        .map_err(|_| Error::Unavailable)
 }
 
 /// `GET /apps/NAME/policy`: what is selected, never the policy's modules, data,

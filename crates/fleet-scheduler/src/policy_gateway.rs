@@ -1,6 +1,10 @@
 //! Central policy administration and scoped node authorization on Fleet's
 //! existing gateway. The guest is pinned; this service only verifies proofs.
-use crate::{config::SchedulerConfig, workloads::WorkloadController};
+use crate::{
+    config::SchedulerConfig,
+    openshell::{OpenShellProver, Unproven},
+    workloads::WorkloadController,
+};
 use axum::{
     extract::{Path, State},
     http::{header, StatusCode},
@@ -24,7 +28,7 @@ use trusted_shim::{
     contracts::{ExecutionIdentity, ProofKind, Validity},
     ledger::{LedgerPermission, PreflightWorker, SqliteLedger},
     ledger_transport::{ExecutionAuthority, LedgerService},
-    proof::ProgramRef,
+    proof::{ProgramRef, ReceiptVerifier},
     rail::{Error, EvaluationRequest, PolicyBundle, Result},
     ziren::ZirenGroth16Verifier,
 };
@@ -36,7 +40,10 @@ pub struct PolicyGateway {
     elf: Vec<u8>,
     permits: Arc<Semaphore>,
     pub(crate) preflight: Option<Arc<PreflightWorker>>,
-    pub(crate) network: Option<Arc<dyn trusted_shim::proof::ProofNetwork>>,
+    /// Proves OpenShell's launches, execs and policy changes.
+    pub(crate) prover: Option<Arc<dyn OpenShellProver>>,
+    /// No proof network: `prover` is [`Unproven`], and nothing is proved.
+    unproven: bool,
     pub(crate) openshell: Option<Arc<crate::openshell::Launches>>,
 }
 
@@ -50,7 +57,8 @@ impl PolicyGateway {
             elf: vec![],
             permits: Arc::new(Semaphore::new(16)),
             preflight: None,
-            network: None,
+            prover: None,
+            unproven: false,
             openshell: None,
         })
     }
@@ -83,7 +91,13 @@ impl PolicyGateway {
             program_sha256: p.program_sha256.clone(),
             verifying_key_sha256: hex::encode(Sha256::digest(vkey)),
         };
-        let verifier = Arc::new(ZirenGroth16Verifier::new(program.clone(), &p.program_vkey)?);
+        // OpenShell without a proof network admits the ledger's native decisions unproven.
+        let unproven = p.preflight.is_none() && p.openshell.is_some();
+        let verifier: Arc<dyn ReceiptVerifier> = if unproven {
+            Arc::new(Unproven)
+        } else {
+            Arc::new(ZirenGroth16Verifier::new(program.clone(), &p.program_vkey)?)
+        };
         let dir = cfg.data_dir.join("policy");
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => (),
@@ -100,7 +114,7 @@ impl PolicyGateway {
             program.clone(),
             verifier,
         )?);
-        let network: Option<Arc<dyn trusted_shim::proof::ProofNetwork>> = if let Some(config) = &p.preflight {
+        let prover: Option<Arc<dyn OpenShellProver>> = if let Some(config) = &p.preflight {
             fleet_proto::initialize_tls();
             let channel = trusted_shim::ledger_transport::RemoteLedger::endpoint(&config.endpoint)?
                 .connect_lazy();
@@ -117,10 +131,12 @@ impl PolicyGateway {
                 )?)?;
             }
             Some(Arc::new(network))
+        } else if unproven {
+            Some(Arc::new(Unproven))
         } else {
             None
         };
-        let preflight = network.as_ref().map(|n| Arc::new(PreflightWorker::new(ledger.clone(), n.clone())));
+        let preflight = prover.as_ref().map(|n| Arc::new(PreflightWorker::new(ledger.clone(), n.clone())));
         let openshell = p.openshell.as_ref().map(|o| {
             let launches = crate::openshell::Launches::open(&dir.join("openshell"), o.admission_policy.clone())?;
             Ok::<_, anyhow::Error>(Arc::new(match &o.gateway {
@@ -135,7 +151,8 @@ impl PolicyGateway {
             elf,
             permits: Arc::new(Semaphore::new(16)),
             preflight,
-            network,
+            prover,
+            unproven,
             openshell,
         })))
     }
@@ -170,9 +187,9 @@ impl PolicyGateway {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_network(&mut self, network: Arc<dyn trusted_shim::proof::ProofNetwork>) {
+    pub(crate) fn test_network(&mut self, network: Arc<dyn OpenShellProver>) {
         self.preflight = Some(Arc::new(PreflightWorker::new(self.ledger.clone(), network.clone())));
-        self.network = Some(network);
+        self.prover = Some(network);
     }
 }
 
@@ -363,11 +380,15 @@ async fn stage(
 async fn request(State(c): State<Arc<WorkloadController>>, Path(id): Path<String>) -> Response {
     run(c, None, move |l| Ok(json!(l.request(&id)?))).await
 }
+/// Whether decisions are proved by a proof network.
+fn proved(c: &WorkloadController) -> bool {
+    c.policy.as_ref().is_some_and(|p| p.preflight.is_some() && !p.unproven)
+}
 async fn preflight(
     State(c): State<Arc<WorkloadController>>,
     Json(r): Json<PolicyStageRequest>,
 ) -> Response {
-    if c.policy.as_ref().is_none_or(|p| p.preflight.is_none()) {
+    if !proved(&c) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let request: EvaluationRequest = match serde_json::from_value(r.request.0) {
@@ -391,6 +412,9 @@ async fn preflight_receipt(
     State(c): State<Arc<WorkloadController>>,
     Path(id): Path<String>,
 ) -> Response {
+    if !proved(&c) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     run(c, None, move |l| {
         let state = l.preflight_receipt_state(&id)?;
         let receipt = l
@@ -495,6 +519,76 @@ mod tests {
             .unwrap()
             .endpoint = "http://example.com".into();
         assert!(cfg.validate().is_err());
+    }
+    #[tokio::test]
+    async fn openshell_without_a_proof_network_admits_native_decisions_unproven() {
+        use trusted_shim::{
+            ledger::PreflightReceiptState,
+            proof::{ProofRequest, ProofStatus},
+            rail::{rego::{engine_profile, policy_digest, RegorusEngine}, RuleEngine},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let elf = dir.path().join("guest.elf");
+        std::fs::write(&elf, b"\x7fELF-policy-fixture").unwrap();
+        let mut cfg: SchedulerConfig = serde_yaml::from_str(&format!(
+            "data_dir: {}\ncluster_token_file: cluster\ncontrol_addr: 127.0.0.1:0\n",
+            dir.path().display()
+        ))
+        .unwrap();
+        cfg.policy_gateway = Some(crate::config::PolicyGatewayConfig {
+            openshell: Some(crate::config::OpenShellConfig {
+                embedded_args: vec!["--config".into(), "/c".into()],
+                admission_policy: trusted_shim::openshell_gateway::resource_admission::DriverAdmissionConfig::default()
+                    .acknowledgement(),
+                gateway: None,
+            }),
+            program_elf: elf.clone(),
+            program_sha256: hex::encode(Sha256::digest(std::fs::read(elf).unwrap())),
+            program_vkey: "01".repeat(32),
+            preflight: None,
+        });
+        cfg.validate().unwrap();
+        let p = PolicyGateway::open(&cfg).unwrap().unwrap();
+        assert!(p.unproven && p.preflight.is_some());
+        let mut policy = PolicyBundle {
+            policy: trusted_shim::contracts::PolicyRef {
+                issuer: "fleet".into(), policy_id: "p".into(), version: 1, sha256: String::new(),
+            },
+            engine: engine_profile(),
+            modules: [("p.rego".into(), "package trusted\ndefault decision := {\"decision\":\"allow\",\"reason_codes\":[]}".into())].into(),
+            data: json!({}),
+        };
+        policy.policy.sha256 = policy_digest(&policy).unwrap();
+        let e = ExecutionIdentity {
+            namespace: "ns".into(), workload: "app".into(), allocation_id: "app-0".into(),
+            lease_id: "lease".into(), generation: 1, node_id: "node".into(),
+        };
+        let root = "0".repeat(64);
+        p.ledger.set_budget("b", 2).unwrap();
+        p.ledger.activate(&e, &policy, &json!({}), &root, "b").unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let request = |operation: &str, action: &str| EvaluationRequest {
+            state: None, execution: e.clone(), principal: "alice".into(), action_id: action.into(),
+            operation: operation.into(), resource: "app-0".into(), parameters: json!({}),
+            context: json!({}), previous_state_root: root.clone(), evaluated_at_unix: now,
+            validity: Validity { not_before: now, expires_at: now + 60 },
+        };
+        // A launch: the ledger takes the stand-in's receipt for the decision it staged, and only that.
+        let launch = request("runtime.create", "launch");
+        p.ledger.stage("launch", &launch, 1).unwrap();
+        let decision = RegorusEngine.evaluate(&policy, &launch).unwrap();
+        let prover = p.prover.clone().unwrap();
+        assert_eq!(prover.submit(&ProofRequest {
+            request_id: "launch".into(), program: p.program.clone(), witness: vec![1], expected_public_values: vec![],
+        }).await.unwrap(), "launch");
+        let ProofStatus::Complete(receipt) = prover.status("launch").await.unwrap() else { panic!() };
+        assert!(p.ledger.verify_reservation(&decision, b"forged", None).is_err());
+        let verified = p.ledger.verify_reservation(&decision, &receipt.encoded_receipt, None).unwrap();
+        p.ledger.commit_reservation(verified, None).unwrap();
+        // An exec: granted at once, and its receipt completes on the worker's next pass.
+        assert!(p.ledger.preflight("exec-1", &request("exec", "exec-1"), 1).unwrap().grant.is_some());
+        let worker = p.preflight.clone().unwrap();
+        assert_eq!(worker.advance("exec-1").await.unwrap(), PreflightReceiptState::Verified);
     }
     #[test]
     fn approved_guest_and_private_durable_ledger_are_required() {

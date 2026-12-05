@@ -841,11 +841,16 @@ A node report claiming `ready: true` alone cannot publish a native service.
 
 The scheduler runs the OpenShell gateway with Fleet as its compute driver. Enable it in
 the existing scheduler configuration, under `policy_gateway` alongside its approved
-program and remote `preflight` proof-network settings:
+program and the optional `preflight` proof network. With `preflight`, every launch waits
+for the proof of its policy decision and every exec's decision is proved in the background.
+Without it, the scheduler admits launches and execs on the ledger's native decisions, with
+the same budgets and grants, and proves nothing. Either way, a change of an app's policy is
+not proved: the scheduler's prover interface takes one before the change is stored, and
+neither prover proves it:
 
 ```yaml
 policy_gateway:
-  # Existing program_elf, program_sha256, program_vkey and preflight settings.
+  # Existing program_elf, program_sha256, program_vkey and optional preflight settings.
   openshell:
     # The gateway's own arguments; installation.md lists the Compose deployment's.
     embedded_args: [--config, /etc/zkm-fleet/openshell/gateway.toml, ...]
@@ -976,8 +981,8 @@ operation `exec` on resource `ALLOCATION`, for the principal the replica was
 launched for, with `parameters` `{command, user, stdin_sha256, timeout_seconds}`.
 An `allow` draws 1 from the launch's budget, its grant is consumed, and then the
 command runs; the reply adds `decision` with the decision's `job_id`, `policy`
-and `reason_codes`, and the decision's proof follows under that job, as for
-`POST /policy/preflight`. Any other decision answers 403 with `decision` and
+and `reason_codes`, and with a `preflight` proof network the decision's proof follows
+under that job, as for `POST /policy/preflight`. Any other decision answers 403 with `decision` and
 runs nothing; a spent budget answers 409.
 
 **Approvals.** When the policy answers `approval_required`, the 403 also carries
@@ -1681,7 +1686,7 @@ The optional SDK signer is a private hex-encoded secp256k1 key for deployments
 that require signed proof submissions. Files must be absolute, private, bounded
 and regular; no token/key discovery occurs. TLS verifies the OS trust roots;
 plain HTTP is restricted to numeric loopback tests. With no worker configuration,
-preflight admission returns 503. No local prover or extra gateway is started.
+preflight admission and its receipts return 503. No local prover or extra gateway is started.
 
 The scheduler drives up to four remote operations concurrently. Receipt states
 are `queued`, `proving`, `verified` and `failed`. Only the approved cryptographic

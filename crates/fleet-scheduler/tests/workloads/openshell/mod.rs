@@ -34,6 +34,15 @@ struct Network {
     forged: AtomicBool,
     reject_next: AtomicBool,
     public: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Each policy change proved: the app, and whether it had a policy before and after.
+    changes: Mutex<Vec<(String, bool, bool)>>,
+}
+#[async_trait::async_trait]
+impl crate::openshell::OpenShellProver for Network {
+    async fn policy_change(&self, c: &crate::openshell::PolicyChange<'_>) -> trusted_shim::Result<()> {
+        self.changes.lock().unwrap().push((c.app.into(), c.from.is_some(), c.to.is_some()));
+        Ok(())
+    }
 }
 #[async_trait::async_trait]
 impl trusted_shim::proof::ProofNetwork for Network {

@@ -156,7 +156,10 @@ decision := {"decision":"allow","reason_codes":[]} if {
         rules["native_policy_base64"] = json!(STANDARD.encode(SandboxPolicy { version: 1, ..Default::default() }.encode_to_vec()));
         assert_eq!(call(&c, &path, &owner, "PUT", rules).await.status(), 400);
     }
+    // Only a stored change is proved: a refused one is not.
+    assert!(network.changes.lock().unwrap().is_empty());
     let set = json_body(call(&c, &path, &owner, "PUT", body.clone()).await).await;
+    assert_eq!(*network.changes.lock().unwrap(), vec![("model".to_owned(), false, true)]);
     assert_eq!(set["policy"], json!(policy.policy));
     assert_eq!((set["budget"].as_str(), set["native_policy_sha256"].as_str()), (Some(crate::openshell::budget(&ns).as_str()), Some(hash.as_str())));
     // Neither the policy's rules and data nor its context come back.
@@ -294,6 +297,7 @@ decision := {"decision":"allow","reason_codes":[]} if {
     assert_eq!(stock.execs.lock().unwrap().len(), 2);
 
     assert_eq!(call(&c, &path, &owner, "DELETE", Value::Null).await.status(), 200);
+    assert_eq!(network.changes.lock().unwrap().last(), Some(&("model".to_owned(), true, false)));
     assert_eq!(call(&c, &path, &owner, "GET", Value::Null).await.status(), 404);
     worker.abort();
 }
@@ -317,7 +321,9 @@ async fn an_owner_creates_a_native_app_with_its_policy_in_one_request() {
     // A scheduler without the compute extension has nothing to launch a policy with.
     assert_eq!(scale_call(c.clone(), &owner, "POST", "/apps", app("agent")).await.status(), 400);
     let mut c = Arc::try_unwrap(c).ok().unwrap();
-    Arc::get_mut(c.policy.as_mut().unwrap()).unwrap().openshell = Some(Arc::new(
+    let p = Arc::get_mut(c.policy.as_mut().unwrap()).unwrap();
+    p.test_network(Arc::new(Network::default()));
+    p.openshell = Some(Arc::new(
         crate::openshell::Launches::open(&dir.path().join("launches"), admission()).unwrap().with_control(Arc::new(Stock::default())),
     ));
     let c = Arc::new(c);
