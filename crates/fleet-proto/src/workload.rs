@@ -321,6 +321,63 @@ pub fn pod_template(entry: &Value) -> Value {
     template
 }
 
+/// What a pod may set of its own launch, over its app's template.
+pub const POD_LAUNCH: [&str; 7] = ["image", "entrypoint", "command", "workdir", "user", "health_path", "disk_target"];
+
+/// A numeric `uid:gid`, neither of them root: the user a pod runs as and owns its disk.
+pub fn valid_pod_user(user: &str) -> bool {
+    user.split_once(':').is_some_and(|(uid, gid)| [uid, gid].iter().all(|id| (1..=10).contains(&id.len())
+        && id.bytes().all(|b| b.is_ascii_digit()) && id.bytes().any(|b| b != b'0')))
+}
+
+/// An absolute container path of plain names.
+pub fn valid_container_path(path: &str) -> bool {
+    path.len() <= 1024 && path.starts_with('/')
+        && path[1..].split('/').all(|p| !p.is_empty() && p != "." && p != ".."
+            && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@+-".contains(&b)))
+}
+
+/// Checks a pod's own launch fields, each as an app's own is.
+pub fn validate_pod_launch(launch: &serde_json::Map<String, Value>) -> Result<(), String> {
+    for (key, value) in launch {
+        let ok = match key.as_str() {
+            "image" => value.as_str().is_some_and(|i| !i.is_empty() && i.len() <= 512 && !i.starts_with('-')
+                && !i.chars().any(|c| c.is_whitespace() || c.is_control())),
+            "entrypoint" => value.as_str().is_some_and(|e| !e.is_empty() && e.len() <= 4096),
+            "command" => value.as_array().is_some_and(|c| c.len() <= 256 && c.iter().all(Value::is_string))
+                && value.to_string().len() <= 65536,
+            "workdir" | "disk_target" => value.as_str().is_some_and(valid_container_path),
+            "user" => value.as_str().is_some_and(valid_pod_user),
+            "health_path" => value.as_str().is_some_and(|p| p.starts_with('/') && p.len() <= 1024
+                && !p.chars().any(|c| c.is_whitespace() || c.is_control())),
+            _ => return Err(format!("{key}: a pod sets only {}", POD_LAUNCH.join(", "))),
+        };
+        if !ok {
+            return Err(format!("invalid {key}: image a reference, entrypoint a string, command a list of strings, \
+                workdir and disk_target absolute container paths, user a numeric uid:gid other than root, health_path a path"));
+        }
+    }
+    Ok(())
+}
+
+/// What a pod runs: its app's template with the pod's own launch over it.
+pub fn pod_effective(template: &Value, launch: &serde_json::Map<String, Value>) -> Value {
+    let mut effective = template.clone();
+    for (key, value) in launch {
+        if key == "disk_target" {
+            effective["pods"]["disk_target"] = value.clone();
+        } else {
+            effective[key.as_str()] = value.clone();
+        }
+    }
+    effective
+}
+
+/// Whether `effective` can run: it names an image and a user.
+pub fn pod_launchable(effective: &Value) -> bool {
+    effective["image"].as_str().is_some_and(|i| !i.is_empty()) && effective["user"].as_str().is_some_and(valid_pod_user)
+}
+
 /// A template's revision: the SHA-256 of its canonical JSON. The node computes the same.
 pub fn revision(template: &Value) -> String {
     use sha2::Digest;

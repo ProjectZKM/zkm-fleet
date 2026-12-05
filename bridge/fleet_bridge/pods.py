@@ -103,8 +103,8 @@ class Pod(Record):
 
 def launch_spec(pod: Pod, template: dict[str, Any], cluster: ControlPlaneConfig,
                 env_once: dict[str, str] | None = None) -> AppReplicaSpec:
-    """What a start of `pod` runs: its revision's template with the pod's own
-    environment and shape, and its disk."""
+    """What a start of `pod` runs: its template (the app's, with the pod's own launch
+    over it, as the scheduler sends it) with the pod's own environment and shape, and its disk."""
     shape = pod.shape
     entry = {**template, "name": pod.app, "replicas": 0, "gpus": 0,
              "env": {**template.get("env", {}), **pod.env, **(env_once or {})},
@@ -113,6 +113,8 @@ def launch_spec(pod: Pod, template: dict[str, Any], cluster: ControlPlaneConfig,
     app = AppSpec.load(entry)
     if app.pods is None:
         raise ValueError(f"{pod.app}: its revision {pod.revision[:12]} is not an app with pods")
+    if not app.image or app.user is None:
+        raise ValueError(f"{pod.name}: a pod runs an image as a numeric user; its template gives neither its own")
     # The binding hash covers what makes a generation: an allocation that differs is cleaned first.
     config = {"pod": pod.key, "revision": pod.revision, "env": pod.env, "shape": shape.dump(),
               "env_once": sorted(env_once or {}), "shim_binary": cluster.shim_binary, "shim_state_dir": cluster.shim_state_dir}

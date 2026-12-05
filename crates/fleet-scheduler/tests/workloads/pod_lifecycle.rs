@@ -247,3 +247,71 @@ async fn an_app_keeps_its_two_newest_revisions_and_a_pod_on_an_older_one_moves_o
     c.forget_revisions("agents", 0).unwrap();
     assert!(kept(&c).is_empty() && std::fs::read_dir(c.dir.join("revisions")).unwrap().next().is_none());
 }
+
+#[tokio::test]
+async fn a_pod_carries_its_own_launch_over_a_template_without_image_or_user() {
+    let (_dir, c, ns) = setup().await;
+    let mut node = pods_node(&ns);
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let mut spec = agents_spec();
+    spec.as_object_mut().unwrap().retain(|k, _| k != "image" && k != "user");
+    let (status, app) = call(&c, "POST", &format!("/apps?namespace={ns}"), json!({"name":"agents","spec":spec})).await;
+    assert_eq!(status, StatusCode::CREATED, "an app with pods may leave image and user to its pods: {app}");
+    let path = |key: &str, action: &str| format!("/apps/agents/pods/{key}{action}?namespace={ns}");
+    let launch = json!({"shape":"small","image":"openclaw:1","entrypoint":"sh","command":["-c","start"],"workdir":"/home/node",
+        "user":"1000:1000","health_path":"/ready","disk_target":"/home/node"});
+    for (field, value) in [("image", Value::Null), ("user", json!("0:0")), ("user", json!("agent")), ("disk_target", json!("home")),
+        ("command", json!("start")), ("volumes", json!(["/:/host"]))] {
+        let mut body = launch.clone();
+        body[field] = value;
+        assert_eq!(call(&c, "PUT", &path("a1", ""), body.clone()).await.0, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, a1) = call(&c, "PUT", &path("a1", ""), launch.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{a1}");
+    assert_eq!(a1["launch"]["image"], "openclaw:1");
+    assert_eq!(a1["launch"]["disk_target"], "/home/node");
+
+    // Its node runs its effective template, named by that template's own hash.
+    let create = c.inner.lock().commands.open().find(|o| o.created().is_some()).cloned().unwrap();
+    let mut entry = create.created().unwrap().0.clone();
+    (entry["ready"], entry["cleaned"]) = (json!(true), json!(true));
+    node.apps = vec![entry.clone().into()];
+    node.results = vec![CommandResult { id: create.id.clone(), result: json!({}).into(), error: None }];
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    c.inner.lock().apps.get_mut("agents").unwrap().set_disabled(false);
+    c.inner.lock().deployments.get_mut("agents-node-agents").unwrap().disabled = false;
+    entry["disabled"] = json!(false);
+    node.apps = vec![entry.clone().into()];
+    node.results.clear();
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    assert_eq!(call(&c, "POST", &path("a1", "/start"), json!({})).await.0, StatusCode::ACCEPTED);
+    c.advance_pods().await.unwrap();
+    let start = pod_command(&c, "a1").unwrap();
+    let template = &start.parameters["template"];
+    assert_eq!((&template["image"], &template["user"], &template["entrypoint"], &template["health_path"], &template["pods"]["disk_target"]),
+        (&json!("openclaw:1"), &json!("1000:1000"), &json!("sh"), &json!("/ready"), &json!("/home/node")));
+    assert_eq!(start.parameters["revision"], fleet_proto::workload::revision(template));
+    assert_ne!(start.parameters["revision"], json!(pod(&c, "a1").revision), "the app's revision is not what the pod runs");
+    node.results = vec![CommandResult { id: start.id.clone(), result: json!({"pod":"a1","state":"starting","generation":1}).into(), error: None }];
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+
+    // Its disk was made for its user at its home; its image may change.
+    for change in [json!({"user":"1001:1001"}), json!({"disk_target":"/home/agent"})] {
+        assert_eq!(call(&c, "PUT", &path("a1", ""), change.clone()).await.0, StatusCode::CONFLICT, "{change}");
+    }
+    assert_eq!(call(&c, "PUT", &path("a1", ""), json!({"image": null})).await.0, StatusCode::BAD_REQUEST,
+        "the template has no image to fall back to");
+    let (status, changed) = call(&c, "PUT", &path("a1", ""), json!({"image":"openclaw:2"})).await;
+    assert_eq!((status, &changed["launch"]["image"], &changed["launch"]["user"]), (StatusCode::OK, &json!("openclaw:2"), &json!("1000:1000")));
+    c.advance_pods().await.unwrap();
+    let restart = pod_command(&c, "a1").unwrap();
+    assert_eq!((restart.desired(), &restart.parameters["template"]["image"]), ("running", &json!("openclaw:2")));
+    node.results = vec![CommandResult { id: restart.id.clone(), result: json!({"pod":"a1","state":"starting","generation":2}).into(), error: None }];
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+
+    // A running pod whose revision is dropped, but whose effective template the latest gives
+    // too, moves to the latest instead of answering 409.
+    c.forget_revisions("agents", 0).unwrap();
+    let (status, moved) = call(&c, "PUT", &path("a1", ""), json!({"env":{"A":"2"}})).await;
+    assert_eq!((status, &moved["latest"]), (StatusCode::OK, &json!(true)), "{moved}");
+}

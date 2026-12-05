@@ -744,6 +744,11 @@ class PodShape(Record):
                              "a power of two from 1024 to 65536")
 
 
+def pod_user(user: str) -> bool:
+    """A numeric uid:gid, neither of them root: the user a pod runs as and owns its disk."""
+    return bool(re.fullmatch(r"[0-9]{1,10}:[0-9]{1,10}", user)) and all(int(i) for i in user.split(":"))
+
+
 @dataclass(kw_only=True)
 class PodMode(Record):
     """An app run as keyed pods, each with its own environment, shape, disk and
@@ -903,11 +908,11 @@ class AppSpec(Record):
             raise ModelError("isolation applies to shim Docker")
         if self.pods is not None:
             if (self.kind is not AppRuntime.APP or self.runtime.driver != "docker" or self.native_access or self.gpus
-                    or self.replicas not in (0, 1) or not re.fullmatch(r"[0-9]{1,10}:[0-9]{1,10}", self.user or "")
+                    or self.replicas not in (0, 1) or self.user is not None and not pod_user(self.user)
                     or self.port_base != 0 or self.container_port is None or self.extensions):
                 raise ModelError(f"{self.name}: pods run on shim Docker as kind: app, without GPUs, replicas or "
-                                 "extensions, with a numeric user uid:gid that owns their disks, and port_base 0 "
-                                 "with the container_port they listen on")
+                                 "extensions, as a numeric user uid:gid other than root that owns their disks (the "
+                                 "app's or each pod's own), and port_base 0 with the container_port they listen on")
             # An app with pods runs no replicas.
             self.replicas = 0
         if type(self.priority) is not int or not -(2**31) <= self.priority < 2**31:

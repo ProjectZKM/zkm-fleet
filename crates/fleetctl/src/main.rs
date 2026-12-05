@@ -187,6 +187,22 @@ enum PodCmd {
         #[arg(long)] env: Vec<String>,
         /// K=V; repeat. Replaces the pod's labels.
         #[arg(long)] label: Vec<String>,
+        /// The pod's own launch, over its app's template: the image it runs (tag or digest).
+        #[arg(long)] image: Option<String>,
+        /// Its entrypoint.
+        #[arg(long)] entrypoint: Option<String>,
+        /// Its command, a JSON list of strings.
+        #[arg(long)] command: Option<String>,
+        /// Its working directory.
+        #[arg(long)] workdir: Option<String>,
+        /// The numeric uid:gid it runs as and its disk belongs to; fixed once it has started.
+        #[arg(long)] user: Option<String>,
+        /// The path its health is probed on.
+        #[arg(long)] health_path: Option<String>,
+        /// Where its disk is mounted, its HOME; fixed once it has started.
+        #[arg(long)] disk_target: Option<String>,
+        /// A launch field to return to the app's template's; repeat.
+        #[arg(long, value_name = "FIELD")] reset: Vec<String>,
     },
     /// Start a pod, or start it again: a new generation of its container on its disk.
     Start {
@@ -228,11 +244,20 @@ fn pod(p: &PodArgs, out: &OutputWriter) -> anyhow::Result<()> {
     let a = FleetClient::new(&p.conn)?;
     let path = |app: &str, key: &str| format!("/apps/{app}/pods/{key}");
     match &p.cmd {
-        PodCmd::Put { app, key, shape, env, label } => {
+        PodCmd::Put { app, key, shape, env, label, image, entrypoint, command, workdir, user, health_path, disk_target, reset } => {
             let mut body = json!({});
             if let Some(shape) = shape { body["shape"] = json!(shape); }
             if !env.is_empty() { body["env"] = env_map(env)?; }
             if !label.is_empty() { body["labels"] = env_map(label)?; }
+            for (field, value) in [("image", image), ("entrypoint", entrypoint), ("workdir", workdir), ("user", user),
+                ("health_path", health_path), ("disk_target", disk_target)] {
+                if let Some(value) = value { body[field] = json!(value); }
+            }
+            if let Some(command) = command {
+                body["command"] = serde_json::from_str::<Vec<String>>(command)
+                    .map_err(|e| anyhow::anyhow!("--command is a JSON list of strings: {e}"))?.into();
+            }
+            for field in reset { body[field.as_str()] = Value::Null; }
             let v = a.send(a.req(M::PUT, &path(app, key)).json(&body))?;
             out.done(&format!("{app}/{key}: {} on {}", v["state"].as_str().unwrap_or("?"), v["node"].as_str().unwrap_or("?")), v);
         }

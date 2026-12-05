@@ -1,10 +1,12 @@
 //! Pods of apps with pods. A pod is a keyed workload of its app with its own
-//! environment, labels, shape and disk, started and stopped on its own. The
+//! environment, labels, shape, disk and, over its app's template, its own launch
+//! (image, command, user, home...), started and stopped on its own. The
 //! scheduler places it once, on the node its disk then stays on, keeps what it should be, and
 //! sends that node one SET_POD command whenever that changes; the node reports how it is.
 use super::*;
 use fleet_proto::model::v1::PodReport;
-use fleet_proto::workload::{pod_template, revision, valid_pod_key, Resources, Shape};
+use fleet_proto::workload::{pod_effective, pod_launchable, pod_template, revision, valid_pod_key, validate_pod_launch,
+    Resources, Shape, POD_LAUNCH};
 use serde::Deserialize;
 
 /// The most environment variables and labels a pod has.
@@ -24,8 +26,16 @@ pub(super) struct Pod {
     pub shape: String,
     pub env: BTreeMap<String, String>,
     pub labels: BTreeMap<String, String>,
+    /// Its own launch fields (`POD_LAUNCH`), over its revision's template.
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    pub launch: serde_json::Map<String, Value>,
     /// The revision of its app's template it runs; a start with `revision: latest` moves it on.
     pub revision: String,
+    /// The revision of what it last ran, its effective template: the app's template with its
+    /// launch over it.
+    pub spec: Option<String>,
+    /// The user and disk_target its disk was made for, from its first start on.
+    pub disk_owner: Option<(Value, Value)>,
     /// `running`, `stopped` or `deleted`.
     pub desired: String,
     /// Environment for its next start only, until that start is sent.
@@ -77,7 +87,7 @@ impl Pod {
     fn value(&self, latest: &str) -> Value {
         json!({"app": self.app, "key": self.key, "namespace": self.namespace, "tag": self.tag, "node": self.node,
             "shape": self.shape, "env": self.env.keys().collect::<Vec<_>>(), "labels": self.labels,
-            "revision": self.revision,
+            "launch": self.launch, "revision": self.revision,
             "latest": self.revision == latest, "desired": self.desired,
             "state": if self.state.is_empty() { "pending" } else { &self.state },
             "generation": self.generation, "error": self.error, "exit": self.exit, "env_once_keys": self.env_once_keys,
@@ -86,13 +96,36 @@ impl Pod {
 }
 
 /// A pod's settings, as `PUT /apps/{app}/pods/{key}` gives them. A new pod needs
-/// its shape; a change keeps what it does not give.
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// its shape; a change keeps what it does not give. A launch field set to null returns
+/// to its template's.
+#[derive(Default)]
 struct PodSettings {
     shape: Option<String>,
     env: Option<BTreeMap<String, String>>,
     labels: Option<BTreeMap<String, String>>,
+    launch: serde_json::Map<String, Value>,
+}
+
+impl PodSettings {
+    fn parse(body: &[u8]) -> anyhow::Result<Self> {
+        let invalid = |e: String| fail(400, format!("invalid pod: {e}"));
+        let mut fields: serde_json::Map<String, Value> = serde_json::from_slice(body).map_err(|e| invalid(e.to_string()))?;
+        let mut take = |key: &str| fields.remove(key).filter(|v| !v.is_null());
+        let shape = take("shape").map(serde_json::from_value).transpose().map_err(|e| invalid(e.to_string()))?;
+        let env = take("env").map(serde_json::from_value).transpose().map_err(|e| invalid(e.to_string()))?;
+        let labels = take("labels").map(serde_json::from_value).transpose().map_err(|e| invalid(e.to_string()))?;
+        if let Some(key) = fields.keys().find(|k| !POD_LAUNCH.contains(&k.as_str())) {
+            return Err(invalid(format!("unknown field {key}: a pod takes shape, env, labels and {}", POD_LAUNCH.join(", "))));
+        }
+        validate_pod_launch(&fields.iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.clone(), v.clone())).collect())
+            .map_err(|e| fail(400, e))?;
+        Ok(Self { shape, env, labels, launch: fields })
+    }
+}
+
+/// The user and home its disk was made for: they can't change while it has one.
+fn disk_owner(effective: &Value) -> (Value, Value) {
+    (effective["user"].clone(), effective["pods"]["disk_target"].clone())
 }
 
 /// `POST /apps/{app}/pods/{key}/start`: environment for this start only, and
@@ -276,16 +309,38 @@ impl WorkloadController {
             return Err(fail(400, format!("env: at most {MAX_ENV} variables, named with letters, digits and _, 64 KiB in all; \
                 labels: at most {MAX_LABELS}, keys of lowercase letters, digits and ._/-")));
         }
-        // A new pod's shape is its app's latest template's; a pod's, its revision's.
+        // A new pod's template is its app's latest; a pod's, its revision's. A running pod
+        // whose revision is gone moves to the latest when that runs what it runs now.
         let template = if created { pod_template(&app.spec) } else {
             match self.template_of(&m.revision) {
                 Some(t) => t,
-                None if m.desired == "running" => return Err(fail(409,
-                    "the pod runs a revision the app no longer keeps: start it with revision latest first")),
+                None if m.desired == "running" => {
+                    let latest = pod_template(&app.spec);
+                    if m.spec.as_deref() != Some(revision(&pod_effective(&latest, &m.launch)).as_str()) {
+                        return Err(fail(409, "the pod runs a revision the app no longer keeps: start it with revision latest first"));
+                    }
+                    m.revision = self.pin(&app)?;
+                    latest
+                }
                 None => pod_template(&app.spec),
             }
         };
-        let shape = Entry(&template).pods().and_then(|s| s.shape(&m.shape))
+        for (key, value) in settings.launch {
+            if value.is_null() {
+                m.launch.remove(&key);
+            } else {
+                m.launch.insert(key, value);
+            }
+        }
+        let effective = pod_effective(&template, &m.launch);
+        if !pod_launchable(&effective) {
+            return Err(fail(400, "a pod runs an image as a numeric user other than root: give image and user, or have the app's template give them"));
+        }
+        // A pod that has started has its disk, made for its user at its home.
+        if m.disk_owner.as_ref().is_some_and(|owner| *owner != disk_owner(&effective)) {
+            return Err(fail(409, "the pod has its disk: its user and disk_target can't change; delete it and create it anew"));
+        }
+        let shape = Entry(&effective).pods().and_then(|s| s.shape(&m.shape))
             .ok_or_else(|| fail(400, format!("shape: one of the app's shapes, not {:?}", m.shape)))?;
         if created {
             m.node = self.place_pod(&app, shape)?;
@@ -327,10 +382,19 @@ impl WorkloadController {
             if app.entry().pods().and_then(|s| s.shape(&m.shape)).is_none() {
                 return Err(fail(409, format!("the app's latest revision has no shape {}: change the pod's shape first", m.shape)));
             }
+            let effective = pod_effective(&pod_template(&app.spec), &m.launch);
+            if m.disk_owner.as_ref().is_some_and(|owner| *owner != disk_owner(&effective)) {
+                return Err(fail(409, "the app's latest revision gives the pod another user or disk_target than its disk's: \
+                    set the pod's own user and disk_target to its disk's first"));
+            }
             m.revision = self.pin(&app)?;
         }
         let template = self.template_of(&m.revision).ok_or_else(|| fail(409, "the pod's revision is gone"))?;
-        let shape = Entry(&template).pods().and_then(|s| s.shape(&m.shape)).ok_or_else(|| fail(409, "the pod's shape is gone"))?;
+        let effective = pod_effective(&template, &m.launch);
+        if !pod_launchable(&effective) {
+            return Err(fail(409, "the pod has no image or user: give them to it, or to the app's template"));
+        }
+        let shape = Entry(&effective).pods().and_then(|s| s.shape(&m.shape)).ok_or_else(|| fail(409, "the pod's shape is gone"))?;
         // A pod its node holds has its disk there already; one already up has its room.
         if !m.up() || m.state == "failed" {
             let need = shape.claim(true).less(if m.state.is_empty() { Resources::default() } else { shape.claim(false) });
@@ -410,12 +474,17 @@ impl WorkloadController {
                 continue;
             }
             let settings = json!({"env": m.env, "labels": m.labels});
-            let shape = template.as_ref().and_then(|t| Entry(t).pods()?.shape(&m.shape).map(|s| s.0.clone()));
+            // The node runs the pod's effective template, named by its own hash: a new revision
+            // that changes nothing the pod runs is no new generation.
+            let effective = template.as_ref().map(|t| pod_effective(t, &m.launch));
+            let shape = effective.as_ref().and_then(|t| Entry(t).pods()?.shape(&m.shape).map(|s| s.0.clone()));
             // A stop or a delete needs no template: one whose revision is gone still goes.
-            let mut parameters = match (&template, shape) {
-                (Some(template), Some(shape)) =>
-                    message::set_pod(&m.app, &m.key, &m.revision, template, &shape, &settings, &m.desired),
-                _ if !running => message::set_pod(&m.app, &m.key, &m.revision, &Value::Null, &Value::Null, &settings, &m.desired),
+            let spec = effective.as_ref().map(revision);
+            let mut parameters = match (&effective, shape, &spec) {
+                (Some(effective), Some(shape), Some(spec)) =>
+                    message::set_pod(&m.app, &m.key, spec, effective, &shape, &settings, &m.desired),
+                _ if !running => message::set_pod(&m.app, &m.key, m.spec.as_deref().unwrap_or(&m.revision), &Value::Null,
+                    &Value::Null, &settings, &m.desired),
                 _ => {
                     tracing::warn!(pod = %m.id(), "a pod's revision or shape is gone");
                     continue;
@@ -434,6 +503,12 @@ impl WorkloadController {
                 self.forget_command(&previous)?;
             }
             (m.sent, m.error) = (Some(digest), None);
+            if spec.is_some() {
+                m.spec = spec;
+            }
+            if running && m.disk_owner.is_none() {
+                m.disk_owner = effective.as_ref().map(disk_owner);
+            }
             m.env_once.clear();
             self.save_pod(&m)?;
         }
@@ -567,8 +642,7 @@ impl WorkloadController {
             }
             (&Method::GET, Some(key), None) => Ok(view(&self.pod(&app.name, key)?)),
             (&Method::PUT, Some(key), None) => {
-                let settings: PodSettings = serde_json::from_slice(&body(1 << 20).await?)
-                    .map_err(|e| fail(400, format!("invalid pod: {e}")))?;
+                let settings = PodSettings::parse(&body(1 << 20).await?)?;
                 let (created, m) = self.put_pod(app, key, settings).await?;
                 Ok((if created { StatusCode::CREATED } else { StatusCode::OK }, view(&m)).into_response())
             }
