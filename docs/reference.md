@@ -409,8 +409,15 @@ it is the pod's execution's `allocation_id`, under the app's workload. A pod's
 record has `app`, `key`, `namespace`, `tag`, `node`, `shape`, the names of its `env`, `labels`, its own `launch` fields, `revision`, `latest` (whether that is the app's current
 one), `desired` (`running`, `stopped` or `deleted`), `state` (`pending` until its node
 holds it, then as its node reports it), `generation`, `error`, `exit`,
-`env_once_keys` and `created_at`. `env_once` is sent to its node with that one start
-and kept nowhere else; the node keeps only its names. A node's full listing without a
+`env_once_keys`, `created_at` and `runtime_instance`. `env_once` is sent to its node with that one start
+and kept nowhere else; the node keeps only its names.
+
+**Reaching a pod.** While a pod runs ready on a live node, its `runtime_instance` is
+`{execution, services}`: the execution identity (`namespace`, `workload` the app,
+`allocation_id` its key, `lease_id`, `generation`, `node_id`) and the app's services the
+data router reaches it by, as the app's `runtime_instances` also list it. Otherwise it is
+null. Each start is a new generation, and so a new route: an owner reads the pod again
+after a start, and never reaches a pod by its node's address. A node's full listing without a
 pod it held marks the pod `failed`; starting it creates it anew.
 
 **Placement and room.** A new pod goes, for good, to the live, ready node that

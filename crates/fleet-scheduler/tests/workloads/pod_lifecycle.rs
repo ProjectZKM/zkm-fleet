@@ -69,7 +69,8 @@ async fn a_pod_is_placed_once_started_against_its_nodes_room_and_quota_and_repor
     c.advance_pods().await.unwrap();
     assert!(pod_command(&c, "a1").is_none());
     let mut entry = create.created().unwrap().0.clone();
-    (entry["ready"], entry["cleaned"]) = (json!(true), json!(true));
+    // As its node reports it: with its app's name, as a node fills it in.
+    (entry["ready"], entry["cleaned"], entry["app"]) = (json!(true), json!(true), json!("agents"));
     node.apps = vec![entry.clone().into()];
     node.results = vec![CommandResult { id: create.id.clone(), result: json!({}).into(), error: None }];
     c.report("agents-node", "session", node.clone()).await.unwrap();
@@ -125,6 +126,24 @@ async fn a_pod_is_placed_once_started_against_its_nodes_room_and_quota_and_repor
     c.report("agents-node", "session", node.clone()).await.unwrap();
     let (_, a1) = call(&c, "GET", &path("a1", ""), Value::Null).await;
     assert_eq!((&a1["state"], &a1["env_once_keys"]), (&json!("running"), &json!(["TOKEN"])), "{a1}");
+    assert!(a1["runtime_instance"].is_null(), "no instance until its node reports one: {a1}");
+
+    // Its runtime instance, the identity the data router reaches it by, is in its record and the app's.
+    let instance = |generation: u64| json!({"entry_name":"agents","ready":true,"services":[],"execution":{"namespace":ns,
+        "workload":"agents","allocation_id":"a1","lease_id":"lease","generation":generation,"node_id":"agents-machine"}});
+    node.runtime_instances = serde_json::from_value(json!([instance(1)])).unwrap();
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let (_, a1) = call(&c, "GET", &path("a1", ""), Value::Null).await;
+    assert_eq!(a1["runtime_instance"], json!({"execution":instance(1)["execution"],"services":[]}), "{a1}");
+    let (_, listed) = call(&c, "GET", &base, Value::Null).await;
+    assert_eq!(listed[0]["runtime_instance"], a1["runtime_instance"]);
+    let (_, app) = call(&c, "GET", &format!("/apps/agents?namespace={ns}"), Value::Null).await;
+    assert_eq!(app["runtime_instances"], json!([instance(1)]), "{app}");
+    // An instance of another generation is not its own.
+    node.runtime_instances = serde_json::from_value(json!([instance(2)])).unwrap();
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    assert!(call(&c, "GET", &path("a1", ""), Value::Null).await.1["runtime_instance"].is_null());
+    node.runtime_instances.clear();
 
     // Another pod of a shape the node can't run is created, but not started.
     assert_eq!(call(&c, "PUT", &path("b1", ""), json!({"shape":"huge","labels":{"team":"y"}})).await.0, StatusCode::CREATED);
@@ -274,7 +293,8 @@ async fn a_pod_carries_its_own_launch_over_a_template_without_image_or_user() {
     // Its node runs its effective template, named by that template's own hash.
     let create = c.inner.lock().commands.open().find(|o| o.created().is_some()).cloned().unwrap();
     let mut entry = create.created().unwrap().0.clone();
-    (entry["ready"], entry["cleaned"]) = (json!(true), json!(true));
+    // As its node reports it: with its app's name, as a node fills it in.
+    (entry["ready"], entry["cleaned"], entry["app"]) = (json!(true), json!(true), json!("agents"));
     node.apps = vec![entry.clone().into()];
     node.results = vec![CommandResult { id: create.id.clone(), result: json!({}).into(), error: None }];
     c.report("agents-node", "session", node.clone()).await.unwrap();
