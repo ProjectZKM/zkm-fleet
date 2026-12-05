@@ -369,6 +369,7 @@ node_upgrade() { # node_upgrade FLEET_NODE BRIDGE_DIR [FLEET_PROOF_APP] [DEPLOY_
     run ssh "$NODE_SSH" "mkdir -p $stage/bridge"
     run scp -q "$bin" "$NODE_SSH:$stage/fleet-node"
     run scp -q -r "$bridge/fleet_bridge" "$NODE_SSH:$stage/bridge/"
+    [ ! -f "$bridge/pyproject.toml" ] || run scp -q "$bridge/pyproject.toml" "$NODE_SSH:$stage/bridge/"
     args+=("$stage/fleet-node" "$stage/bridge")
     if [ -n "$proof_app" ]; then
       run scp -q "$proof_app" "$NODE_SSH:$stage/fleet-proof-app"
@@ -412,6 +413,7 @@ node_upgrade() { # node_upgrade FLEET_NODE BRIDGE_DIR [FLEET_PROOF_APP] [DEPLOY_
   # The package as the release has it: a module the release dropped does not stay behind.
   run rm -rf "$PREFIX/bridge/fleet_bridge"
   run cp -a "$bridge/fleet_bridge" "$PREFIX/bridge/"
+  [ ! -f "$bridge/pyproject.toml" ] || run cp -a "$bridge/pyproject.toml" "$PREFIX/bridge/"
   if [ -n "$scripts" ]; then
     run mkdir -p "$PREFIX/deploy"
     local s; for s in "${NODE_SCRIPTS[@]}"; do
