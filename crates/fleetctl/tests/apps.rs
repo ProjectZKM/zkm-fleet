@@ -146,6 +146,7 @@ fn app_list_shows_why_a_starting_app_is_not_running() {
     assert!(row.contains("starting") && row.contains("waiting for capacity: needs 1 GPU and 2 CPU"), "{row}");
     assert!(row.ends_with("comfyui:latest") && !row.contains("image comfyui"), "the image is a column, not a detail: {row}");
     assert!(head.contains("CPUS") && head.contains("MEMORY GB") && head.contains("CPU LIMIT") && head.contains("MEMORY LIMIT GB"), "{table}");
+    assert!(!head.contains("LAST JOB"), "the app list has no LAST JOB column: {table}");
     let words = |row: &str| row.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(words(row).contains(" 1 2 3 2.5 4 gpu-machine "), "the reservation, then the hard limits: {row}");
     let row = table.lines().find(|l| l.contains("ethproofs")).unwrap();
