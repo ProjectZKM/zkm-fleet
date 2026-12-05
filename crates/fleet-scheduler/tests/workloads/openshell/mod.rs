@@ -269,6 +269,15 @@ async fn stock_gateway_startup_through_fleet_and_persistent_shim() {
     startup(false, true, "docker").await;
 }
 
+/// The deployment's path for a node's supervisor: the packaged Envoy (port 8905) routes
+/// `/openshell.*` to the gateway the scheduler embeds, and the supervisor authenticates
+/// with the sandbox token the gateway minted for the launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Docker and openssl"]
+async fn a_supervisor_reaches_the_embedded_gateway_through_envoy() {
+    startup_via(false, true, "docker", true).await;
+}
+
 mod attachments;
 
 mod exec;
@@ -280,6 +289,13 @@ mod gateway;
 mod owner;
 
 async fn startup(forged: bool, stock: bool, driver: &str) {
+    startup_via(forged, stock, driver, false).await
+}
+
+/// `embedded`: the public gateway is the scheduler's embedded one behind Envoy, not the
+/// pinned binary (`stock` must be set too).
+async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
+    assert!(!embedded || stock);
     let native_policy = SandboxPolicy {
         version: 1,
         process: Some(protocol::sandbox::v1::ProcessPolicy {
@@ -457,8 +473,13 @@ async fn startup(forged: bool, stock: bool, driver: &str) {
         .await
         .is_err());
     assert_eq!(network.submitted.load(Ordering::SeqCst), 0);
-    let mut gateway = if stock {
+    let mut gateway = if stock && !embedded {
         Some(gateway::start(dir.path(), &compute_socket).await)
+    } else {
+        None
+    };
+    let mut embedded = if embedded {
+        Some(gateway::start_embedded(&dir.path().join("embedded"), c.clone()).await)
     } else {
         None
     };
@@ -468,7 +489,9 @@ async fn startup(forged: bool, stock: bool, driver: &str) {
         assert!(c.deliveries.offers("gpu").is_empty());
         assert_eq!(network.submitted.load(Ordering::SeqCst),0);
     }
-    let mut creation = if let Some((_, public_client)) = gateway.as_mut() {
+    let public_gateway = gateway.as_mut().map(|(_, client)| client)
+        .or(embedded.as_mut().map(|(_, client)| client));
+    let mut creation = if let Some(public_client) = public_gateway {
         public_client
             .create_workspace(protocol::CreateWorkspaceRequest {
                 name: prepared["workspace"].as_str().unwrap().into(),
@@ -618,6 +641,9 @@ async fn startup(forged: bool, stock: bool, driver: &str) {
             .unwrap();
         if stock {
             sandbox = native.input.lock().unwrap().clone().unwrap();
+        }
+        if let Some((gateway, _)) = &embedded {
+            supervisor_through_envoy(gateway, &sandbox).await;
         }
         assert_eq!(
             native
@@ -771,10 +797,40 @@ async fn startup(forged: bool, stock: bool, driver: &str) {
         child.kill().await.unwrap();
         child.wait().await.unwrap();
     }
+    if let Some((gateway, _)) = embedded {
+        gateway.stop().await;
+    }
     stop.cancel();
     daemon.await.unwrap();
     native_task.abort();
     http.abort();
+}
+
+/// A supervisor's first call, through Envoy: its sandbox's token is accepted, no token is
+/// refused, and the token does not open another sandbox.
+async fn supervisor_through_envoy(gateway: &gateway::Embedded, sandbox: &DriverSandbox) {
+    use protocol::sandbox::v1::GetSandboxConfigRequest;
+    let token = &sandbox.spec.as_ref().unwrap().sandbox_token;
+    assert!(!token.is_empty(), "the gateway minted a sandbox token for the launch");
+    let mut client = gateway.supervisor().await;
+    let call = |name: &str, bearer: Option<&str>| {
+        let mut request = tonic_native::Request::new(GetSandboxConfigRequest {
+            name: name.into(),
+            ..Default::default()
+        });
+        if let Some(bearer) = bearer {
+            request.metadata_mut().insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+        }
+        request
+    };
+    if let Err(status) = client.get_sandbox_config(call(&sandbox.name, Some(token))).await {
+        panic!("the supervisor's token was refused: {status:?}\n{}", gateway.envoy_logs());
+    }
+    let refused = client.get_sandbox_config(call(&sandbox.name, None)).await.unwrap_err();
+    assert_eq!(refused.code(), tonic_native::Code::Unauthenticated, "{refused:?}");
+    let other = client.get_sandbox_config(call("another-sandbox", Some(token))).await.unwrap_err();
+    assert!(matches!(other.code(), tonic_native::Code::PermissionDenied | tonic_native::Code::NotFound),
+        "{other:?}");
 }
 
 /// The OpenShell gateway runs inside the scheduler, with Fleet's driver in-process:

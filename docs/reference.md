@@ -1114,6 +1114,16 @@ OPENSHELL_GATEWAY_BINARY=/absolute/path/to/pinned/openshell-gateway \
   cargo test --locked -p fleet-scheduler --lib stock_gateway_startup -- --ignored
 ```
 
+The same launch runs through the gateway the scheduler embeds, behind the packaged Envoy
+(`deploy/gateway.yaml.in`, in Docker on the host network). A supervisor's call then goes
+through Envoy with the sandbox token the gateway minted for the launch: that token is
+accepted for its own sandbox only, and a call without it is refused. It needs Docker and
+openssl:
+
+```sh
+cargo test --locked -p fleet-scheduler --lib a_supervisor_reaches_the_embedded_gateway_through_envoy -- --ignored
+```
+
 The Docker acceptance additionally launches the stock Docker driver and real
 workload/supervisor containers. Build both binaries from the pinned OpenShell
 source and supply compatible, preloaded images by immutable ID. Compose the
