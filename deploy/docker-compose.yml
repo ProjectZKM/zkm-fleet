@@ -102,16 +102,13 @@ services:
     restart: unless-stopped
     user: "${FLEET_UID:-10001}:${FLEET_GID:-10001}"
     command: ["-c", "/etc/zkm-fleet/gateway.yaml", "--log-level", "warn"]
-    networks:
-      # The OpenShell gateway trusts the client certificates it forwards from this address.
-      fleet: { ipv4_address: "${FLEET_GATEWAY_IP:-172.28.250.12}" }
+    networks: [fleet]
     volumes:
       - ${FLEET_ETC:-/etc/zkm-fleet}:/etc/zkm-fleet:ro
     ports:
       - "${GATEWAY_BIND:-0.0.0.0}:8905:8905"
 
-# The scheduler's address is fixed so the gateway can reach it without DNS, and the
-# gateway's so the OpenShell gateway can recognize it.
+# The scheduler's address is fixed so the gateway can reach it without DNS.
 networks:
   fleet:
     ipam:

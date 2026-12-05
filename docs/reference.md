@@ -859,8 +859,7 @@ policy_gateway:
 ```
 
 The gateway is built from the ZactoAI fork of OpenShell pinned in `Cargo.lock`, which adds
-the embedding entry point and accepts client certificates forwarded by a trusted proxy
-([installation](installation.md#openshell-gateway)). Without `embedded_args`, the scheduler
+the embedding entry point ([installation](installation.md#openshell-gateway)). Without `embedded_args`, the scheduler
 instead serves a separate gateway over `compute_socket`, a Unix socket in a directory owned
 by the scheduler's UID with mode 0700; Fleet creates a 0600 socket and accepts only that
 UID, and the gateway runs with `--compute-driver docker --compute-driver-socket` pointing to
