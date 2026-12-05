@@ -151,6 +151,8 @@ def test_node_upgrade_replaces_the_launch_scripts_and_rollback_restores_them(tmp
     (newbridge / "fleet_bridge" / "__init__.py").write_text("")
     (newbridge / "fleet_bridge" / "added.py").write_text("")
     (prefix / "bridge/fleet_bridge/dropped.py").write_text("")
+    (prefix / "bridge/pyproject.toml").write_text("old")
+    (newbridge / "pyproject.toml").write_text("new")
     newscripts = tmp_path / "scripts"
     newscripts.mkdir()
     for name in ["node-start.sh", "fleet-watchdog.sh", "shim-start.sh", "install-node-services.sh"]:
@@ -165,6 +167,7 @@ def test_node_upgrade_replaces_the_launch_scripts_and_rollback_restores_them(tmp
     assert (prefix / "bin/fleet-node").read_text() == "#!/bin/bash\necho new-node\n"
     installed = lambda: sorted(p.name for p in (prefix / "bridge/fleet_bridge").glob("*.py"))
     assert "added.py" in installed() and "dropped.py" not in installed(), "the bridge is the release's, whole"
+    assert (prefix / "bridge/pyproject.toml").read_text() == "new"
     backup = next((prefix / "backup").glob("node-*"))
     assert (backup / "scripts/node-start.sh").read_text() == "old node-start\n"
     result = subprocess.run(["bash", str(ROOT / "deploy/fleet-ctl.sh"), "node", "rollback"],
@@ -176,6 +179,7 @@ def test_node_upgrade_replaces_the_launch_scripts_and_rollback_restores_them(tmp
     assert (prefix / "deploy/install-node-services.sh").read_text() == "old install\n"
     assert (prefix / "bin/fleet-node").read_text() == "#!/bin/bash\necho old-node\n"
     assert "dropped.py" in installed() and "added.py" not in installed(), "and the backup's after a rollback"
+    assert (prefix / "bridge/pyproject.toml").read_text() == "old"
 
 
 def test_node_upgrade_and_rollback_do_not_restart_proof_endpoints(tmp_path):
