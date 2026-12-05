@@ -499,22 +499,19 @@ impl RegisterAppRequest {
         let Some(pods) = spec.get("pods").filter(|m| !m.is_null()) else { return Ok(()) };
         let value = Value::Object(spec.clone());
         let entry = crate::workload::Entry(&value);
-        let user = entry.0["user"].as_str().and_then(|u| u.split_once(':'));
+        let user = entry.0.get("user").filter(|u| !u.is_null());
         anyhow::ensure!(entry.is_container() && entry.0["runtime"] == serde_json::json!({"executor":"shim","driver":"docker"})
             && !entry.native_access() && entry.0.get("extensions").is_none_or(Value::is_null)
             && entry.0["port_base"].as_u64() == Some(0) && entry.0["container_port"].as_u64().is_some()
             && entry.0["replicas"].as_u64().is_none_or(|r| r == 0) && entry.gpus().is_none_or(|g| g == 0.0)
-            && user.is_some_and(|(uid, gid)| [uid, gid].iter().all(|id| (1..=10).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))),
+            && user.is_none_or(|u| u.as_str().is_some_and(crate::workload::valid_pod_user)),
             "pods run on shim Docker as kind: app, without GPUs, replicas, extensions or a native policy, on port_base 0 with \
-            a container_port, as a numeric user uid:gid that owns their disks");
+            a container_port, as a numeric user uid:gid other than root that owns their disks (the app's, or each pod's own)");
         let fields = pods.as_object().ok_or_else(|| anyhow::anyhow!("pods must be an object"))?;
         anyhow::ensure!(fields.keys().all(|k| ["max", "disk_target", "shapes"].contains(&k.as_str())),
             "pods takes max, disk_target and shapes");
         let pods = crate::workload::Pods(pods);
-        let target = pods.disk_target();
-        anyhow::ensure!((1..=100_000).contains(&pods.max()) && target.len() <= 1024 && target.starts_with('/')
-            && target[1..].split('/').all(|p| !p.is_empty() && p != "." && p != ".."
-                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@+-".contains(&b))),
+        anyhow::ensure!((1..=100_000).contains(&pods.max()) && crate::workload::valid_container_path(pods.disk_target()),
             "pods: max 1 to 100000, and disk_target an absolute container path");
         anyhow::ensure!(pods.shapes().next().is_some(), "pods: give at least one shape");
         for (name, shape) in pods.shapes() {
@@ -780,8 +777,9 @@ impl RegisterAppRequest {
             anyhow::ensure!(!proof.elf_id.trim().is_empty(), "proof.elf_id is required: the program's id");
         }
         let set = |key: &str| spec.get(key).filter(|v| !v.is_null());
+        // An app with pods may leave its image to each pod.
         anyhow::ensure!(
-            set("image").and_then(Value::as_str).is_some_and(|i| !i.is_empty() && !i.starts_with('-')),
+            set("image").map_or(set("pods").is_some(), |i| i.as_str().is_some_and(|i| !i.is_empty() && !i.starts_with('-'))),
             "image is required"
         );
         if kind == "app" && !crate::workload::Entry(&self.spec).native_access() {

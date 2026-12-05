@@ -105,7 +105,8 @@ reservation `deployment:{key}`. `fleetctl app logs` asks for an entry's log with
 
 `NODE_OPERATION_SET_POD` (8) puts one pod in its desired state, with
 `{"pod": {"app": entry name, "key"}, "revision", "template", "env", "labels",
-"shape", "desired", "env_once"}`: `running` (a new generation, unless it
+"shape", "desired", "env_once"}`: the pod's effective template and, as its
+`revision`, that template's hash. `desired` is `running` (a new generation, unless it
 already runs that revision, environment and shape), `stopped` (its container goes, its
 disk stays) or `deleted` (its disk too). A stop may come with a null `template` and
 `shape` when the pod's revision is no longer kept. `env_once` comes only with `running`, for that
@@ -348,7 +349,8 @@ creates no app.
 ### Pods
 
 An app with pods runs keyed pods instead of replicas: one per agent, say, each with
-its own environment, labels, shape and disk, started and stopped on its own.
+its own environment, labels, shape, disk and launch, started and stopped on its own. The
+app's owner manages its pods: which exist, what each runs, and when each starts and stops.
 Its spec sets `pods`, and no `replicas` (or 0) and no `gpus` (or 0):
 
 ```json
@@ -366,24 +368,36 @@ Its spec sets `pods`, and no `replicas` (or 0) and no `gpus` (or 0):
   65536, default 8192): its disk has one file slot per that many bytes, so 8192 gives a
   5 GiB disk about 655000 files. Shape names are lowercase letters, digits and `-`.
 - It runs on shim Docker as `kind: app`, without extensions or a native policy, on
-  `port_base: 0` with a `container_port`, as a numeric `user` (`uid:gid`) that owns its
-  pods' disks. `user` is an administrator's setting, so an administrator creates it.
+  `port_base: 0` with a `container_port`. Its `image` and `user` may be left to its pods,
+  each of which then gives its own: the app's owner creates it without an administrator.
+  A `user` is numeric (`uid:gid`, neither of them 0) and owns the pod's disk.
+
+**A pod's launch.** A pod may set its own `image` (a tag or a digest), `entrypoint`,
+`command`, `workdir`, `user`, `health_path` and `disk_target`, each checked as the app's
+own is; one it leaves out comes from its revision's template. What it runs is that
+template with its launch over it, its **effective template**, which must give an image
+and a user. Any image its owner names may run: the pod still runs with the app's
+isolation, no extensions or volumes, and its own disk only. Its `user` and `disk_target`
+are what its disk was made for, so once it has started they can't change (409), whether
+by the pod's launch or by a latest revision.
 
 The scheduler never starts replicas of it. `fleetctl app enable` and `disable` enable
 and disable it as a whole on each of its pods' nodes: disabling stops every pod,
 and enabling starts again those that are to run. `app scale` is refused. `app update`
 changes its template only: a new revision, which a pod runs from its next start with
-`--latest`; nothing that runs changes. A revision is the SHA-256 of its template's
+`--latest`; nothing that runs changes, and a pod whose effective template the new
+revision leaves as it was keeps its container then. A revision is the SHA-256 of its template's
 canonical JSON (the app's entry without `disabled`, `priority`, `replicas` and `machine`,
 keys sorted, no spaces, non-ASCII as it is). The scheduler keeps an app's two newest
 revisions, by when a pod last moved to each, whichever pods run older ones. A
 pod on a revision no longer kept runs on and can be stopped or deleted; its next
-start moves it to the app's latest revision, and while it runs its settings can't
-change (409). An app with pods is deleted once they are, and its revisions with it.
+start moves it to the app's latest revision. While it runs, a change of its settings
+moves it to the latest revision too when that gives it the effective template it runs,
+and is refused (409) otherwise. An app with pods is deleted once they are, and its revisions with it.
 
 | Command | Route | Effect |
 |---|---|---|
-| `fleetctl pod put APP KEY --shape S [--env K=V] [--label K=V]` | `PUT /apps/APP/pods/KEY` with `{shape, env, labels}` | Creates a pod, stopped (201), or changes its settings (200), which a running pod takes at once: a new environment or shape starts a new generation. A change keeps what it does not give |
+| `fleetctl pod put APP KEY --shape S [--env K=V] [--label K=V] [--image I] [--entrypoint E] [--command JSON] [--workdir W] [--user U] [--health-path P] [--disk-target D] [--reset FIELD]` | `PUT /apps/APP/pods/KEY` with `{shape, env, labels}` and launch fields | Creates a pod, stopped (201), or changes its settings (200), which a running pod takes at once: a new environment, shape or launch starts a new generation. A change keeps what it does not give; a launch field set to `null` (`--reset`) returns to the template's |
 | `fleetctl pod start APP KEY [--env-once K=V] [--latest]` | `POST /apps/APP/pods/KEY/start` with `{env_once, revision: "latest"}` | Starts it, or starts it anew. 409 while the app is disabled; 503 with the reason when its node has no room |
 | `fleetctl pod stop APP KEY` | `POST /apps/APP/pods/KEY/stop` | Stops its container; its disk and record stay |
 | `fleetctl pod delete APP KEY` | `DELETE /apps/APP/pods/KEY` | Deletes it with its disk; 409 while it runs |
@@ -392,7 +406,7 @@ change (409). An app with pods is deleted once they are, and its revisions with 
 
 A key is lowercase letters, digits and `-`, at most 63, starting with a letter or digit;
 it is the pod's execution's `allocation_id`, under the app's workload. A pod's
-record has `app`, `key`, `namespace`, `tag`, `node`, `shape`, the names of its `env`, `labels`, `revision`, `latest` (whether that is the app's current
+record has `app`, `key`, `namespace`, `tag`, `node`, `shape`, the names of its `env`, `labels`, its own `launch` fields, `revision`, `latest` (whether that is the app's current
 one), `desired` (`running`, `stopped` or `deleted`), `state` (`pending` until its node
 holds it, then as its node reports it), `generation`, `error`, `exit`,
 `env_once_keys` and `created_at`. `env_once` is sent to its node with that one start

@@ -8,7 +8,7 @@ import pytest
 from fleet_bridge import pods, shim
 from fleet_bridge.ledger import disk_image_bytes
 from fleet_bridge.pods import Pod, Pods, launch_spec, revision_of, template_of
-from fleet_bridge.model import ControlPlaneConfig, PodShape, ModelError, RuntimeIdentity
+from fleet_bridge.model import AppSpec, ControlPlaneConfig, PodShape, ModelError, RuntimeIdentity
 
 SHAPE = PodShape(cpus=0, cpu_limit=1, memory_limit_gb=1, disk_gb=5)
 REVISION = "0" * 64
@@ -150,3 +150,20 @@ def test_a_revision_that_is_not_pod_mode_launches_nothing():
     template = {k: v for k, v in TEMPLATE.items() if k != "pods"}
     with pytest.raises(ValueError, match="not an app with pods"):
         launch_spec(pod(), template, CLUSTER)
+
+
+def test_a_pod_runs_the_template_the_scheduler_sends_which_needs_an_image_and_a_user():
+    # An app's entry may leave image and user to its pods; a pod's user is never root.
+    bare = {k: v for k, v in TEMPLATE.items() if k not in ("image", "user")}
+    assert AppSpec.load({**bare, "name": "agents"}).pods is not None
+    for user in ("0:0", "1000:0", "agent"):
+        with pytest.raises(ModelError):
+            AppSpec.load({**TEMPLATE, "name": "agents", "user": user})
+    with pytest.raises(ValueError, match="image as a numeric user"):
+        launch_spec(pod(), bare, CLUSTER)
+    # The scheduler merges the pod's own launch into the template it sends.
+    own = {**bare, "image": "openclaw:1", "user": "1000:1000", "entrypoint": "sh", "health_path": "/ready",
+           "pods": {**bare["pods"], "disk_target": "/home/node"}}
+    spec = launch_spec(pod(), own, CLUSTER)
+    assert (spec.app.image, spec.app.user, spec.app.entrypoint, spec.app.health_path, spec.app.pods.disk_target) == (
+        "openclaw:1", "1000:1000", "sh", "/ready", "/home/node")

@@ -249,6 +249,10 @@ fn pod_commands_address_one_pod_of_an_app() {
     for (args, method, path, body, reply) in [
         (vec!["put", "agents", "a1", "--shape", "small", "--env", "A=1", "--label", "team=x"], "PUT", "/apps/agents/pods/a1?",
             serde_json::json!({"shape":"small","env":{"A":"1"},"labels":{"team":"x"}}), pod),
+        (vec!["put", "agents", "a1", "--image", "openclaw:1", "--command", r#"["-c","start"]"#, "--user", "1000:1000",
+            "--disk-target", "/home/node", "--reset", "health_path"], "PUT", "/apps/agents/pods/a1?",
+            serde_json::json!({"image":"openclaw:1","command":["-c","start"],"user":"1000:1000","disk_target":"/home/node",
+                "health_path":null}), pod),
         (vec!["start", "agents", "a1", "--env-once", "TOKEN=t", "--latest"], "POST", "/apps/agents/pods/a1/start?",
             serde_json::json!({"env_once":{"TOKEN":"t"},"revision":"latest"}), pod),
         (vec!["stop", "agents", "a1"], "POST", "/apps/agents/pods/a1/stop?", serde_json::Value::Null, pod),
