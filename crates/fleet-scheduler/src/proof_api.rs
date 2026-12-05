@@ -123,9 +123,6 @@ async fn submit(fleet: &Scheduler, req: SubmitProofRequest, caller: &Token, app:
         Err(e) => return refuse(StageStatus::InternalError, &format!("{e:#}")),
     };
     if let Ok(Some(job)) = fleet.job(&job_id).await {
-        if caller.apps.as_ref().is_some_and(|apps| !apps.contains(&job.app)) {
-            return refuse(StageStatus::InvalidParameter, "app is not granted to this token");
-        }
         if job.inputs.as_ref() != Some(&req.inputs) || job.elf_id != req.elf_id
             || kind_for(req.from_step, req.target_step).ok() != Some(job.kind()) {
             return refuse(StageStatus::InvalidParameter, "proof_id already exists with different inputs or parameters");
@@ -147,9 +144,6 @@ async fn submit(fleet: &Scheduler, req: SubmitProofRequest, caller: &Token, app:
             return Err((StageStatus::InvalidParameter, format!("program {elf_id} is app {}, not {app}", registered.name)));
         }
         named = registered.name.clone();
-        if caller.apps.as_ref().is_some_and(|g| !g.contains(&registered.name)) {
-            return Err((StageStatus::InvalidParameter, "app is not granted to this token".into()));
-        }
         if fleet.queued_for(&namespace, &registered.name) >= registered.max_queued as usize {
             return Err((StageStatus::InternalError, format!("app {} has {} jobs queued or running, its most", registered.name, registered.max_queued)));
         }

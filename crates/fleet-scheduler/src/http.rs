@@ -1,6 +1,6 @@
 //! HTTP: health, the nodes' internal relays, and the API fleetctl uses. Every API route needs a token holding the
-//! permission `required` names for it; its handler scopes it to the token's namespace, tag and
-//! app grants. An administrator's token reaches every namespace.
+//! permission `required` names for it; its handler scopes it to the token's namespace and
+//! tag. An administrator's token reaches every namespace.
 
 use std::sync::Arc;
 
@@ -292,7 +292,7 @@ async fn list_tokens(State(s): State<HttpState>) -> Response {
 async fn add_token(State(s): State<HttpState>, Json(c): Json<CreateTokenRequest>) -> Response {
     match s
         .fleet
-        .add_user_token(&c.id, &c.address, &c.label, c.apps.map(|apps| apps.values), c.token_hash, c.namespace, c.tag, c.permissions,
+        .add_user_token(&c.id, &c.address, &c.label, c.token_hash, c.namespace, c.tag, c.permissions,
         )
         .await
     {

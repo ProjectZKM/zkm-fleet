@@ -781,7 +781,7 @@ async fn policy_gateway_shares_listener_and_fences_consumption_with_live_fleet_s
 #[tokio::test]
 async fn policy_administration_rejects_tenants_forged_allocations_and_retired_generations() {
     let (_dir, c, report, p, r) = policy_setup().await;
-    let tenant = user_token(&c, &r.execution.namespace, 11, "scope=default", None, true).await;
+    let tenant = user_token(&c, &r.execution.namespace, 11, "scope=default", true).await;
     for path in [
         "/policy/program",
         "/policy/requests/job",

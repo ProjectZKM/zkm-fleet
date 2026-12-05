@@ -40,7 +40,7 @@ async fn setup() -> (tempfile::TempDir, Arc<WorkloadController>, String) {
         "cluster".into(),
     );
     fleet.load_tokens().await.unwrap();
-    fleet.add_user_token(&"ad".repeat(16), &"ad".repeat(20), "admin", None,
+    fleet.add_user_token(&"ad".repeat(16), &"ad".repeat(20), "admin",
         Some(hex::encode(sha2::Sha256::digest(ADMIN.as_bytes()))), None, None, vec!["admin".into()]).await.unwrap();
     let namespace = fleet
         .create_namespace(
@@ -242,7 +242,6 @@ async fn app_and_batch_tag_selectors_scope_visibility_and_job_counts() {
     }
     let secret = "ab".repeat(32);
     c.fleet.add_user_token(&"a".repeat(32), &format!("0x{}", "b".repeat(40)), "reader",
-        Some(vec!["training".into(), "model".into()]),
         Some(hex::encode(sha2::Sha256::digest(secret.as_bytes()))), Some(ns.clone()), None, Vec::new(),
         ).await.unwrap();
     let response = scale_call(c.clone(), &secret, "GET", "/batches/training", Value::Null,
@@ -725,7 +724,6 @@ async fn tag_scopes_jobs_and_never_widens_a_token() {
         label: "owner".into(),
         created_ms: 0,
         revoked_ms: None,
-        apps: None,
         token_hash: None,
         namespace: Some(ns.clone()),
         tag: Some("scope=default".into()),
@@ -793,7 +791,6 @@ async fn http_user_auth_app_management_and_artifacts_are_checked_in_rust() {
         .add_user_token(&"a".repeat(32),
             &format!("0x{}", "b".repeat(40)),
             "owner",
-            None,
             Some(hex::encode(sha2::Sha256::digest(secret.as_bytes()))),
             Some(ns.clone()),
             Some("scope=default".into()),
@@ -1046,12 +1043,12 @@ async fn scale_call(c: Arc<WorkloadController>, token: &str, method: &str, path:
     ).await
 }
 /// A user token; `manage` adds the manage permission to read and submit.
-async fn user_token(c: &WorkloadController, ns: &str, seed: u8, tag: &str, apps: Option<Vec<String>>, manage: bool,
+async fn user_token(c: &WorkloadController, ns: &str, seed: u8, tag: &str, manage: bool,
 ) -> String {
     let permissions = if manage { vec!["read".into(), "submit".into(), "manage".into()] } else { Vec::new() };
     let secret = format!("{seed:02x}").repeat(32);
     c.fleet.add_user_token(&format!("{seed:02x}").repeat(16), &format!("{seed:02x}").repeat(20), "test",
-        apps, Some(hex::encode(sha2::Sha256::digest(secret.as_bytes()))), Some(ns.into()), Some(tag.into()), permissions,
+        Some(hex::encode(sha2::Sha256::digest(secret.as_bytes()))), Some(ns.into()), Some(tag.into()), permissions,
     ).await.unwrap();
     secret
 }
@@ -1100,7 +1097,7 @@ async fn scoped_managers_cannot_change_app_execution_or_batch_host_access() {
         let (_dir, c, ns) = setup().await;
         register(&c, &ns, PROOF, &proof_elf()).await;
         c.report("gpu", "session", scale_inventory(&ns, proof, true)).await.unwrap();
-        let owner = user_token(&c, &ns, 1, "scope=default", None, true).await;
+        let owner = user_token(&c, &ns, 1, "scope=default", true).await;
         let app = if proof { PROOF } else { "model" };
         let path = format!("/apps/{app}/settings");
         let before = c.inner.lock().deployments["gpu-model"].clone();
@@ -1120,7 +1117,7 @@ async fn scoped_managers_cannot_change_app_execution_or_batch_host_access() {
     }
     let (_dir, c, ns) = setup().await;
     c.report("gpu", "session", scale_inventory(&ns, false, true)).await.unwrap();
-    let owner = user_token(&c, &ns, 1, "scope=default", None, true).await;
+    let owner = user_token(&c, &ns, 1, "scope=default", true).await;
     assert_eq!(scale_call(c.clone(), &owner, "PUT", "/apps/model/settings", json!({"stop_timeout_s":10})).await.status(), StatusCode::ACCEPTED);
     for body in [
         json!({"name":"unsafe","image":"test","allow":["/var/run"]}),
@@ -1150,7 +1147,7 @@ async fn scoped_managers_cannot_change_app_execution_or_batch_host_access() {
 async fn extensions_are_an_admin_set_field_kept_on_the_spec_and_shown_read_only() {
     let (_dir, c, ns) = setup().await;
     c.report("gpu", "session", scale_inventory(&ns, false, true)).await.unwrap();
-    let owner = user_token(&c, &ns, 1, "scope=default", None, true).await;
+    let owner = user_token(&c, &ns, 1, "scope=default", true).await;
     let m = json!({"example-v2":{"opaque":{"values":[1,true,"scope"]}}});
     let body = |name: &str| json!({"name":name,"spec":{"kind":"app","image":"agent:1","runtime":{"executor":"shim","driver":"docker"},
         "cpus":1,"gpus":0,"container_port":8080,"services":["http"],"memory_gb":0.125,"extensions":m}});
@@ -1170,17 +1167,16 @@ async fn extensions_are_an_admin_set_field_kept_on_the_spec_and_shown_read_only(
 #[tokio::test]
 async fn batch_metadata_belongs_to_scoped_owners_and_job_policy_is_inherited() {
     let (_dir, c, ns) = setup().await;
-    let owner = user_token(&c, &ns, 1, "scope=default", None, true).await;
-    let consumer = user_token(&c, &ns, 2, "scope=default", Some(vec!["training".into()]), false).await;
-    let restricted = user_token(&c, &ns, 3, "scope=default", Some(vec!["other".into()]), true).await;
-    let foreign_tag = user_token(&c, &ns, 4, "scope=research", None, true).await;
+    let owner = user_token(&c, &ns, 1, "scope=default", true).await;
+    let consumer = user_token(&c, &ns, 2, "scope=default", false).await;
+    let foreign_tag = user_token(&c, &ns, 4, "scope=research", true).await;
     let other_ns = c.fleet.create_namespace("other", Quota::default()).await.unwrap().id;
-    let foreign_ns = user_token(&c, &other_ns, 5, "scope=default", None, true).await;
+    let foreign_ns = user_token(&c, &other_ns, 5, "scope=default", true).await;
     assert_eq!(scale_call(c.clone(), &owner, "POST", "/batches",
         json!({"name":"training","image":"python:3","priority":17})).await.status(), StatusCode::CREATED);
     assert_eq!(scale_call(c.clone(), "admin", "PUT", &format!("/batches/training/settings?namespace={ns}"),
         json!({"allow":["/data/models"],"user":"1000:1000"})).await.status(), StatusCode::OK);
-    for token in [&consumer, &restricted, &foreign_tag, &foreign_ns] {
+    for token in [&consumer, &foreign_tag, &foreign_ns] {
         for (method, path, body) in [
             ("PUT", "/batches/training/priority", json!({"priority":99})),
             ("PUT", "/batches/training/disabled", Value::Null),
@@ -1215,7 +1211,6 @@ async fn batch_metadata_belongs_to_scoped_owners_and_job_policy_is_inherited() {
         let status = scale_call(c.clone(), token, "POST", "/batches/training/jobs", submit.clone()).await.status();
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
-    assert_eq!(scale_call(c.clone(), &restricted, "POST", "/batches/training/jobs", submit.clone()).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(scale_call(c.clone(), "admin", "POST", &format!("/batches/training/jobs?namespace={ns}&tag=scope=research"),
         submit.clone()).await.status(), StatusCode::NOT_FOUND);
     // An admin's job on it is the batch's tag's, which its owner then sees and cancels.
@@ -1239,8 +1234,8 @@ async fn batch_metadata_belongs_to_scoped_owners_and_job_policy_is_inherited() {
 #[tokio::test]
 async fn an_unplaced_proof_app_is_changed_only_by_its_own_tag() {
     let (_dir, c, ns) = setup().await;
-    let owner = user_token(&c, &ns, 1, "scope=default", None, true).await;
-    let foreign_tag = user_token(&c, &ns, 4, "scope=research", None, true).await;
+    let owner = user_token(&c, &ns, 1, "scope=default", true).await;
+    let foreign_tag = user_token(&c, &ns, 4, "scope=research", true).await;
     let body = json!({"name":"eth","namespace":ns,"spec":{"image":"ziren-gpu:1","gpus":1},
         "proof":{"elf_id":"AB".repeat(32),"class":"latency"}});
     assert_eq!(scale_call(c.clone(), &owner, "POST", "/apps", body).await.status(), StatusCode::CREATED);
@@ -1268,16 +1263,13 @@ async fn app_owners_manage_apps_and_scale_without_widening_grants_or_tags() {
         let elf = "a".repeat(64);
         register(&c, &ns, PROOF, &elf).await;
         c.report("gpu", "session", scale_inventory(&ns, proof, false)).await.unwrap();
-        let app = if proof { PROOF.to_string() } else { "model".into() };
-        let owner = user_token(&c, &ns, 1, "scope=default", None, true).await;
-        let consumer = user_token(&c, &ns, 2, "scope=default", Some(vec![app]), false).await;
-        let restricted = user_token(&c, &ns, 3, "scope=default", Some(vec!["other".into()]), true).await;
-        let foreign_tag = user_token(&c, &ns, 4, "scope=research", None, true).await;
-        let other_signer = user_token(&c, &ns, 5, "scope=default", Some(vec!["model".into()]), false).await;
+        let owner = user_token(&c, &ns, 1, "scope=default", true).await;
+        let consumer = user_token(&c, &ns, 2, "scope=default", false).await;
+        let foreign_tag = user_token(&c, &ns, 4, "scope=research", true).await;
         let scale = if proof { format!("/apps/{PROOF}/scale") } else { "/apps/model/scale".into() };
         let disabled = if proof { format!("/apps/{PROOF}/disabled") } else { "/apps/model/disabled".into() };
         let restart = disabled.replace("/disabled", "/restart");
-        for token in [&consumer, &restricted, &foreign_tag] {
+        for token in [&consumer, &foreign_tag] {
             for (method, path, body) in [
                 ("PUT", scale.as_str(), json!({"replicas":1})),
                 ("PUT", disabled.as_str(), Value::Null),
@@ -1290,13 +1282,8 @@ async fn app_owners_manage_apps_and_scale_without_widening_grants_or_tags() {
         }
         assert_eq!(scale_call(c.clone(), &consumer, "GET", &scale, Value::Null).await.status(), StatusCode::OK);
         assert_eq!(scale_call(c.clone(), &owner, "GET", &scale, Value::Null).await.status(), StatusCode::OK);
-        if proof {
-            assert_eq!(scale_call(c.clone(), &other_signer, "GET", &scale, Value::Null).await.status(), StatusCode::FORBIDDEN);
-        }
-        for token in [&restricted, &foreign_tag] {
-            let status = scale_call(c.clone(), token, "GET", &scale, Value::Null).await.status();
-            assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND));
-        }
+        let status = scale_call(c.clone(), &foreign_tag, "GET", &scale, Value::Null).await.status();
+        assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND));
         c.fleet.create_namespace("other", Quota::default()).await.unwrap();
         assert_eq!(scale_call(c.clone(), &owner, "PUT", &format!("{scale}?namespace=other"),
             json!({"replicas":1})).await.status(), StatusCode::FORBIDDEN);
@@ -1341,8 +1328,8 @@ async fn namespace_reads_are_scoped_for_owners_and_app_tokens_while_writes_requi
     let other = c.fleet.create_namespace("other", Quota::default()).await.unwrap().id;
     c.fleet.set_tag_quota(&ns, "scope=default", Quota { gpus: Some(0.5), cpus: Some(2.0) }).await.unwrap();
     c.fleet.set_tag_quota(&ns, "scope=research", Quota { gpus: Some(1.0), cpus: Some(4.0) }).await.unwrap();
-    let owner = user_token(&c, &ns, 1, "scope=default", None, true).await;
-    let consumer = user_token(&c, &ns, 2, "scope=default", Some(vec!["training".into()]), false).await;
+    let owner = user_token(&c, &ns, 1, "scope=default", true).await;
+    let consumer = user_token(&c, &ns, 2, "scope=default", false).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let router = crate::http::router(crate::http::HttpState { fleet: c.fleet.clone(), workloads: c.clone() });
@@ -1404,14 +1391,11 @@ async fn namespace_reads_are_scoped_for_owners_and_app_tokens_while_writes_requi
 async fn app_http_metadata_is_owner_managed_and_quotas_are_admin_managed() {
     let (_dir, c, ns) = setup().await;
     let elf = "a".repeat(64);
-    let other_elf = "b".repeat(64);
     register(&c, &ns, PROOF, &elf).await;
-    register(&c, &ns, "other-proof", &other_elf).await;
     let other_ns = c.fleet.create_namespace("other", Quota::default()).await.unwrap().id;
     register(&c, &other_ns, PROOF, &elf).await;
-    let owner = user_token(&c, &ns, 1, "scope=default", None, true).await;
-    let consumer = user_token(&c, &ns, 2, "scope=default", Some(vec![PROOF.to_string()]), false).await;
-    let restricted = user_token(&c, &ns, 3, "scope=default", Some(vec![PROOF.to_string()]), true).await;
+    let owner = user_token(&c, &ns, 1, "scope=default", true).await;
+    let consumer = user_token(&c, &ns, 2, "scope=default", false).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let router = crate::http::router(crate::http::HttpState { fleet: c.fleet.clone(), workloads: c.clone() });
@@ -1427,14 +1411,13 @@ async fn app_http_metadata_is_owner_managed_and_quotas_are_admin_managed() {
             (&consumer, PROOF, ""),
             (&owner, PROOF, "?namespace=other"),
             (&owner, PROOF, "?tag=scope=research"),
-            (&restricted, "other-proof", ""),
         ] {
             let response = client.request(method.clone(), format!("{url}/apps/{app}{leaf}{selector}"))
                 .bearer_auth(token).json(&json!({"priority":31})).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {app}{leaf}{selector}");
         }
     }
-    assert_eq!(client.put(format!("{url}/apps/{PROOF}/priority")).bearer_auth(&restricted).json(&json!({"priority":31}))
+    assert_eq!(client.put(format!("{url}/apps/{PROOF}/priority")).bearer_auth(&owner).json(&json!({"priority":31}))
         .send().await.unwrap().status(), StatusCode::OK);
     for (method, disabled) in [(reqwest::Method::PUT, true), (reqwest::Method::DELETE, false)] {
         let response = client.request(method, format!("{url}/apps/{PROOF}/disabled"))
@@ -1447,7 +1430,7 @@ async fn app_http_metadata_is_owner_managed_and_quotas_are_admin_managed() {
     }
     for selector in [String::new(), "?tag=scope=default".into()] {
         let path = format!("{url}/namespaces/{ns}/quota{selector}");
-        for token in [&owner, &consumer, &restricted] {
+        for token in [&owner, &consumer] {
             assert_eq!(client.put(&path).bearer_auth(token).json(&json!({"gpus":1,"cpus":4})).send().await.unwrap().status(), StatusCode::FORBIDDEN);
         }
         assert_eq!(client.put(&path).bearer_auth(ADMIN).json(&json!({"gpus":1,"cpus":4})).send().await.unwrap().status(), StatusCode::OK);
@@ -1604,7 +1587,7 @@ async fn owner_scale_rejects_invalid_capacity_quota_and_batches() {
     let (_dir,c,ns)=setup().await;
     c.report("gpu","session",scale_inventory(&ns,false,false)).await.unwrap();
     let secret="1".repeat(64);
-    c.fleet.add_user_token(&"a".repeat(32),&"b".repeat(40),"owner",None,
+    c.fleet.add_user_token(&"a".repeat(32),&"b".repeat(40),"owner",
         Some(hex::encode(sha2::Sha256::digest(secret.as_bytes()))),Some(ns.clone()),Some("scope=default".into()),vec!["read".into(),"submit".into(),"manage".into()],
         ).await.unwrap();
     let path=format!("/apps/model/scale?namespace={ns}");
@@ -1936,16 +1919,12 @@ async fn app_logs_are_relayed_from_the_node_and_follow_app_scope() {
         register(&c, &ns, PROOF, &elf).await;
         c.report("gpu", "session", scale_inventory(&ns, proof, false)).await.unwrap();
         c.fleet.log_relay.heartbeat("gpu", "session");
-        let app = if proof { PROOF.to_string() } else { "model".into() };
-        let consumer = user_token(&c, &ns, 2, "scope=default", Some(vec![app]), false).await;
-        let restricted = user_token(&c, &ns, 3, "scope=default", Some(vec!["other".into()]), true).await;
-        let foreign_tag = user_token(&c, &ns, 4, "scope=research", None, true).await;
+        let consumer = user_token(&c, &ns, 2, "scope=default", false).await;
+        let foreign_tag = user_token(&c, &ns, 4, "scope=research", true).await;
         let logs = if proof { format!("/apps/{PROOF}/logs") } else { "/apps/model/logs".into() };
         let query = |extra: &str| format!("{logs}?{extra}");
-        for token in [&restricted, &foreign_tag] {
-            let status = scale_call(c.clone(), token, "GET", &logs, Value::Null).await.status();
-            assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{status}");
-        }
+        let status = scale_call(c.clone(), &foreign_tag, "GET", &logs, Value::Null).await.status();
+        assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{status}");
         // A write needs manage; even with it, logs are only read.
         assert_eq!(scale_call(c.clone(), &consumer, "POST", &logs, Value::Null).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(scale_call(c.clone(), "admin", "POST", &format!("{logs}?namespace={ns}"), Value::Null).await.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -2379,7 +2358,7 @@ async fn shim_capability_does_not_migrate_existing_apps() {
     assert_eq!(c.inner.lock().deployments["gpu-model"].spec,before.spec);
     let restarted=WorkloadController::new(c.fleet.clone(),"cluster".into()).unwrap();
     assert_eq!(restarted.inner.lock().deployments["gpu-model"].spec,before.spec);
-    let owner=user_token(&c,&ns,0x79,"scope=default",Some(vec!["model".into()]),true).await;
+    let owner=user_token(&c,&ns,0x79,"scope=default", true).await;
     assert_eq!(scale_call(c.clone(),&owner,"PUT",&format!("/apps/model/settings?namespace={ns}"),set.clone()).await.status(),StatusCode::FORBIDDEN);
     assert_eq!(scale_call(c.clone(),&owner,"PUT",&format!("/apps/model/settings?namespace={ns}&dry_run=true"),set.clone()).await.status(),StatusCode::FORBIDDEN);
     assert_eq!(c.check_update(&ns,"model",None,set.clone()).await.unwrap()["dry_run"],true);
@@ -2509,7 +2488,7 @@ async fn a_batch_places_its_jobs_only_where_the_shim_runs_batch_jobs() {
     for bad in [json!("shim"),json!({"executor":"shim"}),json!({"executor":"shim","driver":"tee"}),json!({"executor":"legacy"})] {
         assert_eq!(scale_call(c.clone(),"admin","PUT",&path,json!({"runtime":bad})).await.status(),StatusCode::BAD_REQUEST,"{bad}");
     }
-    let owner=user_token(&c,&ns,0x7a,"scope=default",Some(vec!["trainer".into()]),true).await;
+    let owner=user_token(&c,&ns,0x7a,"scope=default", true).await;
     assert_eq!(scale_call(c.clone(),&owner,"PUT",&path,json!({"runtime":on_shim})).await.status(),StatusCode::FORBIDDEN);
     let request=json!({"command":["true"],"gpus":0,"cpus":1});
     let id=|job: Value| text(&job,"id").to_string();
@@ -2671,14 +2650,14 @@ async fn an_enable_carries_the_apps_current_priority() {
 async fn an_admin_token_has_no_namespace_and_others_need_one() {
     let (_dir, c, ns) = setup().await;
     let hash = |seed: &str| Some(hex::encode(sha2::Sha256::digest(seed.repeat(64).as_bytes())));
-    let add = |id: &str, permissions: &[&str], namespace: Option<&str>, tag: Option<&str>, apps: Option<Vec<String>>| {
+    let add = |id: &str, permissions: &[&str], namespace: Option<&str>, tag: Option<&str>| {
         let (id, permissions) = (id.repeat(16), permissions.iter().map(|p| p.to_string()).collect::<Vec<_>>());
         let (namespace, tag) = (namespace.map(str::to_owned), tag.map(str::to_owned));
         let fleet = c.fleet.clone();
         let token_hash = hash(&id[..1]);
-        async move { fleet.add_user_token(&id, &id[..2].repeat(20), "t", apps, token_hash, namespace, tag, permissions).await }
+        async move { fleet.add_user_token(&id, &id[..2].repeat(20), "t", token_hash, namespace, tag, permissions).await }
     };
-    assert!(add("a1", &["admin"], None, None, None).await.is_ok());
+    assert!(add("a1", &["admin"], None, None).await.is_ok());
     for (id, permissions, namespace, tag) in [
         ("b2", &["admin", "read"][..], None, None),
         ("c3", &["admin"], Some(ns.as_str()), None),
@@ -2686,12 +2665,11 @@ async fn an_admin_token_has_no_namespace_and_others_need_one() {
         ("e5", &["root"], Some(ns.as_str()), None),
         ("f6", &["read", "manage"], Some(ns.as_str()), None),
     ] {
-        assert!(add(id, permissions, namespace, tag, Some(vec!["proof".into()])).await.is_err(), "{id}");
+        assert!(add(id, permissions, namespace, tag).await.is_err(), "{id}");
     }
-    let reader = add("07", &["submit", "read", "read"], Some(&ns), Some("scope=default"), Some(vec!["proof".into()])).await.unwrap();
+    let reader = add("07", &["submit", "read", "read"], Some(&ns), Some("scope=default")).await.unwrap();
     assert_eq!(reader.permissions, vec!["read", "submit"], "canonical order, once each");
-    assert!(add("08", &["read"], Some(&ns), None, Some(vec!["proof/aaaa".into()])).await.is_err(), "a grant names an app");
-    assert!(add("09", &["read"], Some(&ns), None, None).await.is_err(), "without manage a token needs grants");
+    assert!(add("19", &["read"], Some(&ns), None).await.is_ok(), "a read token covers its namespace");
 }
 
 #[tokio::test]
@@ -3219,8 +3197,8 @@ async fn an_app_with_a_mistyped_setting_is_refused_before_it_is_recorded() {
 async fn a_namespace_owner_creates_its_app_but_not_host_mounts_or_users() {
     let (_dir, c, ns) = setup().await;
     c.report("gpu", "session", inventory(&ns)).await.unwrap();
-    let owner = user_token(&c, &ns, 7, "scope=default", None, true).await;
-    let reader = user_token(&c, &ns, 8, "scope=default", Some(vec!["model".into()]), false).await;
+    let owner = user_token(&c, &ns, 7, "scope=default", true).await;
+    let reader = user_token(&c, &ns, 8, "scope=default", false).await;
     let body = json!({"name":"model","spec":{"image":"serve:1","port_base":50100,"command":["serve","{port}"],
         "env":{"A":"1"},"workdir":"/srv"}});
     for (key, value) in [("volumes", json!(["/models:ro"])), ("user", json!("0:0"))] {

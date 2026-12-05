@@ -50,13 +50,13 @@ message Token {
   required string label = 3;
   required uint64 created_ms = 4;
   optional uint64 revoked_ms = 5;
-  // The apps and batches it may use, by name; absent for all of its namespace's.
-  optional StringList apps = 6;
+  reserved 6;
+  reserved "apps";
   optional string token_hash = 7;
   optional string namespace = 8;
   optional string tag = 9;
-  // What the token may do: some of read, submit, manage within its namespace, tag and app
-  // grants; exclusive router_sync for an enrolled router; or admin, over every
+  // What the token may do: some of read, submit, manage within its namespace and tag;
+  // exclusive router_sync for an enrolled router; or admin, over every
   // namespace (an admin token has no namespace).
   repeated string permissions = 10;
 }
@@ -526,7 +526,8 @@ message CreateTokenRequest {
   required string id = 1;
   required string address = 2;
   required string label = 3;
-  optional StringList apps = 4;
+  reserved 4;
+  reserved "apps";
   optional string token_hash = 5;
   optional string namespace = 6;
   optional string tag = 7;

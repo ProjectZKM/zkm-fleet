@@ -408,13 +408,8 @@ enum NodeCmd {
 
 #[derive(Subcommand)]
 enum TokenCmd {
-    /// Issue a token of the selected namespace (--namespace), scoped to approved apps and
-    /// batches, and write the client bundle.
+    /// Issue a token of the selected namespace (--namespace) and write the client bundle.
     Issue {
-        /// Approved app or batch (repeat), by name. Required unless the token may manage its
-        /// namespace, or holds only router_sync.
-        #[arg(long = "app")]
-        apps: Vec<String>,
         /// What the token may do: read, submit, manage; or exclusive router_sync.
         #[arg(long = "permission", value_delimiter = ',', default_values_t = ["read".to_string(), "submit".to_string()])]
         permissions: Vec<String>,
@@ -423,7 +418,7 @@ enum TokenCmd {
         #[command(flatten)]
         bundle: TokenBundle,
     },
-    /// Issue a replacement in the same namespace with the same grants; revoke the old key after verification.
+    /// Issue a replacement in the same namespace and tag, with the same permissions; revoke the old key after verification.
     Refresh {
         id: String,
         #[command(flatten)]
@@ -837,7 +832,7 @@ fn admin(cmd: &Cmd, out: &OutputWriter) -> anyhow::Result<()> {
             Some(NamespaceCmd::Create { name, quota, bundle }) => {
                 let namespace = a.send(a.req(M::POST, "/namespaces").json(&json!({"name": name, "quota": quota.value()?})))?;
                 let owner = ["read", "submit", "manage"].map(String::from);
-                issue_token(&a, cmd.conn(), out, name, Some("scope=default"), None, &owner, "owner", bundle)?;
+                issue_token(&a, cmd.conn(), out, name, Some("scope=default"), &owner, "owner", bundle)?;
                 if !out.json { writeln!(std::io::stdout().lock(), "namespace {} is ready with scope=default and owner access", namespace["name"].as_str().unwrap_or(name))?; }
             }
             Some(NamespaceCmd::Quota { name, quota }) => out.record(&a.send(a.req(M::PUT, &format!("/namespaces/{name}/quota")).json(&quota.value()?))?),
@@ -845,10 +840,9 @@ fn admin(cmd: &Cmd, out: &OutputWriter) -> anyhow::Result<()> {
             Some(NamespaceCmd::Suspend { name }) => out.record(&a.send(a.req(M::PUT, &format!("/namespaces/{name}/suspended")))?),
             Some(NamespaceCmd::Resume { name }) => out.record(&a.send(a.req(M::DELETE, &format!("/namespaces/{name}/suspended")))?),
         },
-        Cmd::Token(TokenArgs { cmd: Some(TokenCmd::Issue { apps, permissions, label, bundle }), .. }) => {
+        Cmd::Token(TokenArgs { cmd: Some(TokenCmd::Issue { permissions, label, bundle }), .. }) => {
             let namespace = cmd.conn().namespace.as_deref().context("token issue requires --namespace (create it with fleetctl namespace create NAME)")?;
-            let apps = (!apps.is_empty()).then_some(apps.as_slice());
-            issue_token(&a, cmd.conn(), out, namespace, a.tag.as_deref(), apps, permissions, label, bundle)?;
+            issue_token(&a, cmd.conn(), out, namespace, a.tag.as_deref(), permissions, label, bundle)?;
         }
         Cmd::Token(TokenArgs { cmd: Some(TokenCmd::Admin { label, out: path }), .. }) => {
             if path.exists() { bail!("{} exists; refusing to overwrite a token", path.display()); }
@@ -867,10 +861,8 @@ fn admin(cmd: &Cmd, out: &OutputWriter) -> anyhow::Result<()> {
             let old = all.as_array().into_iter().flatten().find(|c| c["id"].as_str() == Some(id))
                 .context("no such token")?;
             let namespace = old["namespace"].as_str().context("an administrator's token is not refreshed: issue another with fleetctl token admin")?;
-            let apps: Option<Vec<String>> = if old["apps"].is_null() { None } else { Some(serde_json::from_value(old["apps"].clone())?) };
             let permissions: Vec<String> = serde_json::from_value(old["permissions"].clone()).unwrap_or_default();
-            issue_token(&a, cmd.conn(), out, namespace, old["tag"].as_str(), apps.as_deref(),
-                &permissions, old["label"].as_str().unwrap_or_default(), bundle)?;
+            issue_token(&a, cmd.conn(), out, namespace, old["tag"].as_str(), &permissions, old["label"].as_str().unwrap_or_default(), bundle)?;
             if !out.json { writeln!(std::io::stdout().lock(), "old token {id} remains active; revoke it after verifying the replacement")?; }
         }
         Cmd::Token(TokenArgs { cmd: None, id: Some(id), .. }) => {
@@ -906,7 +898,7 @@ fn new_secret() -> (String, String, String) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn issue_token(a: &FleetClient, conn: &ConnectionOptions, out: &OutputWriter, namespace: &str, tag: Option<&str>, apps: Option<&[String]>, permissions: &[String], label: &str, bundle: &TokenBundle) -> anyhow::Result<()> {
+fn issue_token(a: &FleetClient, conn: &ConnectionOptions, out: &OutputWriter, namespace: &str, tag: Option<&str>, permissions: &[String], label: &str, bundle: &TokenBundle) -> anyhow::Result<()> {
     let TokenBundle { out: env_file, endpoint, domain_name, server_ca } = bundle;
     let token_file = env_file.with_extension("token");
     let ca_file = env_file.with_extension("ca.pem");
@@ -922,7 +914,7 @@ fn issue_token(a: &FleetClient, conn: &ConnectionOptions, out: &OutputWriter, na
     let address = alloy_primitives::Address::from_private_key(&key);
     let registered = a.send(a.req(reqwest::Method::POST, "/tokens").json(&json!({
         "id": id, "address": format!("{address:#x}"), "label": label,
-        "apps": apps, "permissions": permissions, "token_hash": token_hash, "namespace": namespace, "tag":tag,
+        "permissions": permissions, "token_hash": token_hash, "namespace": namespace, "tag":tag,
     })))?;
     write_secret(&token_file, user_token.as_bytes())?;
     let mut env = vec![

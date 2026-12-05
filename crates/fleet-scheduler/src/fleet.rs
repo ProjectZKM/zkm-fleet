@@ -619,7 +619,6 @@ impl Scheduler {
     }
     pub fn access_record(&self, c: &Token) -> serde_json::Value {
         let mut v = serde_json::to_value(c).expect("token serialization");
-        if c.apps.is_none() { v["apps"] = serde_json::json!([]); }
         if let Some(n) = c.namespace.as_ref().and_then(|id| self.namespace(id)) {
             v["namespace_name"] = serde_json::json!(n.name);
             v["quota"] = serde_json::json!(n.quota);
@@ -655,26 +654,26 @@ impl Scheduler {
     /// Records a token. An administrator's holds `admin` alone and no namespace; any other
     /// holds some of read, submit and manage (read and submit by default) in a namespace.
     pub async fn add_user_token(&self, id: &str, address: &str, label: &str,
-        apps: Option<Vec<String>>, token_hash: Option<String>, namespace: Option<String>, tag: Option<String>, permissions: Vec<String>,
+        token_hash: Option<String>, namespace: Option<String>, tag: Option<String>, permissions: Vec<String>,
     ) -> anyhow::Result<Token> {
         use crate::token::Permission;
         let permissions: Vec<String> = if permissions.is_empty() { vec!["read".into(), "submit".into()] } else { permissions };
         let router_delegate = permissions.iter().any(|p| p == Permission::RouterDelegate.name());
         if router_delegate {
             anyhow::ensure!(permissions.iter().all(|p| matches!(p.as_str(), "read" | "router_delegate"))
-                && token_hash.is_some() && tag.is_none() && apps.is_none(),
-                "router_delegate requires a namespace-wide backend credential, no tag/app grants, and only optional read permission");
+                && token_hash.is_some() && tag.is_none(),
+                "router_delegate requires a namespace-wide backend credential, no tag, and only optional read permission");
         }
         let router_sync = permissions.iter().any(|p| p == Permission::RouterSync.name());
         if router_sync {
             anyhow::ensure!(permissions.len() == 1 && token_hash.is_some()
-                && tag.is_none() && apps.as_ref().is_none_or(Vec::is_empty),
-                "router_sync must be exclusive, with an API token and no tag/app grants");
+                && tag.is_none(),
+                "router_sync must be exclusive, with an API token and no tag");
         }
         let admin = permissions.iter().any(|p| p == Permission::Admin.name());
         if admin {
             anyhow::ensure!(permissions.iter().all(|p| p == Permission::Admin.name()), "an admin token holds admin alone: it may do everything");
-            anyhow::ensure!(namespace.is_none() && tag.is_none() && apps.is_none(), "an admin token has no namespace, tag or app grants");
+            anyhow::ensure!(namespace.is_none() && tag.is_none(), "an admin token has no namespace or tag");
             anyhow::ensure!(token_hash.is_some(), "an admin token requires an API token");
         }
         for p in &permissions {
@@ -698,13 +697,9 @@ impl Scheduler {
         }
         anyhow::ensure!(admin || namespace.is_some(), "a token needs a namespace, unless it is an administrator's");
         anyhow::ensure!(namespace.as_deref() != Some(crate::store::SYSTEM_NAMESPACE), "system namespace is reserved");
-        anyhow::ensure!(admin || router_sync || router_delegate || apps.is_some() || manage, "a token without the manage permission requires explicit app grants");
         anyhow::ensure!(!manage || (tag.is_some() && token_hash.is_some()), "manage tokens require a tag and API token");
         if let Some(hash) = &token_hash {
             anyhow::ensure!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "invalid token hash");
-        }
-        for app in apps.iter().flatten() {
-            anyhow::ensure!(valid_app_name(app), "invalid app grant {app:?}: an app or batch name");
         }
         let address = normalize_address(address);
         anyhow::ensure!(
@@ -719,7 +714,6 @@ impl Scheduler {
             label: label.into(),
             created_ms: now_ms(),
             revoked_ms: None,
-            apps: apps.map(Into::into),
             namespace,
             tag,
             permissions,

@@ -8,7 +8,7 @@ use tonic::{metadata::MetadataValue, Request, Status};
 pub const HEADER: &str = "authorization";
 
 /// What a token may do. An administrator's token holds admin and may do everything; any
-/// other holds some of read, submit and manage, within its namespace, tag and app grants.
+/// other holds some of read, submit and manage, within its namespace and tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Permission {
     /// List and inspect apps, batches, their jobs and the namespace.

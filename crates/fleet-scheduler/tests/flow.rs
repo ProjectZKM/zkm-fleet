@@ -167,7 +167,6 @@ async fn a_namespace_adds_its_own_workload_policies_and_reads_only_its_own() {
         let mut body = json!({"id":id.repeat(16),"address":id.repeat(20),"namespace":PROOFS,"permissions":permissions,
             "token_hash":hex::encode(sha2::Sha256::digest(secret.as_bytes()))});
         if permissions.contains(&"manage") { body["tag"]=json!("scope=default"); }
-        if permissions==["read"] { body["apps"]=json!(["agent-1"]); }
         assert_eq!(h.client.post(format!("{}/tokens",h.http)).bearer_auth(&h.admin).json(&body).send().await.unwrap().status(),201);
     }
     let base = format!("{}/routers/scoped-relay",h.http);
@@ -1223,13 +1222,13 @@ async fn user_tokens_scope_apps_jobs_and_revocation() {
         register(&h, &ns, b"elf");
         let token_id = format!("{:02x}", i + 1).repeat(16);
         let body = serde_json::json!({"id": token_id, "namespace": ns, "address": addresses[i], "label": format!("user-{i}"),
-            "apps": [app_in(&ns, &elf), "training"], "token_hash": hex::encode(sha2::Sha256::digest(tokens[i].as_bytes()))});
+            "token_hash": hex::encode(sha2::Sha256::digest(tokens[i].as_bytes()))});
         let created = admin_curl(&h, &["-X", "POST", "-H", "content-type: application/json", "-d", &body.to_string(),
             &format!("{}/tokens", h.http),
             ],
         );
         let c: serde_json::Value = serde_json::from_str(&created).unwrap();
-        assert_eq!(c["apps"][1], "training");
+        assert!(c.get("apps").is_none(), "a token covers its whole namespace");
         assert_eq!(c["permissions"], serde_json::json!(["read", "submit"]));
         assert!(c["id"].as_str().is_some_and(|id| id.len() == 32));
         assert!(c.get("address").is_none(), "proof signer binding is internal to the token resource");
@@ -1239,7 +1238,7 @@ async fn user_tokens_scope_apps_jobs_and_revocation() {
         let (status, error) = submit(&h, &tokens[i], &app_in(&ns, &elf), &signed_request(&h, &id, b"elf", &keys[i])).await;
         assert_eq!(status, S::Computing as i32, "{error}");
     }
-    // user-0 has another app its token is not granted.
+    // user-0 has another app, which its namespace token covers too.
     register(&h, "user-0", b"elf-r");
     let (own_app, other_app) = (app_in("user-0", &elf), app_in("user-1", &elf));
     assert_eq!(wait_done(&h, &tokens[0], &own_app, "user-0").await["state"], "succeeded");
@@ -1255,17 +1254,16 @@ async fn user_tokens_scope_apps_jobs_and_revocation() {
     let mut unsigned = signed_request(&h, "unsigned-user", b"elf", &keys[0]);
     unsigned.signature.clear();
     assert_eq!(submit(&h, &tokens[0], &own_app, &unsigned).await.0, S::InvalidParameter as i32);
-    let not_granted = app_in("user-0", &artifacts::hash(b"elf-r"));
-    assert_eq!(post_job(&h, &tokens[0], &not_granted, &signed_request(&h, "not-granted", b"elf-r", &keys[0])).await.0, 403);
-    // Nor through a granted app: a program's jobs are its own app's.
+    let second = app_in("user-0", &artifacts::hash(b"elf-r"));
+    // A program's jobs are its own app's.
     let (status, error) = submit(&h, &tokens[0], &own_app, &signed_request(&h, "wrong-app", b"elf-r", &keys[0])).await;
     assert_eq!(status, S::InvalidParameter as i32);
-    assert!(error.contains(&format!("is app {not_granted}")), "{error}");
+    assert!(error.contains(&format!("is app {second}")), "{error}");
     assert_refused(&wait_done(&h, &tokens[0], &own_app, "wrong-app").await);
     let job = format!("/apps/{own_app}/jobs/user-0");
     assert_eq!(user_http(&h, &tokens[0], "GET", &job).0, 200);
     assert_eq!(user_http(&h, &tokens[1], "GET", &job).0, 404);
-    assert_eq!(user_http(&h, &tokens[0], "GET", &format!("/apps/{not_granted}/jobs/user-0")).0, 403, "not granted");
+    assert_eq!(user_http(&h, &tokens[0], "GET", &format!("/apps/{second}/jobs/user-0")).0, 404, "another app's job");
     assert_eq!(user_http(&h, &tokens[0], "GET", "/tokens").0, 403);
     assert_eq!(user_http(&h, &tokens[0], "GET", "/status").0, 403);
     assert_eq!(user_http(&h, &tokens[0], "POST", "/apps").0, 403);
@@ -1280,7 +1278,7 @@ async fn user_tokens_scope_apps_jobs_and_revocation() {
     assert_eq!(apps[0]["jobs"]["total"], 2, "its job and the refusal recorded under it");
     let (_, body) = user_http(&h, &tokens[0], "GET", "/apps");
     let apps: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(apps.as_array().unwrap().len(), 1, "an app the token is not granted is not listed");
+    assert_eq!(apps.as_array().unwrap().len(), 2, "every app of the token's namespace is listed");
     assert_eq!(user_http(&h, &tokens[0], "GET", "/access").0, 200);
     admin_curl(&h, &["-X", "DELETE", &format!("{}/tokens/{}", h.http, "01".repeat(16)),
         ],
@@ -1452,10 +1450,6 @@ async fn app_endpoint_reads_local_outputs_without_machine_fetch_heartbeats() {
     assert_eq!(input.receipts,vec![vec![9,8,7]]);
     assert_eq!(client.get_status(with_bearer(GetStatusRequest{proof_id:"app-storage-proof".into()},"invalid-supplied-token")).await.unwrap_err().code(),tonic::Code::Unauthenticated);
     assert!(metadata["outputs"]["proof"]["sha256"].as_str().unwrap().len()==64);
-    let (_,_,ungranted)=tag_token(&h,"alice",Some("scope=research"),83,&artifacts::hash(b"another-program"),
-    );
-    assert_eq!(user_http(&h,&ungranted,"GET",&format!("/apps/{app_name}/jobs/app-storage-proof")).0,403, "the token is not granted the app");
-    assert_eq!(user_http(&h,&ungranted,"GET",&format!("/apps/{app_name}/jobs/app-storage-proof/output/proof.json")).0,403, "the token is not granted the app");
     // Local reads retain integrity checks and never fall back to the control host.
     let proof_path = metadata["outputs"]["proof"]["uri"].as_str().unwrap().strip_prefix("file://").unwrap();
     std::fs::write(proof_path, b"corrupt").unwrap();
@@ -1553,7 +1547,7 @@ fn tag_token(h: &Harness,namespace: &str,tag: Option<&str>,seed: u8,elf_id: &str
     let address = format!("{:x}", alloy_primitives::Address::from_public_key(key.verifying_key()));
     let token = format!("{seed:02x}").repeat(48);
     let body = serde_json::json!({"id": format!("{seed:02x}").repeat(16), "namespace": namespace, "tag":tag, "address": address,
-        "apps": [app_in(namespace, elf_id), "training"], "label": namespace,
+        "label": namespace,
         "token_hash": hex::encode(sha2::Sha256::digest(token.as_bytes()))});
     let created = admin_curl(h, &["-X", "POST", "-H", "content-type: application/json", "-d", &body.to_string(),
         &format!("{}/tokens", h.http),
@@ -1674,7 +1668,7 @@ async fn namespace_resource_quota_is_shared_by_proofs_batches_and_rotated_keys()
     assert_eq!(access["quota"]["gpus"], 2.0);
     assert_eq!(access["usage"]["gpus"], 2.0);
     assert_eq!(user_http(&h, &token, "POST", "/namespaces/alice/allocations").0, 403);
-    // Bob has an independent cap, even with the same app grants.
+    // Bob has an independent cap.
     let bob_claim = serde_json::json!({"id":"bob-run","gpus":0,"cpus":1}).to_string();
     let bob = admin_curl(&h, &["-X", "POST", "-H", "content-type: application/json", "-d", &bob_claim,
         &format!("{}/namespaces/bob/allocations", h.http),
