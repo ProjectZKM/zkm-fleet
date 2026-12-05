@@ -47,6 +47,7 @@ type Result<T> = trusted_shim::rail::Result<T>;
 const MAX_RECORD: usize = 4 * 1024 * 1024;
 mod control;
 mod owner;
+mod prover;
 mod readiness;
 pub(crate) use control::{app_exec, Caller, ExecGateway, ExecInput, Refusal, StockGateway};
 #[cfg(test)]
@@ -54,8 +55,10 @@ pub(crate) use control::{stdin_frames, ExecOutput};
 #[cfg(test)]
 pub(crate) use owner::budget;
 pub(crate) use owner::{
-    app_approvals, app_policy, decide_approval, launch_loop, native_rules_hash, remove_app_policy, set_app_policy, Reservation,
+    app_approvals, app_policy, decide_approval, launch_loop, native_rules_hash, remove_app_policy, set_app_policy,
+    unset_app_policy, Reservation,
 };
+pub(crate) use prover::{OpenShellProver, PolicyChange, Unproven};
 pub(crate) use readiness::{services_ready, Observer};
 fn now() -> u64 {
     std::time::SystemTime::now()
@@ -543,7 +546,7 @@ impl Compute {
         }
         r.current()?;
         let policy = self.0.policy.as_ref().ok_or(Error::Unavailable)?;
-        let network = policy.network.clone().ok_or(Error::Unavailable)?;
+        let network = policy.prover.clone().ok_or(Error::Unavailable)?;
         if r.phase == "prepared" {
             let (approved, context, root) = policy.ledger.authority_snapshot(&launch.execution)?;
             if approved.policy != launch.policy {

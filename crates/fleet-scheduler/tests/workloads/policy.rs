@@ -43,6 +43,12 @@ impl trusted_shim::proof::ProofNetwork for PreflightNetwork {
         })
     }
 }
+#[async_trait::async_trait]
+impl crate::openshell::OpenShellProver for PreflightNetwork {
+    async fn policy_change(&self, _: &crate::openshell::PolicyChange<'_>) -> trusted_shim::Result<()> {
+        Ok(())
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preflight_returns_before_proof_and_background_worker_preserves_execution_fences() {

@@ -2633,7 +2633,7 @@ impl WorkloadController {
                     None => self.app_deployment_list(namespace, app, None).into_iter().map(|(_, d)| d.spec.0).collect(),
                 };
                 for (i, spec) in specs.iter().enumerate() {
-                    crate::openshell::set_app_policy(self, namespace, app, spec, policy.clone(), i + 1 == specs.len()).map_err(rejected)?;
+                    crate::openshell::set_app_policy(self, namespace, app, spec, policy.clone(), i + 1 == specs.len()).await.map_err(rejected)?;
                 }
                 if specs.is_empty() {
                     return Err(fail(404, "the app runs on no node"));
@@ -2641,7 +2641,7 @@ impl WorkloadController {
                 crate::openshell::app_policy(self, namespace, app).map_err(rejected)?
             }
             Method::DELETE => {
-                crate::openshell::remove_app_policy(self, namespace, app).map_err(rejected)?;
+                crate::openshell::unset_app_policy(self, namespace, app).await.map_err(rejected)?;
                 json!({})
             }
             _ => return Err(fail(405, "GET, PUT or DELETE required")),
