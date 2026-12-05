@@ -77,9 +77,6 @@ def test_control_install_needs_no_openshell_files_and_installs_fleet_ctl(control
     result = control.run()
     assert result.returncode == 0, result.stderr
     assert not (control.etc / "openshell").exists()
-    hint = [line for line in result.stdout.splitlines() if "openshell up" in line]
-    assert hint == [f"[install] OpenShell gateway: off; run {control.prefix}/deploy/fleet-ctl.sh openshell up "
-                    "once policy_gateway.openshell is configured"]
     ctl = control.prefix / "deploy/fleet-ctl.sh"
     assert ctl.read_bytes() == (ROOT / "deploy/fleet-ctl.sh").read_bytes() and os.access(ctl, os.X_OK)
     assert "COMPOSE_PROFILES=mcp" in control.settings()
@@ -93,9 +90,8 @@ def test_control_install_needs_no_openshell_files_and_installs_fleet_ctl(control
 def test_reinstall_keeps_site_settings_and_profiles_it_does_not_own(control, mcp):
     assert control.run().returncode == 0
     env = control.prefix / "compose.env"
-    site = ["# site settings", f"FLEET_OPENSHELL_IMAGE=ghcr.io/projectzkm/zkm-fleet-openshell@sha256:{'ab' * 32}",
-            "FLEET_OPENSHELL_BIND=192.0.2.10", "FLEET_OPENSHELL_PORT=17671"]
-    env.write_text(env.read_text().replace("COMPOSE_PROFILES=mcp", "COMPOSE_PROFILES=openshell,mcp,trustee")
+    site = ["# site settings", "FLEET_GATEWAY_IP=172.28.250.20", "RUST_LOG=debug"]
+    env.write_text(env.read_text().replace("COMPOSE_PROFILES=mcp", "COMPOSE_PROFILES=mcp,trustee")
                    + "\n".join(site) + "\n")
     env.chmod(0o640)
     control.env["FLEET_SCHEDULER_IMAGE"] = "ghcr.io/projectzkm/zkm-fleet-scheduler:9.9.10"
@@ -105,12 +101,11 @@ def test_reinstall_keeps_site_settings_and_profiles_it_does_not_own(control, mcp
     for line in site:
         assert line in settings
     profiles = [line for line in settings if line.startswith("COMPOSE_PROFILES=")]
-    assert profiles == ["COMPOSE_PROFILES=openshell,trustee,mcp" if mcp else "COMPOSE_PROFILES=openshell,trustee"]
+    assert profiles == ["COMPOSE_PROFILES=trustee,mcp" if mcp else "COMPOSE_PROFILES=trustee"]
     assert [line for line in settings if line.startswith("FLEET_SCHEDULER_IMAGE=")] == [
         "FLEET_SCHEDULER_IMAGE=ghcr.io/projectzkm/zkm-fleet-scheduler:9.9.10"]
     assert sum(line.startswith("FLEET_ETC=") for line in settings) == 1
     assert env.stat().st_mode & 0o777 == 0o640
-    assert "openshell up" not in result.stdout, "the gateway is already on"
 
 
 def test_every_compose_call_applies_the_site_override(control):

@@ -29,7 +29,6 @@ client, submission CLI, policy editor or HTTP listener.
 | `fleet-ziren-node` | Optional SDK-driven proving and retained-artifact fetching | Ziren runtime, installed only where used |
 | App worker | The app's own preparation, proving calls, outputs, checkpoints and reporting | Whatever its owner packages |
 | `fleetctl` / `fleet-mcp` | Clients of the same authenticated API | MCP is optional and runs `fleetctl` |
-| `openshell-gateway` | Optional (`openshell` Compose profile): the unmodified OpenShell access gateway, with Fleet as its compute driver | The scheduler's `policy_gateway.openshell` compute socket; no Docker socket |
 | `trustee-as` | Optional (`trustee` Compose profile): Trustee's attestation service for legacy prechecks | Its `trustee-data` volume; no TEE devices or Docker socket |
 
 Fleet checks that processes and containers are up; it doesn't read an app's
@@ -840,15 +839,16 @@ configuration readiness. The native supervisor health socket reports session
 acceptance before asynchronous policy activation and cannot replace this check.
 A node report claiming `ready: true` alone cannot publish a native service.
 
-The scheduler embeds the stock OpenShell compute extension. Enable it in the
-existing scheduler configuration, under `policy_gateway` alongside its approved
+The scheduler runs the OpenShell gateway with Fleet as its compute driver. Enable it in
+the existing scheduler configuration, under `policy_gateway` alongside its approved
 program and remote `preflight` proof-network settings:
 
 ```yaml
 policy_gateway:
   # Existing program_elf, program_sha256, program_vkey and preflight settings.
   openshell:
-    compute_socket: /run/zkm-fleet/openshell/compute.sock
+    # The gateway's own arguments; installation.md lists the Compose deployment's.
+    embedded_args: [--config, /etc/zkm-fleet/openshell/gateway.toml, ...]
     admission_policy: '<exact native driver resource-admission acknowledgement>'
     # Optional: required to publish native application services.
     gateway:
@@ -858,13 +858,14 @@ policy_gateway:
       key_file: /etc/zkm-fleet/openshell-client.key
 ```
 
-The socket directory must already exist, owned by the scheduler/gateway UID with
-mode 0700; in Compose, `fleet-ctl.sh openshell up` prepares it. Fleet creates a 0600
-socket and accepts only that UID. Configure the unmodified gateway with
-`--compute-driver docker --compute-driver-socket` pointing to this socket. Fleet's
-optional `openshell` [Compose profile](installation.md#openshell-gateway) deploys the
-unchanged gateway beside the scheduler. Operators deploy the node's
-native compute driver separately; the scheduler does not launch either process.
+The gateway is built from the ZactoAI fork of OpenShell pinned in `Cargo.lock`, which adds
+the embedding entry point and accepts client certificates forwarded by a trusted proxy
+([installation](installation.md#openshell-gateway)). Without `embedded_args`, the scheduler
+instead serves a separate gateway over `compute_socket`, a Unix socket in a directory owned
+by the scheduler's UID with mode 0700; Fleet creates a 0600 socket and accepts only that
+UID, and the gateway runs with `--compute-driver docker --compute-driver-socket` pointing to
+it. Operators deploy the node's native compute driver separately; the scheduler does not
+launch it.
 The admission acknowledgement must match
 the node's `shim_openshell` settings. This profile supports CPU/memory
 limits, exact-count GPUs, durable volumes, and private HTTP or banner-checked TCP app routes. It
@@ -1783,17 +1784,16 @@ Proofs are submitted through the Ziren network SDK; MCP lists and inspects them.
 | Batch inputs, outputs and checkpoints | The owner's shared or object storage |
 | Batch logs | `data_dir/workloads/artifacts/<job-id>/<lease>/logs` on the control host; nodes keep execution files in `FLEET_JOBS_DIR/<job-id>/`, normally `work/jobs/` |
 | Policy ledger | `data_dir/policy` on the control host (mode 0700): SQLite with its WAL and signing secret |
-| OpenShell gateway state | The `openshell-data` Compose volume: the gateway's SQLite database and WAL |
+| OpenShell gateway state | `data_dir/openshell-gateway.db` and its WAL on the control host, with the [embedded gateway](installation.md#openshell-gateway) |
 | Trustee AS policies and reference values | The `trustee-data` Compose volume |
 
 ## Ports
 
 | Port | Serves |
 |---|---|
-| 8905 | The HTTPS gateway: the API, MCP and node heartbeats. Nodes need outbound HTTPS (HTTP/2) to it; the scheduler's own listeners stay private behind it. `GATEWAY_BIND` in `compose.env` limits the interface. |
+| 8905 | The HTTPS gateway: the API, MCP, node heartbeats and the OpenShell gateway (`/openshell.*`). Nodes need outbound HTTPS (HTTP/2) to it; the scheduler's own listeners stay private behind it. `GATEWAY_BIND` in `compose.env` limits the interface. |
 | `127.0.0.1:9191` | The scheduler's HTTP API, for `fleetctl` on the control host |
-| `127.0.0.1:17670` | The OpenShell gateway (`openshell` profile), with mTLS; `FLEET_OPENSHELL_BIND` and `FLEET_OPENSHELL_PORT` in `compose.env` change the address and port, for example to reach remote supervisors |
-| 51001, 8906, 50004, 8081 | Private to the Compose network: the scheduler's node gRPC, MCP, Trustee AS and the OpenShell gateway's health check |
+| 51001, 17670, 8906, 50004, 8081 | Private to the Compose network: the scheduler's node gRPC and embedded OpenShell gateway, MCP, Trustee AS and the OpenShell gateway's health check |
 | `127.0.0.1:51012`, `51013` | GOAT's proof endpoint: SDK stage and HTTP, loopback only |
 
 ## Tokens and TLS

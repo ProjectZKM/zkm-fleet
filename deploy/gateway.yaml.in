@@ -13,6 +13,10 @@ static_resources:
           '@type': type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
           stat_prefix: fleet
           codec_type: AUTO
+          # Replaces any client-sent x-forwarded-client-cert with the certificate this
+          # listener verified, if any; the OpenShell gateway trusts it from this address.
+          forward_client_cert_details: SANITIZE_SET
+          set_current_client_cert_details: { cert: true }
           stream_idle_timeout: 0s
           route_config:
             virtual_hosts:
@@ -63,6 +67,11 @@ static_resources:
                   prefix: /fleet.v1.ControlService/
                 route:
                   cluster: control
+                  timeout: 0s
+              - match:
+                  prefix: /openshell.
+                route:
+                  cluster: openshell
                   timeout: 0s
               - match:
                   prefix: /trusted.ledger.v1.AuthorizationLedger/
@@ -149,6 +158,39 @@ static_resources:
             - san_type: DNS
               matcher:
                 exact: stage
+  # The OpenShell gateway the scheduler embeds (policy_gateway.openshell.embedded_args).
+  - name: openshell
+    type: STATIC
+    connect_timeout: 2s
+    load_assignment:
+      cluster_name: openshell
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: '@SCHEDULER_IP@'
+                port_value: 17670
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        '@type': type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config:
+          http2_protocol_options: {}
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        '@type': type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        sni: openshell-gateway
+        common_tls_context:
+          alpn_protocols:
+          - h2
+          validation_context:
+            trusted_ca:
+              filename: /etc/zkm-fleet/tls/ca.pem
+            match_typed_subject_alt_names:
+            - san_type: DNS
+              matcher:
+                exact: openshell-gateway
   - name: http
     type: STATIC
     connect_timeout: 2s

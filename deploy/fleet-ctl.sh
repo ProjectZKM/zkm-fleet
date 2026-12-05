@@ -2,9 +2,8 @@
 # Upgrade, roll back and inspect Fleet: fleet-ctl.sh [-n] COMMAND
 #
 #   status                        control services, health, nodes and apps (and the node, if configured)
-#   openshell up                  check the OpenShell gateway's files and policy_gateway.openshell, pin its
-#                                 image, prepare its volumes, restart the scheduler, start the gateway and
-#                                 add the openshell profile to compose.env
+#   openshell up                  check the OpenShell gateway's files and policy_gateway.openshell, then
+#                                 restart the scheduler, which runs the gateway
 #   scheduler upgrade [TAG]       pull the release's scheduler image from GHCR, recreate it with Docker
 #                                 Compose, install its fleetctl and re-render gateway.yaml (default: latest
 #                                 release). A rollback refuses after a database schema change unless --force
@@ -251,15 +250,15 @@ scheduler_rollback() { # [--force]
   scheduler_healthy || die "scheduler is not healthy after rollback"
   echo "restored $b"
 }
-# The access-policy gateway needs the scheduler's compute socket, which only
-# policy_gateway.openshell creates, so it is off until this turns it on.
+# The scheduler runs the access-policy gateway when policy_gateway.openshell has
+# embedded_args, so it is off until that block is configured.
 OPENSHELL_FILES=(gateway.toml server.pem server.key ca.pem jwt.key jwt.pub jwt.kid)
 openshell_up() {
-  local etc dir uid gid f problems=() image repo digest
+  local etc dir uid gid f problems=()
   etc=$(control_etc); dir=$etc/openshell
   uid=$(compose_env_get FLEET_UID); uid=${uid:-10001}
   gid=$(compose_env_get FLEET_GID); gid=${gid:-10001}
-  # 1. Its PKI, launch-signing keys and config, private to the UID both containers run as.
+  # 1. Its PKI, launch-signing keys and config, private to the UID the scheduler runs as.
   if [ ! -d "$dir" ]; then
     problems+=("$dir does not exist")
   else
@@ -275,55 +274,21 @@ openshell_up() {
     printf 'fleet-ctl: %s\n' "${problems[@]}" >&2
     die "prepare the OpenShell gateway's files as docs/installation.md describes; nothing changed"
   fi
-  # 2. Without policy_gateway.openshell the scheduler serves no compute socket, and the gateway exits.
-  openshell_configured "$etc/fleet.yaml" || die "$etc/fleet.yaml has no policy_gateway.openshell block, so the scheduler would serve no compute socket for the gateway; configure it (docs/installation.md) first; nothing changed"
-  # 3. Pin the image by digest: a revision tag can be pushed again.
-  image=$("${COMPOSE[@]}" --profile openshell config --format json openshell-gateway \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin)["services"]["openshell-gateway"]["image"])') \
-    || die "cannot read the openshell-gateway image from the Compose files; nothing changed"
-  if [[ $image == *@sha256:* ]]; then
-    echo "OpenShell gateway image is pinned: $image"
-  else
-    repo=${image%%@*}; [[ ${repo##*/} != *:* ]] || repo=${repo%:*}
-    if ! run docker pull "$image"; then
-      # A gateway built here (deploy/openshell/Dockerfile) is in no registry, so it has no
-      # digest to pin: use the local image as is. Anything else must come from its registry.
-      local_digests=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" 2>/dev/null) \
-        || die "cannot pull $image and it is not a local image; nothing changed"
-      if grep -q "^$repo@sha256:" <<<"$local_digests"; then
-        die "cannot pull $image from its registry; nothing changed"
-      fi
-      echo "fleet-ctl: $image is a local build with no registry digest; using it unpinned (push it to a registry to pin it by digest)" >&2
-    elif [ "$DRY" = 1 ]; then
-      echo "+ set FLEET_OPENSHELL_IMAGE=$repo@sha256:<registry digest of $image> in $PREFIX/compose.env"
-    else
-      digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" \
-        | awk -v want="$repo@sha256:" 'index($0, want) == 1 { print; exit }')
-      [ -n "$digest" ] || die "$image has no registry digest; set FLEET_OPENSHELL_IMAGE=$repo@sha256:... in $PREFIX/compose.env"
-      set_compose_env FLEET_OPENSHELL_IMAGE "$digest"
-    fi
-  fi
-  # 4. The volumes are nocopy, so they start out owned by root. Safe to repeat.
-  compose --profile openshell run --rm --no-deps --user 0:0 \
-    --cap-add CHOWN --cap-add FOWNER --cap-add DAC_OVERRIDE \
-    --entrypoint install openshell-gateway -d -m 700 \
-    -o "$uid" -g "$gid" /run/zkm-fleet/openshell /var/lib/openshell \
-    || die "cannot prepare the OpenShell volumes"
-  # 5. The scheduler reads policy_gateway only at startup, and Compose cannot see a change
+  # 2. Without policy_gateway.openshell the scheduler runs no gateway.
+  openshell_configured "$etc/fleet.yaml" || die "$etc/fleet.yaml has no policy_gateway.openshell block, so the scheduler would run no gateway; configure it (docs/installation.md) first; nothing changed"
+  # 3. The scheduler reads policy_gateway only at startup, and Compose cannot see a change
   # to the bind-mounted fleet.yaml, so recreate it.
   compose up -d --no-deps --force-recreate scheduler || die "cannot recreate the scheduler"
-  scheduler_healthy || die "the scheduler is not healthy with policy_gateway.openshell (its compute_socket must be /run/zkm-fleet/openshell/compute.sock); see docker logs zkm-fleet-scheduler-1"
-  # 6. Then the gateway, which connects to that socket as it starts.
-  compose --profile openshell up -d --no-deps --wait openshell-gateway \
-    || die "the OpenShell gateway is not healthy; see docker logs zkm-fleet-openshell-gateway-1. COMPOSE_PROFILES was left unchanged"
-  # 7. Later full `up -d` runs include it.
-  add_compose_profile openshell
-  echo "OpenShell gateway is up; COMPOSE_PROFILES in $PREFIX/compose.env includes openshell"
-}
-add_compose_profile() {
-  local current; current=$(compose_env_get COMPOSE_PROFILES)
-  case ",$current," in *",$1,"*) return 0;; esac
-  set_compose_env COMPOSE_PROFILES "${current:+$current,}$1"
+  scheduler_healthy || die "the scheduler is not healthy with policy_gateway.openshell; see docker logs zkm-fleet-scheduler-1"
+  # 4. The gateway starts beside the scheduler's API; wait for its own readiness (--health-port 8081).
+  [ "$DRY" = 1 ] && { echo "+ wait for the gateway's readiness on the scheduler's port 8081"; return 0; }
+  local i
+  for i in $(seq 1 60); do
+    "${COMPOSE[@]}" exec -T scheduler curl -sf --max-time 2 http://127.0.0.1:8081/readyz >/dev/null 2>&1 && {
+      echo "OpenShell gateway is up in the scheduler; clients reach it through the HTTPS gateway"; return 0; }
+    sleep 2
+  done
+  die "the OpenShell gateway in the scheduler is not ready on port 8081; see docker logs zkm-fleet-scheduler-1"
 }
 openshell_configured() { # FLEET_YAML: has a policy_gateway.openshell mapping (block style, as installed)
   [ -f "$1" ] || return 1
