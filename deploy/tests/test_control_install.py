@@ -90,7 +90,7 @@ def test_control_install_needs_no_openshell_files_and_installs_fleet_ctl(control
 def test_reinstall_keeps_site_settings_and_profiles_it_does_not_own(control, mcp):
     assert control.run().returncode == 0
     env = control.prefix / "compose.env"
-    site = ["# site settings", "FLEET_GATEWAY_IP=172.28.250.20", "RUST_LOG=debug"]
+    site = ["# site settings", "GATEWAY_BIND=192.0.2.10", "RUST_LOG=debug"]
     env.write_text(env.read_text().replace("COMPOSE_PROFILES=mcp", "COMPOSE_PROFILES=mcp,trustee")
                    + "\n".join(site) + "\n")
     env.chmod(0o640)

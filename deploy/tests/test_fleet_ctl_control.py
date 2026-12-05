@@ -193,7 +193,7 @@ def test_upgrade_rerenders_the_live_gateway_config_and_rollback_restores_it(cont
 
     # Site settings added after the upgrade survive the rollback; only the image goes back.
     with control.compose_env.open("a") as settings:
-        settings.write("FLEET_GATEWAY_IP=172.28.250.20\n")
+        settings.write("GATEWAY_BIND=192.0.2.10\n")
     control.log.unlink()
     result = control.run("scheduler", "rollback")
     assert result.returncode == 0, result.stderr
@@ -202,7 +202,7 @@ def test_upgrade_rerenders_the_live_gateway_config_and_rollback_restores_it(cont
         compose(control, "up -d --no-deps --force-recreate scheduler mcp gateway")]
     settings = control.compose_env.read_text().splitlines()
     assert "FLEET_SCHEDULER_IMAGE=ghcr.io/projectzkm/zkm-fleet-scheduler:0.2.2" in settings
-    assert "FLEET_GATEWAY_IP=172.28.250.20" in settings
+    assert "GATEWAY_BIND=192.0.2.10" in settings
     assert (control.prefix / "bin/fleetctl").read_text().endswith("echo old-fleetctl\n")
 
 
