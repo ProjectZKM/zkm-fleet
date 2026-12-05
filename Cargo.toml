@@ -47,7 +47,7 @@ debug = 1
 # One copy of OpenShell's crates: trusted-shim's upstream pin resolves to the fork
 # that the embedded gateway comes from.
 [patch."https://github.com/ai-openshell/openshell"]
-openshell-core = { git = "https://github.com/ZactoAI/openshell", rev = "240dd74f62853e215b221b06a2f76dac2e28bc34" }
-openshell-crypto = { git = "https://github.com/ZactoAI/openshell", rev = "240dd74f62853e215b221b06a2f76dac2e28bc34" }
-openshell-extension-core = { git = "https://github.com/ZactoAI/openshell", rev = "240dd74f62853e215b221b06a2f76dac2e28bc34" }
-openshell-policy-schema = { git = "https://github.com/ZactoAI/openshell", rev = "240dd74f62853e215b221b06a2f76dac2e28bc34" }
+openshell-core = { git = "https://github.com/ZactoAI/openshell", rev = "4e8e94f1c8a296121df7331bd05984774f9baeec" }
+openshell-crypto = { git = "https://github.com/ZactoAI/openshell", rev = "4e8e94f1c8a296121df7331bd05984774f9baeec" }
+openshell-extension-core = { git = "https://github.com/ZactoAI/openshell", rev = "4e8e94f1c8a296121df7331bd05984774f9baeec" }
+openshell-policy-schema = { git = "https://github.com/ZactoAI/openshell", rev = "4e8e94f1c8a296121df7331bd05984774f9baeec" }
