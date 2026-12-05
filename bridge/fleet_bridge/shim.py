@@ -48,6 +48,8 @@ ISOLATION_CAPABILITY = "shim-isolation-v1"
 POD_NATIVE_DISKS_CAPABILITY = "shim-openshell-disks-v1"
 # A node that runs pods: an isolating shim with image-file disks, and a disk budget.
 PODS_CAPABILITY = "shim-pods-v1"
+# The node reports how long a pod has answered its health check idle (`idle_since`).
+POD_IDLE_CAPABILITY = "shim-pods-idle-v1"
 # The CPU weight of a container that reserves no CPU (`cpus: 0`), Docker's
 # `--cpu-shares`; the default weight is 1024. Under contention such a replica
 # yields to reserved ones, and its `cpu_limit` caps it either way.
@@ -90,11 +92,21 @@ def spec_hash(spec: AppReplicaSpec) -> str:
 
 
 def _http_ok(url: str) -> bool:
+    return _http_probe(url)[0]
+
+
+# A health answer with this header set to `true` says the app is idle: it may be stopped.
+IDLE_HEADER = "Fleet-Idle"
+
+
+def _http_probe(url: str) -> tuple[bool, bool]:
+    """Whether the app answers 200, and whether that answer says it is idle."""
     try:
         with urllib.request.urlopen(url, timeout=5) as r:
-            return bool(r.status == 200)
+            ok = r.status == 200
+            return ok, ok and (r.headers.get(IDLE_HEADER) or "").strip().lower() == "true"
     except Exception:
-        return False
+        return False, False
 
 
 def required_capability(spec: AppReplicaSpec) -> str:
@@ -244,6 +256,8 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
             (BATCH_CAPABILITY, "docker" in value.get("drivers", []) and all(f in features for f in BATCH_FEATURES)),
             (ISOLATION_CAPABILITY, isolating),
             (PODS_CAPABILITY, isolating and "runtime-disks-v1" in features
+             and "runtime-disk-inode-ratio-v1" in features and config.disk_budget_gb > 0),
+            (POD_IDLE_CAPABILITY, isolating and "runtime-disks-v1" in features
              and "runtime-disk-inode-ratio-v1" in features and config.disk_budget_gb > 0),
         ) if supported and local]
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -1018,6 +1032,7 @@ class ShimReplica(Replica):
         self.network: subprocess.Popen[bytes] | None = None
         self.port: int | None = None
         self.exit: dict[str, Any] | None = None
+        self.idle = False
 
     def launch(self) -> None:
         spec, docker = self.spec, self.spec.app.runtime.driver == "docker"
@@ -1141,11 +1156,13 @@ class ShimReplica(Replica):
         ready = status.get("state") == "ready" and self.application_ready()
         if ready and self.resumes and time.monotonic() - self.resumed_at >= RESUME_STABLE_S:
             self.resumes, self.resume_at = 0, 0.0
-        return self.health(port=self.port, management_ready=status.get("state") == "ready", ready=ready, exit=self.exit)
+        return self.health(port=self.port, management_ready=status.get("state") == "ready", ready=ready, exit=self.exit,
+                           idle=ready and self.idle)
 
     def application_ready(self) -> bool:
         if self.spec.app.service_protocol is ServiceProtocol.HTTP1:
-            return _http_ok(f"http://127.0.0.1:{self.port}{self.spec.app.health_path}")
+            ok, self.idle = _http_probe(f"http://127.0.0.1:{self.port}{self.spec.app.health_path}")
+            return ok
         try:
             with socket.create_connection(("127.0.0.1", self.port), timeout=3):
                 return True

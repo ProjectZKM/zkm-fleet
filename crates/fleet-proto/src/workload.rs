@@ -259,6 +259,10 @@ impl<'a> Pods<'a> {
     pub fn disk_target(self) -> &'a str {
         text(self.0, "disk_target")
     }
+    /// How long a pod may answer its health check idle before the scheduler stops it.
+    pub fn idle_stop_s(self) -> Option<u64> {
+        self.0["idle_stop_s"].as_u64()
+    }
     pub fn shape(self, name: &str) -> Option<Shape<'a>> {
         self.0["shapes"].get(name).map(Shape)
     }
@@ -300,6 +304,8 @@ impl Shape<'_> {
 /// A node whose bridge runs pods of apps with pods: its shim isolates and gives disks,
 /// and it has a disk budget for them.
 pub const PODS_CAPABILITY: &str = "shim-pods-v1";
+/// A node that reports how long a pod has answered its health check idle.
+pub const POD_IDLE_CAPABILITY: &str = "shim-pods-idle-v1";
 /// A node whose shim launches with `isolation` and on its isolated network.
 pub const ISOLATION_CAPABILITY: &str = "shim-isolation-v1";
 /// A node whose shim gives a policy-bound pod (an access policy or extensions) its disk
@@ -534,6 +540,7 @@ impl NodeReport {
         let has = |cap: &str| self.runtime_capabilities.iter().any(|v| v == cap);
         if !entry.runtime_capability().is_none_or(has) { return false; }
         if entry.pods().is_some() && !has(PODS_CAPABILITY) { return false; }
+        if entry.pods().is_some_and(|p| !p.0["idle_stop_s"].is_null()) && !has(POD_IDLE_CAPABILITY) { return false; }
         if (!entry.0["isolation"].is_null() || entry.0["network"] == "isolated") && !has(ISOLATION_CAPABILITY) { return false; }
         if entry.pods().is_some() && entry.native_access() && !has(POD_NATIVE_DISKS_CAPABILITY) { return false; }
         // A legacy bound record cannot silently become an unbound launch.

@@ -244,6 +244,55 @@ async fn an_apps_isolation_and_network_are_settings_of_its_own_that_need_an_isol
 }
 
 #[tokio::test]
+async fn a_pod_idle_past_its_apps_idle_stop_s_is_stopped_and_a_route_request_wakes_it() {
+    let (_dir, c, ns) = setup().await;
+    let mut node = pods_node(&ns);
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let mut spec = agents_spec();
+    spec["pods"]["idle_stop_s"] = json!(600);
+    for bad in [json!(59), json!(604_801), json!("600")] {
+        let mut s = spec.clone(); s["pods"]["idle_stop_s"] = bad.clone();
+        assert_eq!(call(&c, "POST", &format!("/apps?namespace={ns}"), json!({"name":"agents","spec":s})).await.0,
+            StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // An app that stops idle pods needs a node that reports their idleness.
+    assert_eq!(call(&c, "POST", &format!("/apps?namespace={ns}"), json!({"name":"agents","spec":spec})).await.0, StatusCode::CREATED);
+    assert!(!node.supports_runtime(c.inner.lock().apps["agents"].entry()));
+    node.runtime_capabilities.push("shim-pods-idle-v1".into());
+    assert!(node.supports_runtime(c.inner.lock().apps["agents"].entry()));
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let path = |key: &str, action: &str| format!("/apps/agents/pods/{key}{action}?namespace={ns}");
+    assert_eq!(call(&c, "PUT", &path("a1", ""), json!({"shape":"small"})).await.0, StatusCode::CREATED);
+    c.inner.lock().apps.get_mut("agents").unwrap().set_disabled(false);
+
+    // Running and idle for less than idle_stop_s, it keeps running; past it, it is stopped.
+    let set = |desired: &str, state: &str, idle_since: Option<f64>| {
+        let mut i = c.inner.lock();
+        let m = i.pods.get_mut("agents.a1").unwrap();
+        (m.desired, m.state, m.idle_since) = (desired.into(), state.into(), idle_since);
+    };
+    set("running", "running", Some(now() - 300.0));
+    c.advance_pods().await.unwrap();
+    assert_eq!(pod(&c, "a1").desired, "running");
+    set("running", "running", Some(now() - 601.0));
+    c.advance_pods().await.unwrap();
+    assert_eq!(pod(&c, "a1").desired, "stopped");
+
+    // A token that may only read wakes it (but may not start it), and waking a running pod changes nothing.
+    let reader = user_token(&c, &ns, 7, "scope=default", Some(vec!["agents".into()]), false).await;
+    let wake = |token: String| { let c = c.clone(); let p = path("a1", "/wake"); async move {
+        scale_call(c, &token, "POST", &p, json!({})).await.status() } };
+    assert_eq!(scale_call(c.clone(), &reader, "POST", &path("a1", "/start"), json!({})).await.status(), StatusCode::FORBIDDEN);
+    set("stopped", "stopped", None);
+    assert_eq!(wake(reader.clone()).await, StatusCode::ACCEPTED);
+    assert_eq!(pod(&c, "a1").desired, "running");
+    set("running", "running", None);
+    assert_eq!(wake(reader.clone()).await, StatusCode::ACCEPTED);
+    assert_eq!((pod(&c, "a1").desired.as_str(), pod(&c, "a1").state.as_str()), ("running", "running"));
+    assert_eq!(scale_call(c.clone(), &reader, "POST", &path("nope", "/wake"), json!({})).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn an_app_keeps_its_two_newest_revisions_and_a_pod_on_an_older_one_moves_on() {
     let (_dir, c, ns) = setup().await;
     c.report("agents-node", "session", pods_node(&ns)).await.unwrap();

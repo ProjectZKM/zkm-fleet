@@ -67,6 +67,19 @@ def test_observing_records_only_a_change():
     assert m.row()["exit"] == {"code": 0, "oom_killed": False, "finished_at": "2026-12-05T08:53:02Z"}
 
 
+def test_a_running_pod_keeps_when_it_first_answered_idle():
+    m = pod()
+    assert m.observe("running") and m.idle_since is None and "idle_since" not in m.row()
+    assert m.observe("running", idle=True)
+    since = m.idle_since
+    assert since and m.row()["idle_since"] == since
+    assert not m.observe("running", idle=True) and m.idle_since == since
+    # Busy again, or no longer running, and it is not idle.
+    assert m.observe("running") and m.idle_since is None
+    m.observe("running", idle=True)
+    assert m.observe("stopped", idle=True) and m.idle_since is None
+
+
 def test_the_store_writes_reads_lists_and_deletes_pods(tmp_path):
     store = Pods(tmp_path / "pods")
     store.write(pod("m1", env={"A": "1"}))
@@ -187,3 +200,13 @@ def test_a_policy_bound_pod_reserves_its_shape_and_the_scheduler_launches_it():
     for field, value in (("entrypoint", "sh"), ("workdir", "/w"), ("mounts", [{"name": "d", "target": "/d"}])):
         with pytest.raises(ModelError):
             AppSpec.load({**bound, field: value})
+
+
+def test_an_apps_pods_may_set_idle_stop_s_of_a_minute_to_a_week():
+    from fleet_bridge.model import PodMode
+    mode = {"max": 1, "disk_target": "/home/agent", "shapes": {"small": {"cpus": 0.5, "memory_limit_gb": 1, "disk_gb": 1}}}
+    assert PodMode.load(mode).idle_stop_s is None
+    assert PodMode.load({**mode, "idle_stop_s": 600}).idle_stop_s == 600
+    for bad in (59, 604801):
+        with pytest.raises(ModelError):
+            PodMode.load({**mode, "idle_stop_s": bad})

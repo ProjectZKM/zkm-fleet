@@ -758,10 +758,14 @@ class PodMode(Record):
     # Where each pod's disk is mounted; HOME and TMPDIR point there.
     disk_target: str
     shapes: dict[str, PodShape]
+    # The scheduler stops a pod that has answered its health check idle this long.
+    idle_stop_s: int | None = None
 
     def __post_init__(self) -> None:
         if not 1 <= self.max <= 100_000 or not self.shapes or not container_path(self.disk_target):
             raise ModelError("pods: max 1..100000, at least one shape, and disk_target a container path")
+        if self.idle_stop_s is not None and not 60 <= self.idle_stop_s <= 604800:
+            raise ModelError("pods: idle_stop_s 60..604800")
         if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", name) for name in self.shapes):
             raise ModelError("pods: a shape's name is lowercase letters, digits and -")
 
@@ -1066,6 +1070,8 @@ class ReplicaHealth(Record):
     fatal: str | None = None
     # Why its last launch or probe failed; the supervisor tries again.
     error: str | None = None
+    # Its ready health answer said it is idle (`Fleet-Idle: true`).
+    idle: bool = False
     # How its container last exited, as the shim reports it.
     exit: dict[str, Any] | None = None
     # When it was probed, in Unix seconds.

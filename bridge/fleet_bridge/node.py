@@ -679,7 +679,8 @@ class NodeExecutor:
             changed_ = pod.observe("failed", error=health.fatal, exit=health.exit)
         else:
             changed_ = pod.observe("running" if health.is_ready else "starting",
-                                      error=None if health.is_ready else health.error, exit=health.exit)
+                                      error=None if health.is_ready else health.error, exit=health.exit,
+                                      idle=health.is_ready and health.idle)
         if changed_:
             self.pods.write(pod)
 

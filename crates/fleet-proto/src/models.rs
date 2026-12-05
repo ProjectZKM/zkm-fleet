@@ -546,8 +546,10 @@ impl RegisterAppRequest {
             as a numeric user uid:gid other than root that owns their disks (the app's, or each pod's own); policy-bound, \
             with their image's own entrypoint and workdir");
         let fields = pods.as_object().ok_or_else(|| anyhow::anyhow!("pods must be an object"))?;
-        anyhow::ensure!(fields.keys().all(|k| ["max", "disk_target", "shapes"].contains(&k.as_str())),
-            "pods takes max, disk_target and shapes");
+        anyhow::ensure!(fields.keys().all(|k| ["max", "disk_target", "shapes", "idle_stop_s"].contains(&k.as_str())),
+            "pods takes max, disk_target, shapes and idle_stop_s");
+        anyhow::ensure!(fields.get("idle_stop_s").filter(|v| !v.is_null()).is_none_or(|v| v.as_u64().is_some_and(|s| (60..=604_800).contains(&s))),
+            "pods: idle_stop_s is 60 to 604800 seconds");
         let pods = crate::workload::Pods(pods);
         anyhow::ensure!((1..=100_000).contains(&pods.max()) && crate::workload::valid_container_path(pods.disk_target()),
             "pods: max 1 to 100000, and disk_target an absolute container path");
@@ -1333,7 +1335,7 @@ mod tests {
         let source = json!({"version":3,"machine":"m","ready":true,"total_gpus":0,"total_cpus":8,"free_gpus":0,"free_cpus":8,
             "total_memory_bytes":1u64 << 34,"free_memory_bytes":1u64 << 33,"total_disk_bytes":1u64 << 40,"free_disk_bytes":0,
             "pods_full":true,"pods":[{"app":"agents","key":"a1","state":"running","revision":"r","generation":2,
-                "exit":{"code":137,"oom_killed":true,"finished_at":"2026-12-04T00:00:00Z"},"env_once_keys":["TOKEN"],"updated_at":1.5},
+                "exit":{"code":137,"oom_killed":true,"finished_at":"2026-12-04T00:00:00Z"},"env_once_keys":["TOKEN"],"idle_since":1.25,"updated_at":1.5},
                 {"app":"agents","key":"a2","state":"stopped","revision":"r","generation":0,"updated_at":2.0}]});
         let report: NodeReport = serde_json::from_value(source.clone()).unwrap();
         assert_eq!(NodeReport::decode(report.encode_to_vec().as_slice()).unwrap(), report);

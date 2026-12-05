@@ -69,6 +69,8 @@ class Pod(Record):
     # The names of the variables its current generation got once.
     env_once_keys: list[str] = field(default_factory=list)
     updated_at: float = 0
+    # Since when it has answered its health check idle while running, if it does.
+    idle_since: float | None = None
 
     def __post_init__(self) -> None:
         if not ENTRY.fullmatch(self.app) or not KEY.fullmatch(self.key) or not re.fullmatch(r"[0-9a-f]{64}", self.revision):
@@ -95,14 +97,18 @@ class Pod(Record):
                 "generation": self.generation, **({"error": self.error} if self.error else {}),
                 **({"exit": {k: v for k, v in self.exit.items() if k in EXIT_FIELDS}} if self.exit else {}),
                 "env_once_keys": self.env_once_keys,
+                **({"idle_since": self.idle_since} if self.idle_since is not None else {}),
                 "updated_at": self.updated_at}
 
-    def observe(self, state: str, *, error: str | None = None, exit: dict[str, Any] | None = None) -> bool:
-        """Records what the node sees; whether it changed."""
+    def observe(self, state: str, *, error: str | None = None, exit: dict[str, Any] | None = None,
+                idle: bool = False) -> bool:
+        """Records what the node sees; whether it changed. A running pod that answers idle
+        keeps the time it first did."""
         exit = exit if exit is not None else self.exit
-        if (state, error, exit) == (self.state, self.error, self.exit):
+        idle_since = (self.idle_since or time.time()) if idle and state == "running" else None
+        if (state, error, exit, idle_since) == (self.state, self.error, self.exit, self.idle_since):
             return False
-        self.state, self.error, self.exit, self.updated_at = state, error, exit, time.time()
+        self.state, self.error, self.exit, self.idle_since, self.updated_at = state, error, exit, idle_since, time.time()
         return True
 
 
