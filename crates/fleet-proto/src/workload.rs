@@ -300,6 +300,8 @@ impl Shape<'_> {
 /// A node whose bridge runs pods of apps with pods: its shim isolates and gives disks,
 /// and it has a disk budget for them.
 pub const PODS_CAPABILITY: &str = "shim-pods-v1";
+/// A node whose shim launches with `isolation` and on its isolated network.
+pub const ISOLATION_CAPABILITY: &str = "shim-isolation-v1";
 /// A node whose shim gives a policy-bound pod (an access policy or extensions) its disk
 /// through the native OpenShell driver.
 pub const POD_NATIVE_DISKS_CAPABILITY: &str = "shim-openshell-disks-v1";
@@ -532,6 +534,7 @@ impl NodeReport {
         let has = |cap: &str| self.runtime_capabilities.iter().any(|v| v == cap);
         if !entry.runtime_capability().is_none_or(has) { return false; }
         if entry.pods().is_some() && !has(PODS_CAPABILITY) { return false; }
+        if (!entry.0["isolation"].is_null() || entry.0["network"] == "isolated") && !has(ISOLATION_CAPABILITY) { return false; }
         if entry.pods().is_some() && entry.native_access() && !has(POD_NATIVE_DISKS_CAPABILITY) { return false; }
         // A legacy bound record cannot silently become an unbound launch.
         if !entry.0["mandates"].is_null() { return false; }

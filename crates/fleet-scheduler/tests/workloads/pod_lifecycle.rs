@@ -222,6 +222,28 @@ async fn a_pod_mode_app_has_no_replicas_to_scale_and_its_settings_are_its_next_r
 }
 
 #[tokio::test]
+async fn an_apps_isolation_and_network_are_settings_of_its_own_that_need_an_isolating_node() {
+    let (_dir, c, ns) = setup().await;
+    c.report("agents-node", "session", pods_node(&ns)).await.unwrap();
+    let mut spec = agents_spec();
+    spec["isolation"] = json!({"read_only_root":true,"tmpfs_mb":{"/tmp":128},"pids":4096});
+    // No node launches with isolation yet.
+    assert_eq!(call(&c, "POST", &format!("/apps?namespace={ns}"), json!({"name":"agents","spec":spec})).await.0, StatusCode::CREATED);
+    let settings = format!("/apps/agents/settings?namespace={ns}");
+    assert_eq!(call(&c, "PUT", &settings, json!({"network":"isolated"})).await.0, StatusCode::CONFLICT);
+    let mut node = pods_node(&ns);
+    node.runtime_capabilities.push("shim-isolation-v1".into());
+    c.report("agents-node", "session", node).await.unwrap();
+    let (status, view) = call(&c, "PUT", &settings, json!({"network":"isolated","isolation":{"capabilities":["NET_BIND_SERVICE"]}})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{view}");
+    let spec = c.inner.lock().apps["agents"].spec.0.clone();
+    assert_eq!((&spec["network"], &spec["isolation"]), (&json!("isolated"), &json!({"capabilities":["NET_BIND_SERVICE"]})));
+    for bad in [json!({"network":"host"}), json!({"isolation":{"pids":1}}), json!({"isolation":{"privileged":true}})] {
+        assert_eq!(call(&c, "PUT", &settings, bad.clone()).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[tokio::test]
 async fn an_app_keeps_its_two_newest_revisions_and_a_pod_on_an_older_one_moves_on() {
     let (_dir, c, ns) = setup().await;
     c.report("agents-node", "session", pods_node(&ns)).await.unwrap();

@@ -266,8 +266,8 @@ node's: the replica count covers all its nodes, and a node the count leaves none
 removes the app. An active proof can't be
 resized ([issue #3](https://github.com/ProjectZKM/zkm-fleet/issues/3)).
 `fleetctl app update NAME` (`PUT /apps/NAME/settings`) changes the image,
-environment, command, user, workdir, volumes, shm and memory sizes, health path or
-timeouts. The image, environment, command, user, workdir and volumes need an
+environment, command, user, workdir, volumes, shm and memory sizes, health path,
+timeouts, `isolation` or `network`. The image, environment, command, user, workdir and volumes need an
 administrator, since an app can reach host networking, storage and prover
 credentials; an update mixing them with other fields is refused whole. Changing
 priority alone doesn't restart replicas. `fleetctl app update NAME ... --check`
@@ -332,7 +332,9 @@ default set), no new privileges, at most `pids` processes (default 16384), and w
 (MiB by container path, counted against its memory limit). `network: isolated` puts
 its containers on the shim's isolated bridge, where they can't reach each other; its
 ports are still published on node loopback. Both need a node that reports
-`shim-isolation-v1`. A replica or pod started on such a node keeps its Docker log
+`shim-isolation-v1`. An app's spec (`POST /apps`) and its settings (`PUT
+/apps/NAME/settings`) take both, for a container app on shim Docker without an access
+policy; the app's owner sets them. A replica or pod started on such a node keeps its Docker log
 rotated at 16 MiB, 3 files. The node log `fleetctl app logs` reads rotates at 64 MiB
 into `<log>.1` and `<log>.2`.
 
@@ -632,7 +634,7 @@ continue through the existing proof-app endpoint and storage protocol.
 A prover's node entry can set `network: host`: its one replica then runs on the
 host's network and listens on `container_port` itself, with `port_base: 0`. The
 node advertises `shim-host-network-v1` for it. An app's or a batch's containers never
-run on the host's network; an app's node entry can set `network: isolated` (see
+run on the host's network; an app can set `network: isolated` (see
 [apps](#apps)).
 
 `deploy/build-proof-image.sh OUTPUT_IMAGE GPU_IMAGE@sha256:DIGEST` builds the locked
