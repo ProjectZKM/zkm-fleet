@@ -950,6 +950,22 @@ def test_native_capability_requires_matching_configuration_and_allocation_protoc
     assert shim.capabilities(config)==[]
 
 
+def test_a_node_offers_policy_bound_access_only_with_openshell_configured(tmp_path, monkeypatch):
+    data = native_config(tmp_path)
+    native = reconcile.load_apps(data).cluster
+    digest = shim.hashlib.sha256(shim.json.dumps(shim.daemon_options(native)["openshell"], sort_keys=True,
+        separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    value = {"protocol": 1, "drivers": ["docker", "openshell"], "openshell_config_sha256": digest,
+             "features": ["openshell-provisioning-v1", "openshell-access-v1"]}
+    monkeypatch.setattr(shim, "daemon_call", lambda *a, **k: value)
+    assert "shim-openshell-access-v1" in shim.capabilities(native)
+    # The same shim on a node without OpenShell: nothing would deliver the launch.
+    plain = config(tmp_path)
+    plain["shim_daemon"] = True
+    value.pop("openshell_config_sha256")
+    assert "shim-openshell-access-v1" not in shim.capabilities(reconcile.load_apps(plain).cluster)
+
+
 def test_native_selection_cannot_be_swapped_for_docker_in_admitted_command(tmp_path,monkeypatch):
     import yaml
     data=native_config(tmp_path)
