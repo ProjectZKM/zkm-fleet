@@ -1141,6 +1141,11 @@ OPENSHELL_TEST_WORKLOAD_IMAGE=sha256:... \
   cargo test --locked -p fleet-scheduler --lib stock_docker_startup -- --ignored --nocapture
 ```
 
+The same Docker launch also runs with the gateway the scheduler embeds:
+`docker_supervisors_reach_the_embedded_gateway_through_envoy` sets the driver's
+`grpc_endpoint` to the packaged Envoy, so the real supervisors join only through it.
+It needs the same variables except `OPENSHELL_GATEWAY_BINARY`.
+
 The test checks proof-before-create, joined gateway readiness, configuration
 activation, hard CPU/memory limits, network isolation, stale-owner rejection and
 offline shim cleanup. It also runs a real local Data Router and outgoing connector
