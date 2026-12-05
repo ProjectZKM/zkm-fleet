@@ -1362,26 +1362,18 @@ mod tests {
     }
 
     #[test]
-    fn token_grant_presence_and_private_fields_survive_codegen() {
-        let mut token = Token {
+    fn token_private_fields_survive_codegen() {
+        let token = Token {
             id: "id".into(),
             address: "private signer".into(),
             token_hash: Some("private hash".into()),
             ..Default::default()
         };
-        for apps in [
-            None,
-            Some(StringList::default()),
-            Some(vec!["training".into()].into()),
-        ] {
-            token.apps = apps;
-            let decoded = Token::decode(token.encode_to_vec().as_slice()).unwrap();
-            assert_eq!(decoded.apps, token.apps);
-            let public = serde_json::to_value(&decoded).unwrap();
-            assert!(public.get("address").is_none());
-            assert!(public.get("token_hash").is_none());
-            assert_eq!(public["apps"], serde_json::to_value(&token.apps).unwrap());
-        }
+        let decoded = Token::decode(token.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, token);
+        let public = serde_json::to_value(&decoded).unwrap();
+        assert!(public.get("address").is_none());
+        assert!(public.get("token_hash").is_none());
     }
 
     #[test]

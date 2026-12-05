@@ -312,7 +312,7 @@ impl WorkloadController {
         };
         let mut out = Vec::new();
         for (app, anchored) in self.fleet.apps().await? {
-            if namespace.as_ref().is_some_and(|n| n != &app.namespace) || Self::require_grant(c, &app.name).is_err() {
+            if namespace.as_ref().is_some_and(|n| n != &app.namespace) {
                 continue;
             }
             out.push(self.proof_app_value(&app, anchored.as_deref(), tag).await?);

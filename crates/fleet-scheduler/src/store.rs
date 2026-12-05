@@ -332,7 +332,7 @@ pub const SYSTEM_NAMESPACE: &str = "00000000000000000000000000000000";
 /// The schema this scheduler writes; `fleet_schema` records what a database has.
 // Schema 20 fences rollback to schedulers that cannot read scoped revocations.
 // Previous migrations normalize the JSONB records used by router CAS updates.
-const SCHEMA_VERSION: i32 = 20;
+const SCHEMA_VERSION: i32 = 21;
 const ROUTERS: &str = "CREATE TABLE fleet_routers (id TEXT PRIMARY KEY, state JSONB NOT NULL);";
 const MIGRATE_18: &str = r#"UPDATE fleet_routers SET state =
     '{"authorization":null,"delivered_authorization_revision":null,"applied_authorization_revision":null,"capabilities":[]}'::jsonb || state;"#;
@@ -429,16 +429,14 @@ CREATE TABLE fleet_tokens (
     revoked_ms BIGINT,
     namespace  TEXT REFERENCES fleet_namespaces(id),
     tag        TEXT CONSTRAINT fleet_tokens_tag_scope CHECK(tag IS NULL OR (namespace IS NOT NULL AND tag ~ '{TAG_PATTERN}')),
-    apps       TEXT[],
     token_hash TEXT UNIQUE,
     permissions TEXT[] NOT NULL DEFAULT '{{read,submit}}'
         {PERMISSIONS},
     {ADMIN_UNSCOPED}
 );
-COMMENT ON TABLE fleet_tokens IS 'API tokens: an administrator''s, or one scoped to a namespace with an optional tag and app grants; the address binds the token to the SDK proof signer.';
+{TOKENS_COMMENT}
 COMMENT ON COLUMN fleet_tokens.id IS 'Opaque token resource identifier; unrelated to proof signing identity.';
 COMMENT ON COLUMN fleet_tokens.address IS 'Internal SDK proof signer binding; not exposed by token APIs.';
-COMMENT ON COLUMN fleet_tokens.apps IS 'The app and batch names it may use; NULL for all of its namespace''s.';
 COMMENT ON COLUMN fleet_tokens.permissions IS '{PERMISSIONS_COMMENT}';
 "#
     )
@@ -447,6 +445,11 @@ COMMENT ON COLUMN fleet_tokens.permissions IS '{PERMISSIONS_COMMENT}';
 /// The tokens' permissions, and that an administrator's token alone has no namespace.
 const PERMISSIONS: &str = "CONSTRAINT fleet_tokens_permissions_known CHECK (permissions <@ ARRAY['read','submit','manage','router_sync','router_delegate','admin']::text[])";
 const ADMIN_UNSCOPED: &str = "CONSTRAINT fleet_tokens_admin_unscoped CHECK (('admin' = ANY(permissions)) = (namespace IS NULL))";
+const TOKENS_COMMENT: &str = "COMMENT ON TABLE fleet_tokens IS 'API tokens: an administrator''s, or one scoped to a namespace with an optional tag; the address binds the token to the SDK proof signer.';";
+/// 20 -> 21: a token is scoped to its namespace and tag, with no app grants.
+fn migrate_20() -> String {
+    format!("ALTER TABLE fleet_tokens DROP COLUMN IF EXISTS apps;\n{TOKENS_COMMENT}")
+}
 const PERMISSIONS_COMMENT: &str = "What the token may do: some of read, submit, manage within its scope; or admin, alone and with no namespace.";
 
 /// The proof apps: a namespace's named programs and how their jobs are placed. A job
@@ -556,7 +559,7 @@ impl PgStore {
             (Some(SCHEMA_VERSION), true) => Ok(()),
             // Every migration from the database's schema on, in one transaction.
             (Some(from @ 14..), true) if from < SCHEMA_VERSION => {
-                let steps = [(14, MIGRATE_14.to_string()), (15, migrate_15()), (16, format!("{ROUTERS} ALTER TABLE fleet_tokens DROP CONSTRAINT fleet_tokens_permissions_known, ADD {PERMISSIONS};")), (17, format!("ALTER TABLE fleet_tokens DROP CONSTRAINT fleet_tokens_permissions_known, ADD {PERMISSIONS};")), (18, MIGRATE_18.to_string())];
+                let steps = [(14, MIGRATE_14.to_string()), (15, migrate_15()), (16, format!("{ROUTERS} ALTER TABLE fleet_tokens DROP CONSTRAINT fleet_tokens_permissions_known, ADD {PERMISSIONS};")), (17, format!("ALTER TABLE fleet_tokens DROP CONSTRAINT fleet_tokens_permissions_known, ADD {PERMISSIONS};")), (18, MIGRATE_18.to_string()), (20, migrate_20())];
                 let sql: String = steps.into_iter().filter(|(v, _)| *v >= from).map(|(_, sql)| sql + "\n").collect();
                 sqlx::raw_sql(&format!("BEGIN;\n{sql}{stamp}\nCOMMIT;")).execute(pool).await?;
                 tracing::info!(from, schema = SCHEMA_VERSION, "database migrated");
@@ -804,12 +807,11 @@ impl Store for PgStore {
     }
 
     async fn add_token(&self, c: &Token) -> anyhow::Result<()> {
-        sqlx::query("INSERT INTO fleet_tokens (id, address, label, created_ms, apps, token_hash, namespace, tag, permissions) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)")
+        sqlx::query("INSERT INTO fleet_tokens (id, address, label, created_ms, token_hash, namespace, tag, permissions) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
             .bind(&c.id)
             .bind(&c.address)
             .bind(&c.label)
             .bind(c.created_ms as i64)
-            .bind(c.apps.as_ref().map(|apps| &apps.values))
             .bind(&c.token_hash)
             .bind(&c.namespace)
             .bind(&c.tag)
@@ -924,7 +926,6 @@ impl Store for PgStore {
                     label: r.try_get("label")?,
                     created_ms: r.try_get::<i64, _>("created_ms")? as u64,
                     revoked_ms: r.try_get::<Option<i64>, _>("revoked_ms")?.map(|v| v as u64),
-                    apps: r.try_get::<Option<Vec<String>>, _>("apps")?.map(Into::into),
                     token_hash: r.try_get("token_hash")?,
                     namespace: r.try_get("namespace")?,
                     tag: r.try_get("tag")?,

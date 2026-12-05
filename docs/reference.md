@@ -118,7 +118,7 @@ Proof jobs, namespaces, tokens and quota reservations are in Postgres. Batch, ap
 deployment and command records are durable files in the control host's `data_dir`;
 back that up with Postgres. The scheduler holds a Postgres advisory lock while it
 runs, so only one process dispatches from a database. A new database is created at
-schema 20, and the scheduler checks the version at startup;
+schema 21, and the scheduler checks the version at startup;
 [maintenance](maintenance.md#database-schema-14-or-15-to-16) covers older ones.
 
 Through a scheduler restart or a lost connection, nodes keep running locally,
@@ -1270,9 +1270,8 @@ takes it from its GPU response, leaving out preparation, queueing and reporting.
 A proof job comes from a namespace token (`Authorization: Bearer`) with `submit`, and
 is signed by that token's key: the signature must recover to the token's address. The
 scheduler finds the job's app by namespace and ELF ID. `GetStatus` needs a token of
-that namespace with `read` or `submit`, and checks the app grant before it waits or
-shows anything; the SDK can still poll a refusal of its own signer, including one for
-an app it wasn't granted.
+that namespace with `read` or `submit` before it waits or shows anything; the SDK can
+still poll a refusal of its own signer.
 
 The SDK keeps its own proof ID. The scheduler maps `(namespace_id, tag,
 client_proof_id)` to a unique internal ID, a SHA-256 of the three for new jobs, which
@@ -1321,12 +1320,11 @@ except a proof record's, which is `""`. There is no group resource.
 **Tokens.** A namespace token has an optional tag and some of the permissions `read`,
 `submit` and `manage` (default `read` and `submit`). An infrastructure token may
 instead hold the exclusive `router_sync` permission: an API token with a namespace,
-no tag or app grants, and access only to its explicitly enrolled router stream.
-An ordinary app token without `manage` also
-needs `--app` grants, by app or batch name. Grants are explicit, and one from another
-namespace authorizes nothing. An administrator's token has only `admin`, no namespace,
+no tag, and access only to its explicitly enrolled router stream. A token covers
+every app and batch of its namespace (and tag), and nothing in another namespace.
+An administrator's token has only `admin`, no namespace,
 and may do everything. A token's namespace and tag never change: refreshing copies
-them, with its permissions, grants and label, to a new key, which keeps access to
+them, with its permissions and label, to a new key, which keeps access to
 earlier work. Requests take their namespace and tag from the token: a selector must
 match them, and a submission body can't set them. An administrator's request names
 its namespace when it creates an app or batch. Administrators select with `--namespace NAME --tag TAG`
@@ -1343,7 +1341,7 @@ accepted work: an administrator stops jobs explicitly.
 |---|---|
 | Read the own namespace, apps, batches, jobs, logs and scaling status | `read`, within the token's scope |
 | Submit proofs and batch jobs; cancel batch jobs | `submit`, within the token's scope |
-| Create, remove, enable, disable, restart, prioritize, scale or update apps and batches; set a native app's policy, run a command in it and approve one | `manage`, with any app grants. Removing, enabling, disabling, restarting or prioritizing a proof app also needs the tag it was created for and the tag of every node entry running it; scaling and updating it need the tag of the entry they change. |
+| Create, remove, enable, disable, restart, prioritize, scale or update apps and batches; set a native app's policy, run a command in it and approve one | `manage`. Removing, enabling, disabling, restarting or prioritizing a proof app also needs the tag it was created for and the tag of every node entry running it; scaling and updating it need the tag of the entry they change. |
 | Batch `allow` and `user`; app `user`, `volumes` and `proof_storage_root`; changing an app's image, environment, command, user, workdir or volumes | `admin` |
 | Preempt batch jobs | `admin` |
 | Namespaces, tokens, quotas, suspension, allocations, the preemption plan, nodes and status | `admin` |
@@ -1360,8 +1358,8 @@ fleetctl namespace list
 fleetctl namespace get alice
 # Give alice.env, alice.token and alice.ca.pem (if written) to the owner securely.
 
-# A token for another tag, limited to one batch:
-fleetctl token issue --namespace alice --tag team=research --app training \
+# A read-only token for another tag:
+fleetctl token issue --namespace alice --tag team=research --permission read \
   --endpoint http://127.0.0.1:51012 --out research.env
 
 # Move a user to a new key, then revoke the old one once they have switched:
@@ -1594,6 +1592,10 @@ and allocations are retained. Schedulers supporting only schema 19 or earlier
 reject this database at startup, including rollback builds that cannot interpret
 scoped revocations. Keep a schema-20-compatible build for rollback.
 
+Schema 21 scopes a token to its namespace and tag: tokens carry no app grants, and
+every existing token covers its whole namespace. Schedulers supporting only schema 20
+or earlier reject this database at startup.
+
 A backend's namespace-wide `read,router_delegate` credential may request an
 opaque connection binding at `POST /routers/ID/authorize` after it authenticates
 the user and checks business ownership. Film's model API keys and permissions,
@@ -1756,7 +1758,7 @@ Give external MCP users these connection details:
 An administrator issues each user a namespace- and tag-scoped token and delivers it
 securely; MCP takes no administrator token. Initialization and `tools/list` need no
 token, so clients can discover the tools and their schemas first. `tools/call` needs a
-current user token, and the scheduler applies its namespace, tag and grants. A client
+current user token, and the scheduler applies its namespace and tag. A client
 must support remote Streamable HTTP and a configurable Bearer header; one that runs
 only local `stdio` servers can't connect.
 
@@ -1943,7 +1945,7 @@ This application admission setting does not enable PolicyEngine or TEE proofs.
 
 Schema 18 adds the `router_delegate` permission; existing jobs and allocations are
 not migrated or restarted. An administrator may issue a namespace-wide backend
-token with `read,router_delegate`, no tag/app restrictions or other permissions.
+token with `read,router_delegate`, no tag or other permissions.
 Only this explicit delegation permission can call `POST /routers/:id/authorize`
 and revoke subjects in its own namespace. Administrators may revoke subjects but
 cannot use `/authorize` to assert business identities. Only the reserved `control`

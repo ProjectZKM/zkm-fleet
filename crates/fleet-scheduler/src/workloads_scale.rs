@@ -922,7 +922,6 @@ impl WorkloadController {
         let name = request.name.clone();
         let spec = request.spec.as_object().cloned().unwrap_or_default();
         let (namespace, tag) = self.scope(c, q, request.namespace.as_deref())?;
-        WorkloadController::require_grant(c, &name)?;
         WorkloadController::require_admin_settings(c, &spec, &Self::ADMIN_CREATE_SETTINGS)?;
         let _ops = self.ops.lock().await;
         self.ensure_name_free(&name)?;

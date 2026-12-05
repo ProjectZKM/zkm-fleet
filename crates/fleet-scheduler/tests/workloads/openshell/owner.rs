@@ -132,14 +132,14 @@ decision := {"decision":"allow","reason_codes":[]} if {
     let c = Arc::new(c);
     *stock.controller.lock().unwrap() = Some(c.clone());
 
-    let owner = user_token(&c, &ns, 7, "scope=default", None, true).await;
+    let owner = user_token(&c, &ns, 7, "scope=default", true).await;
     let path = format!("/apps/model/policy?namespace={ns}");
     let body = json!({"policy": policy, "context": {"tenant": ns}, "principal": "alice", "cost": 1,
         "native_policy_base64": STANDARD.encode(native.encode_to_vec())});
     assert_eq!(call(&c, &path, &owner, "GET", Value::Null).await.status(), 404);
     // Only the app's owner sets it: not a node's credential, nor another tag's token, which sees no such app.
     assert_eq!(call(&c, &path, "cluster", "PUT", body.clone()).await.status(), 401);
-    let other = user_token(&c, &ns, 8, "scope=other", None, true).await;
+    let other = user_token(&c, &ns, 8, "scope=other", true).await;
     assert_eq!(call(&c, &path, &other, "PUT", body.clone()).await.status(), 404);
     for (key, wrong) in [("cost", json!(0)), ("principal", json!("")), ("context", json!([])),
         ("native_policy_base64", json!("not base64")), ("state_root", json!("short"))] {
@@ -310,7 +310,7 @@ async fn an_owner_creates_a_native_app_with_its_policy_in_one_request() {
     let ns = request.execution.namespace.clone();
     let native = SandboxPolicy::default();
     let hash = trusted_shim::openshell_gateway::deterministic_policy_hash(&native);
-    let owner = user_token(&c, &ns, 7, "scope=default", None, true).await;
+    let owner = user_token(&c, &ns, 7, "scope=default", true).await;
     let app = |name: &str| json!({"name": name, "spec": {"image": "runner:1", "command": ["/bin/true"], "cpus": 1, "gpus": 0, "memory_gb": 0.125},
         "policy": {"policy": policy, "context": {}, "principal": "alice", "cost": 1,
             "native_policy_base64": STANDARD.encode(native.encode_to_vec())}});

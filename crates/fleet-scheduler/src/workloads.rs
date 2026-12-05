@@ -685,16 +685,6 @@ impl WorkloadController {
         }
         Ok((n.id, tag))
     }
-    fn require_grant(c: Option<&Token>, name: &str) -> anyhow::Result<()> {
-        if c.is_some_and(|c| {
-            c.apps
-                .as_ref()
-                .is_some_and(|a| !a.iter().any(|a| a == name))
-        }) {
-            return Err(fail(403, "app is not granted"));
-        }
-        Ok(())
-    }
     fn require_admin_settings(c: Option<&Token>, settings: &serde_json::Map<String, Value>, keys: &[&str]) -> anyhow::Result<()> {
         if c.is_some() {
             if let Some(key) = keys.iter().find(|key| settings.contains_key(**key)) {
@@ -835,7 +825,6 @@ impl WorkloadController {
         let _ops = self.ops.lock().await;
         check_submission(&request)?;
         let name = batch.to_string();
-        Self::require_grant(c, &name)?;
         let app = self
             .inner
             .lock()
@@ -2263,7 +2252,6 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
             .cloned().ok_or_else(|| fail(404, "unknown app"))?;
         if !app.persistent { return Err(fail(400, "batch job resources are selected with batch submit --gpus and --cpus",
             )); }
-        WorkloadController::require_grant(c, &app.name)?;
         if action == "exec" {
             return app_exec(&s, c, &q, &namespace, &app.name, &method, request).await;
         }
@@ -2288,7 +2276,6 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
                         // A proof app is listed with its proof record.
                         && !s.fleet.app_known(&a.namespace, &a.name)
                         && s.app_visible(a, c, &q)
-                        && WorkloadController::require_grant(c, &a.name).is_ok()
                 })
                 .cloned()
                 .collect::<Vec<_>>()
@@ -2329,7 +2316,6 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
         if !body["image"].is_string() {
             return Err(fail(400, "image is required"));
         }
-        WorkloadController::require_grant(c, &name)?;
         let defaults = batch_defaults();
         if body.as_object().is_none_or(|o| {
             o.keys().any(|k| !BATCH_IDENTITY.contains(&k.as_str()) && !defaults.iter().any(|(key, _)| key == k))
@@ -2380,7 +2366,6 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
             .filter(|a| (!a.removed || readable_deleted) && a.persistent != batch)
             .cloned()
             .ok_or_else(|| fail(404, if batch { "unknown batch" } else { "unknown app" }))?;
-        WorkloadController::require_grant(c, name)?;
         if !s.app_visible(&app, c, &q) {
             return Err(fail(404, if batch { "unknown batch" } else { "unknown app" }));
         }
@@ -2482,7 +2467,6 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
     }
     if batch_jobs {
         let batch = parts[1];
-        WorkloadController::require_grant(c, batch)?;
         if method == Method::GET && parts.len() == 3 {
             let limit = q
                 .get("limit")
@@ -2669,7 +2653,6 @@ impl WorkloadController {
     async fn proof_app_request(&self, c: Option<&Token>, q: &BTreeMap<String, String>, app: crate::store::App,
         method: &Method, rest: &[&str], request: Request,
     ) -> anyhow::Result<Response> {
-        WorkloadController::require_grant(c, &app.name)?;
         let tag = c.map(|c| c.tag.clone().unwrap_or_default()).or_else(|| q.get("tag").cloned());
         if c.is_some_and(|c| app.namespace != c.namespace.clone().unwrap_or_default()) {
             return Err(fail(404, "unknown app"));
