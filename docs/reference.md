@@ -8,7 +8,7 @@ What Fleet runs and how, who may do what, its APIs and where it keeps data.
 
 Each execution machine runs `fleet-node` and its bridge. The agent
 sends authenticated HTTPS gRPC heartbeats to the control plane: replies carry typed
-launch, stop, app and member commands, and later heartbeats acknowledge them and report
+launch, stop, app and pod commands, and later heartbeats acknowledge them and report
 capacity and job state. Nothing connects in to a node: there is no streaming RPC,
 inbound node API, cross-machine runtime or SSH channel. Adding a machine needs only the
 control-plane URL and the cluster token.
@@ -17,14 +17,14 @@ The Rust scheduler decides admission, quotas, priority, dependencies and preempt
 and drains apps before it sends node commands. A small Python adapter on each node, the
 bridge, carries out what Rust authorizes: it claims each workload's CPUs, GPUs, memory
 and disk in the node's ledger, starts its container through the shim, keeps replicas and
-members running, runs batch jobs' attempts and retries, and confirms cleanup. It holds the cluster token for proof heartbeats and has no administrator
+pods running, runs batch jobs' attempts and retries, and confirms cleanup. It holds the cluster token for proof heartbeats and has no administrator
 client, submission CLI, policy editor or HTTP listener.
 
 | Component | Does | Depends on |
 |---|---|---|
 | `fleet-scheduler` | Admission, namespace policy, quotas, placement, durable control records and optional proof-backed policy ledger | Postgres; policy SQLite and Ziren verifier; no prover SDK |
 | `fleet-node` | Outbound heartbeats, command delivery and log sync | The local Python adapter; no database, signer recovery or prover SDK |
-| `bridge/fleet_bridge` | The node's resource ledger, supervision of replicas and members, job runners, containers and confirmed cleanup | PyYAML |
+| `bridge/fleet_bridge` | The node's resource ledger, supervision of replicas and pods, job runners, containers and confirmed cleanup | PyYAML |
 | `fleet-proof-app` | Optional SDK endpoint beside app-owned storage | Fleet HTTPS API; no database or prover SDK |
 | `fleet-ziren-node` | Optional SDK-driven proving and retained-artifact fetching | Ziren runtime, installed only where used |
 | App worker | The app's own preparation, proving calls, outputs, checkpoints and reporting | Whatever its owner packages |
@@ -49,7 +49,7 @@ without needing a Kubernetes runtime:
   node reports.
 - `Scheduler`: places proofs on registered provers.
 - `NodeExecutor`: applies authorized commands on its node, holding each workload's
-  claim in the node's `Ledger` and its replicas and members in a `Supervisor`.
+  claim in the node's `Ledger` and its replicas and pods in a `Supervisor`.
 - `ProofFetcher`: coordinates bounded proof downloads from storage nodes.
 - `FleetClient` / `FleetctlClient`: the HTTP client, and MCP's client that runs
   `fleetctl`.
@@ -76,13 +76,13 @@ Beside its GPUs and CPUs (`total_gpus`, `free_gpus`, `total_cpus`, `free_cpus`),
 may report its memory and disk budget in bytes: `total_memory_bytes` and
 `free_memory_bytes` (17, 18), `total_disk_bytes` and `free_disk_bytes` (19, 20). Free is
 the total less every claim of the work it holds. A report without them leaves the node
-unchecked for memory and disk, and runs no [members](#members). `members` (21) carries
-`MemberReport` rows: a member's `app` (its entry), `key`, `state` (`stopped`,
+unchecked for memory and disk, and runs no [pods](#pods). `pods` (21) carries
+`PodReport` rows: a pod's `app` (its entry), `key`, `state` (`stopped`,
 `starting`, `running`, `stopping`, `failed` or `deleted`), `revision`, `generation`,
 `error`, its container's last `exit` (`code`, `oom_killed`, `finished_at`), the names of
 its current start's `env_once` keys and `updated_at`, when the node last changed it. A
 report carries the rows changed in the last minute; the first report of a session and
-one in ten after it set `members_full` (22) and list every member the node holds.
+one in ten after it set `pods_full` (22) and list every pod the node holds.
 
 ### Node commands
 
@@ -103,13 +103,13 @@ on each node is an `AppDeployment` keyed `{node}-{entry name}`, holding the
 reservation `deployment:{key}`. `fleetctl app logs` asks for an entry's log with a
 `LogRequest` naming that `entry`.
 
-`NODE_OPERATION_SET_MEMBER` (8) puts one member in its desired state, with
-`{"member": {"app": entry name, "key"}, "revision", "template", "env", "labels",
+`NODE_OPERATION_SET_POD` (8) puts one pod in its desired state, with
+`{"pod": {"app": entry name, "key"}, "revision", "template", "env", "labels",
 "shape", "desired", "env_once"}`: `running` (a new generation, unless it
 already runs that revision, environment and shape), `stopped` (its container goes, its
 disk stays) or `deleted` (its disk too). A stop may come with a null `template` and
-`shape` when the member's revision is no longer kept. `env_once` comes only with `running`, for that
-start alone. The result is `{"member", "state", "generation"}`, or `{"member",
+`shape` when the pod's revision is no longer kept. `env_once` comes only with `running`, for that
+start alone. The result is `{"pod", "state", "generation"}`, or `{"pod",
 "deleted": true}`.
 
 ### Durability
@@ -158,7 +158,7 @@ the app's `apps.yaml` entry; unknown or mistyped settings are refused.
 | `command`, `port_base` (required; replica i serves on `port_base` + i), `health_path`, `workdir`, `user` | A `kind: app` container |
 | `proof_storage_root`, `backend`, `rust_log` | A prover |
 | `cpu_limit`, `memory_limit_gb` | An app on driver `docker`, `tee` or `tee-simulation` |
-| `members` | A [member-mode app](#members) |
+| `pods` | Makes it [an app with pods](#pods) |
 
 **Reservations and hard limits.** `gpus`, `cpus` and `memory_gb` are what the node
 reserves for each replica: the scheduler places and admits an app by them, and on
@@ -331,7 +331,7 @@ default set), no new privileges, at most `pids` processes (default 16384), and w
 (MiB by container path, counted against its memory limit). `network: isolated` puts
 its containers on the shim's isolated bridge, where they can't reach each other; its
 ports are still published on node loopback. Both need a node that reports
-`shim-isolation-v1`. A replica or member started on such a node keeps its Docker log
+`shim-isolation-v1`. A replica or pod started on such a node keeps its Docker log
 rotated at 16 MiB, 3 files. The node log `fleetctl app logs` reads rotates at 64 MiB
 into `<log>.1` and `<log>.2`.
 
@@ -345,20 +345,20 @@ while they differ). A proof app created before `spec` existed, and proved by pro
 its nodes configure, has only `proof`. A refused proof request stays a job record and
 creates no app.
 
-### Members
+### Pods
 
-A member-mode app runs keyed members instead of replicas: one per agent, say, each with
+An app with pods runs keyed pods instead of replicas: one per agent, say, each with
 its own environment, labels, shape and disk, started and stopped on its own.
-Its spec sets `members`, and no `replicas` (or 0) and no `gpus` (or 0):
+Its spec sets `pods`, and no `replicas` (or 0) and no `gpus` (or 0):
 
 ```json
 {"image":"REGISTRY/AGENT@sha256:DIGEST","port_base":0,"container_port":8080,"user":"1000:1000",
- "members":{"max":500,"disk_target":"/home/agent",
+ "pods":{"max":500,"disk_target":"/home/agent",
    "shapes":{"small":{"cpus":0,"cpu_limit":1,"memory_limit_gb":1,"memory_gb":0.5,"disk_gb":5}}}}
 ```
 
-- `max` (1 to 100000) is the most members the app has.
-- `disk_target` is where each member's disk is mounted; `HOME` and `TMPDIR` are set to
+- `max` (1 to 100000) is the most pods the app has.
+- `disk_target` is where each pod's disk is mounted; `HOME` and `TMPDIR` are set to
   it unless the app's `env` sets them.
 - Each shape sets `memory_limit_gb` and `disk_gb` (more than 0, at most 16384), and may set
   `cpus` (default 0), `cpu_limit` (required with `cpus: 0`, at least `cpus`) and
@@ -367,57 +367,57 @@ Its spec sets `members`, and no `replicas` (or 0) and no `gpus` (or 0):
   5 GiB disk about 655000 files. Shape names are lowercase letters, digits and `-`.
 - It runs on shim Docker as `kind: app`, without extensions or a native policy, on
   `port_base: 0` with a `container_port`, as a numeric `user` (`uid:gid`) that owns its
-  members' disks. `user` is an administrator's setting, so an administrator creates it.
+  pods' disks. `user` is an administrator's setting, so an administrator creates it.
 
 The scheduler never starts replicas of it. `fleetctl app enable` and `disable` enable
-and disable it as a whole on each of its members' nodes: disabling stops every member,
+and disable it as a whole on each of its pods' nodes: disabling stops every pod,
 and enabling starts again those that are to run. `app scale` is refused. `app update`
-changes its template only: a new revision, which a member runs from its next start with
+changes its template only: a new revision, which a pod runs from its next start with
 `--latest`; nothing that runs changes. A revision is the SHA-256 of its template's
 canonical JSON (the app's entry without `disabled`, `priority`, `replicas` and `machine`,
 keys sorted, no spaces, non-ASCII as it is). The scheduler keeps an app's two newest
-revisions, by when a member last moved to each, whichever members run older ones. A
-member on a revision no longer kept runs on and can be stopped or deleted; its next
+revisions, by when a pod last moved to each, whichever pods run older ones. A
+pod on a revision no longer kept runs on and can be stopped or deleted; its next
 start moves it to the app's latest revision, and while it runs its settings can't
-change (409). An app with members is deleted once they are, and its revisions with it.
+change (409). An app with pods is deleted once they are, and its revisions with it.
 
 | Command | Route | Effect |
 |---|---|---|
-| `fleetctl member put APP KEY --shape S [--env K=V] [--label K=V]` | `PUT /apps/APP/members/KEY` with `{shape, env, labels}` | Creates a member, stopped (201), or changes its settings (200), which a running member takes at once: a new environment or shape starts a new generation. A change keeps what it does not give |
-| `fleetctl member start APP KEY [--env-once K=V] [--latest]` | `POST /apps/APP/members/KEY/start` with `{env_once, revision: "latest"}` | Starts it, or starts it anew. 409 while the app is disabled; 503 with the reason when its node has no room |
-| `fleetctl member stop APP KEY` | `POST /apps/APP/members/KEY/stop` | Stops its container; its disk and record stay |
-| `fleetctl member delete APP KEY` | `DELETE /apps/APP/members/KEY` | Deletes it with its disk; 409 while it runs |
-| `fleetctl member get APP KEY` | `GET /apps/APP/members/KEY` | Its record |
-| `fleetctl member list APP [--label K=V]` | `GET /apps/APP/members[?label=K=V]` | The app's members, or those with that label |
+| `fleetctl pod put APP KEY --shape S [--env K=V] [--label K=V]` | `PUT /apps/APP/pods/KEY` with `{shape, env, labels}` | Creates a pod, stopped (201), or changes its settings (200), which a running pod takes at once: a new environment or shape starts a new generation. A change keeps what it does not give |
+| `fleetctl pod start APP KEY [--env-once K=V] [--latest]` | `POST /apps/APP/pods/KEY/start` with `{env_once, revision: "latest"}` | Starts it, or starts it anew. 409 while the app is disabled; 503 with the reason when its node has no room |
+| `fleetctl pod stop APP KEY` | `POST /apps/APP/pods/KEY/stop` | Stops its container; its disk and record stay |
+| `fleetctl pod delete APP KEY` | `DELETE /apps/APP/pods/KEY` | Deletes it with its disk; 409 while it runs |
+| `fleetctl pod get APP KEY` | `GET /apps/APP/pods/KEY` | Its record |
+| `fleetctl pod list APP [--label K=V]` | `GET /apps/APP/pods[?label=K=V]` | The app's pods, or those with that label |
 
 A key is lowercase letters, digits and `-`, at most 63, starting with a letter or digit;
-it is the member's execution's `allocation_id`, under the app's workload. A member's
+it is the pod's execution's `allocation_id`, under the app's workload. A pod's
 record has `app`, `key`, `namespace`, `tag`, `node`, `shape`, the names of its `env`, `labels`, `revision`, `latest` (whether that is the app's current
 one), `desired` (`running`, `stopped` or `deleted`), `state` (`pending` until its node
 holds it, then as its node reports it), `generation`, `error`, `exit`,
 `env_once_keys` and `created_at`. `env_once` is sent to its node with that one start
 and kept nowhere else; the node keeps only its names. A node's full listing without a
-member it held marks the member `failed`; starting it creates it anew.
+pod it held marks the pod `failed`; starting it creates it anew.
 
-**Placement and room.** A new member goes, for good, to the live, ready node that
-reports `shim-members-v1` and the app's runtime, is not draining, has room for its disk,
-and has room for the most members of its shape running. Its node creates the app's
-entry the first time. A member's disk claims `disk_image_bytes(disk_gb, bytes_per_inode)`
+**Placement and room.** A new pod goes, for good, to the live, ready node that
+reports `shim-pods-v1` and the app's runtime, is not draining, has room for its disk,
+and has room for the most pods of its shape running. Its node creates the app's
+entry the first time. A pod's disk claims `disk_image_bytes(disk_gb, bytes_per_inode)`
 of its node's disk budget, `ceil(disk_gb × 2³⁰ × (1 + 256 / bytes_per_inode + 0.0175) / 2²⁰)`
 MiB plus 64 MiB (the 256-byte file slots and the journal), from its creation to
 its deletion; while it runs it also claims its shape's `cpus` and `memory_limit_gb` (its
 `memory_gb` on a node with `memory_overcommit: true`). A start needs that room free on its
 node.
 
-**On the node.** Each start binds a new generation of the member's allocation and runs
+**On the node.** Each start binds a new generation of the pod's allocation and runs
 its container on the shim's isolated network, with its disk mounted at `disk_target`:
 an ext4 image file of a hard size, so its writes stop there. Unless the app's entry sets
-`isolation`, a member runs with a read-only root, a 64 MiB `/tmp`, every capability
+`isolation`, a pod runs with a read-only root, a 64 MiB `/tmp`, every capability
 dropped, no new privileges and at most 16384 processes. A stop removes the generation's
-container and keeps the disk; a delete removes the disk too. A member's container
-starts again when it exits, as a replica's does. Members count toward the app's `max` from their
-creation, and a running member holds its shape's `cpus` of its namespace and tag quota
-(`member:APP.KEY`) from its start until it stops or its start fails.
+container and keeps the disk; a delete removes the disk too. A pod's container
+starts again when it exits, as a replica's does. Pods count toward the app's `max` from their
+creation, and a running pod holds its shape's `cpus` of its namespace and tag quota
+(`pod:APP.KEY`) from its start until it stops or its start fails.
 
 ### Batches
 
@@ -1371,7 +1371,7 @@ quota.
 
 **Apps.** A replica reserves its configured units against its namespace and tag for
 as long as it's enabled; disabling or removing it releases them once it stops. A
-[member](#members) reserves its shape's CPUs from its start until it stops. Shared
+[pod](#pods) reserves its shape's CPUs from its start until it stops. Shared
 infrastructure in the `system` namespace is counted there.
 
 Reservations are in Postgres and survive restarts; refreshing tokens doesn't touch
@@ -1391,7 +1391,7 @@ listener behind the HTTPS gateway. Administrators select a namespace with
 |---|---|
 | Apps | `GET` / `POST /apps`, `GET` / `DELETE /apps/NAME`, `PUT /apps/NAME/priority` with `{"priority":N}`, `PUT` / `DELETE /apps/NAME/disabled`, `PUT /apps/NAME/settings`, `GET /apps/NAME/logs`, `POST /apps/NAME/restart`, `GET` / `PUT` / `DELETE /apps/NAME/policy`, `POST /apps/NAME/exec`, `GET /apps/NAME/approvals` and `POST /apps/NAME/approvals/ID` (a native OpenShell app's policy, a command in one of its replicas, and the approvals its policy asks for) |
 | Scaling | `PUT` / `GET /apps/NAME/scale` (the app's replicas over all its nodes; `GET ...?node=NODE` shows one node's part) |
-| Members | `GET /apps/NAME/members[?label=K=V]`, `GET` / `PUT` / `DELETE /apps/NAME/members/KEY`, `POST /apps/NAME/members/KEY/start`, `POST /apps/NAME/members/KEY/stop` ([members](#members)) |
+| Pods | `GET /apps/NAME/pods[?label=K=V]`, `GET` / `PUT` / `DELETE /apps/NAME/pods/KEY`, `POST /apps/NAME/pods/KEY/start`, `POST /apps/NAME/pods/KEY/stop` ([pods](#pods)) |
 | Proof app jobs | `GET /apps/NAME/jobs?limit=N&active=true`, `POST /apps/NAME/jobs` (app-storage references), `GET /apps/NAME/jobs/ID`, `GET /apps/NAME/jobs/ID/output/proof.json` and `.../output/public_values.bin` |
 | Batches | `GET` / `POST /batches`, `GET` / `DELETE /batches/NAME`, `PUT /batches/NAME/priority`, `PUT /batches/NAME/settings`, `PUT` / `DELETE /batches/NAME/disabled` |
 | Batch jobs | `GET` / `POST /batches/NAME/jobs`, `GET /batches/NAME/jobs/ID`, `POST /batches/NAME/jobs/ID/cancel`, `POST /batches/NAME/jobs/ID/preempt`, `GET /batches/NAME/jobs/ID/logs` |

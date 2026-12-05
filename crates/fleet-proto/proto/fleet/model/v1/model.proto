@@ -312,14 +312,14 @@ message NodeReport {
   optional uint64 free_memory_bytes = 18;
   optional uint64 total_disk_bytes = 19;
   optional uint64 free_disk_bytes = 20;
-  // The members that changed lately, or every member the node holds when `members_full`
+  // The pods that changed lately, or every pod the node holds when `pods_full`
   // (a session's first report, and one in ten after it).
-  repeated MemberReport members = 21;
-  optional bool members_full = 22;
+  repeated PodReport pods = 21;
+  optional bool pods_full = 22;
 }
 
-// One member of a member-mode app as its node holds it.
-message MemberReport {
+// One pod of an app with pods as its node holds it.
+message PodReport {
   // The app's entry on the node.
   required string app = 1;
   required string key = 2;
@@ -330,14 +330,14 @@ message MemberReport {
   required uint64 generation = 5;
   optional string error = 6;
   // How its container last ended.
-  optional MemberExit exit = 7;
+  optional PodExit exit = 7;
   // The names of the current launch's one-time environment.
   repeated string env_once_keys = 8;
   // Unix seconds of its last change on the node.
   required double updated_at = 9;
 }
 
-message MemberExit {
+message PodExit {
   optional int64 code = 1;
   required bool oom_killed = 2;
   optional string finished_at = 3;

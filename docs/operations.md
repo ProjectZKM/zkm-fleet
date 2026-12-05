@@ -105,7 +105,7 @@ for its new one. Scaling never adds node capacity.
 
 A node's pool is `node_cpus` and `node_gpus` in its `apps.yaml`; left out, the node
 counts its CPUs and GPUs. Its memory is the machine's less `reserved_memory_gb`
-(default 4), and `disk_budget_gb` (default 0) is what members' disks may take. Its
+(default 4), and `disk_budget_gb` (default 0) is what pods' disks may take. Its
 agent reads them when it starts, so follow the
 [maintenance procedure](maintenance.md#changing-a-nodes-capacity).
 

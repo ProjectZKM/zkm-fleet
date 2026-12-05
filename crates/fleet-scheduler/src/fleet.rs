@@ -70,13 +70,13 @@ pub fn valid_app_name(name: &str) -> bool {
 }
 
 /// The quota allocation `reserve_job` and `release_job` name `id`: an app deployment's
-/// (`deployment:{node}-{entry}`) and a member's (`member:{app}.{key}`) are named with their
+/// (`deployment:{node}-{entry}`) and a pod's (`pod:{app}.{key}`) are named with their
 /// kind, any other id is a batch job's.
 fn allocation_id(id: &str) -> anyhow::Result<String> {
     let valid = match id.split_once(':') {
         Some(("deployment", deployment)) => is_safe_id(deployment),
-        Some(("member", member)) => member.rsplit_once('.')
-            .is_some_and(|(app, key)| valid_app_name(app) && fleet_proto::workload::valid_member_key(key)),
+        Some(("pod", pod)) => pod.rsplit_once('.')
+            .is_some_and(|(app, key)| valid_app_name(app) && fleet_proto::workload::valid_pod_key(key)),
         Some(_) => false,
         None => is_safe_id(id),
     };

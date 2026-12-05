@@ -1,7 +1,7 @@
 [project]
 name = "fleet-bridge"
 version = "0.1.0"
-description = "Fleet's execution adapter for one machine's apps, members and batches"
+description = "Fleet's execution adapter for one machine's apps, pods and batches"
 requires-python = ">=3.10"
 dependencies = ["pyyaml>=6"]
 

@@ -26,8 +26,8 @@ import yaml
 
 from . import reconcile, jobs, shim
 from .ledger import Capacity, Claim, Ledger, Need, NoRoom
-from .members import FULL_LISTING_EVERY, Member, Members, changed, launch_spec
-from .model import (AppReplicaSpec, AppSpec, AppsConfig, Batch, JobSpec, JobState, JobStatus, MemberShape, Mount,
+from .pods import FULL_LISTING_EVERY, Pod, Pods, changed, launch_spec
+from .model import (AppReplicaSpec, AppSpec, AppsConfig, Batch, JobSpec, JobState, JobStatus, PodShape, Mount,
                     RuntimeInstance)
 
 log = logging.getLogger(__name__)
@@ -245,8 +245,8 @@ def _holds(outer: str, inner: str) -> bool:
 
 
 def app_holder(name: str) -> str:
-    """A replica's or member's run in the node ledger, by its replica name."""
-    return f"member:{name}" if "@" in name else f"app:{name}"
+    """A replica's or pod's run in the node ledger, by its replica name."""
+    return f"pod:{name}" if "@" in name else f"app:{name}"
 
 
 class NodeExecutor:
@@ -263,12 +263,12 @@ class NodeExecutor:
         cluster = self.config().cluster
         self.ledger = Ledger(self.jobs_dir / ".node" / "claims", capacity or Capacity.detect(cluster))
         self.supervisor = reconcile.Supervisor()
-        self.members = Members(self.jobs_dir / ".node" / "members")
+        self.pods = Pods(self.jobs_dir / ".node" / "pods")
         # Job directories with nothing left to report, by the modification time each had then.
         self.settled: dict[str, int] = {}
         # Set when a command finishes, so its result is reported without waiting.
         self.finished = threading.Event()
-        # Reports this session; the first, and one in FULL_LISTING_EVERY, lists every member.
+        # Reports this session; the first, and one in FULL_LISTING_EVERY, lists every pod.
         self.reports = 0
         # Replicas admitted and being started: started, though the supervisor may not hold them yet.
         self.starting: set[str] = set()
@@ -306,9 +306,9 @@ class NodeExecutor:
 
     def execute(self, command: dict[str, Any]) -> None:
         params = command["parameters"]
-        member = params.get("member") or {}
+        pod = params.get("pod") or {}
         key = (params.get("id") or (params.get("app") or params.get("entry") or params.get("batch") or {}).get("name")
-               or (f"{member.get('app')}@{member.get('key')}" if member else None) or command["id"])
+               or (f"{pod.get('app')}@{pod.get('key')}" if pod else None) or command["id"])
         result: Any = {"cleaned": False}
         error = None
         try:
@@ -330,7 +330,7 @@ class NodeExecutor:
                     # Deleting files can take long; other app changes needn't wait for it.
                     result.update(then())
                 elif operation == 8:
-                    result = self.set_member(params, command["id"])
+                    result = self.set_pod(params, command["id"])
                 else:
                     raise ValueError("unsupported node operation")
         except BaseException as e:
@@ -466,7 +466,7 @@ class NodeExecutor:
         configuration and its running replicas, and a function, run after the
         configuration lock, that stops the replicas the change leaves (all of them for a
         disable) and starts the ones admitted here, returning once they are gone and ready.
-        A member-mode app runs no replicas: a disable stops its members."""
+        An app with pods runs no replicas: a disable stops its pods."""
         app = p["app"]
         cfg = self.config()
         configured = next((a for a in cfg.apps if a.name == app["name"]), None)
@@ -479,9 +479,9 @@ class NodeExecutor:
             raise ValueError("app kind or tag differs from configured scope")
         if not p["disabled"] and app.get("runtime") != configured.runtime.dump():
             raise ValueError("runtime selection differs from the admitted command")
-        if configured.members is not None:
+        if configured.pods is not None:
             if p["disabled"]:
-                return {"cleaned": True, "disabled": True}, lambda: self._stop_members(configured.name)
+                return {"cleaned": True, "disabled": True}, lambda: self._stop_pods(configured.name)
             if configured.disabled:
                 raise ValueError(f"{configured.name} is disabled in apps.yaml")
             return {"disabled": False, "ready": True}, lambda: None
@@ -548,135 +548,135 @@ class NodeExecutor:
             self.supervisor.stop(name, cleanup=functools.partial(self._clean, name))
 
     def _clean(self, name: str) -> None:
-        """Removes a replica's or member's generation, then what it holds of the node."""
+        """Removes a replica's or pod's generation, then what it holds of the node."""
         self.runtimes.cleanup(name)
         self.ledger.release(app_holder(name))
 
-    # ── members ───────────────────────────────────────────────────────────────
+    # ── pods ───────────────────────────────────────────────────────────────
 
-    def set_member(self, p: dict[str, Any], command_id: str) -> dict[str, Any]:
-        """NODE_OPERATION_SET_MEMBER: runs, stops or deletes one member of a member-mode
-        app. A start registers the member's new generation with the supervisor, which
+    def set_pod(self, p: dict[str, Any], command_id: str) -> dict[str, Any]:
+        """NODE_OPERATION_SET_POD: runs, stops or deletes one pod of an app
+        with pods. A start registers the pod's new generation with the supervisor, which
         launches it; the reports carry how that goes."""
-        app, key, desired = p["member"]["app"], p["member"]["key"], p["desired"]
+        app, key, desired = p["pod"]["app"], p["pod"]["key"], p["desired"]
         if desired not in ("running", "stopped", "deleted"):
-            raise ValueError("a member's desired state is running, stopped or deleted")
+            raise ValueError("a pod's desired state is running, stopped or deleted")
         env_once = p.get("env_once") or {}
         if env_once and desired != "running":
             raise ValueError("env_once goes with a start only")
-        member = self.members.read(app, key)
+        pod = self.pods.read(app, key)
         if desired == "deleted":
-            if member is not None:
-                self._delete_member(member)
-            return {"member": key, "deleted": True}
+            if pod is not None:
+                self._delete_pod(pod)
+            return {"pod": key, "deleted": True}
         record = self.runtimes.read(f"{app}@{key}")
-        if member is not None and record is not None and record.execution.lease_id == command_id:
+        if pod is not None and record is not None and record.execution.lease_id == command_id:
             # This command was carried out before the bridge restarted.
-            return self._member_result(member)
+            return self._pod_result(pod)
         cfg = self.config()
         entry = next((a for a in cfg.apps if a.name == app), None)
-        if entry is None or entry.members is None:
-            raise ValueError(f"{app} is not a member-mode app on this node")
+        if entry is None or entry.pods is None:
+            raise ValueError(f"{app} is not an app with pods on this node")
         if p.get("extensions"):
-            raise ValueError("members run no runtime extensions")
+            raise ValueError("pods run no runtime extensions")
         revision, template, env = p["revision"], p.get("template"), p.get("env") or {}
-        # A stop may come without a template: its member's revision may be no longer kept.
-        if template is None and (desired != "stopped" or member is None):
-            raise ValueError("a member's start, or a new member, needs its revision's template")
-        shape = MemberShape.load(p["shape"]) if template is not None else member.shape
+        # A stop may come without a template: its pod's revision may be no longer kept.
+        if template is None and (desired != "stopped" or pod is None):
+            raise ValueError("a pod's start, or a new pod, needs its revision's template")
+        shape = PodShape.load(p["shape"]) if template is not None else pod.shape
         if template is not None:
-            self.members.put_revision(revision, template)
-        if member is None:
-            if sum(1 for _ in self.members.all(app)) >= entry.members.max:
-                raise ValueError(f"{app} has its most members ({entry.members.max}) on this node")
-            member = Member(app=app, key=key, revision=revision, shape=shape, env=env, updated_at=time.time())
+            self.pods.put_revision(revision, template)
+        if pod is None:
+            if sum(1 for _ in self.pods.all(app)) >= entry.pods.max:
+                raise ValueError(f"{app} has its most pods ({entry.pods.max}) on this node")
+            pod = Pod(app=app, key=key, revision=revision, shape=shape, env=env, updated_at=time.time())
         if desired == "stopped":
-            self._stop_member(member)
-            member.revision, member.env, member.shape, member.desired = revision, env, shape, "stopped"
-            member.observe("stopped", error=None)
-            self.members.write(member)
-            return self._member_result(member)
+            self._stop_pod(pod)
+            pod.revision, pod.env, pod.shape, pod.desired = revision, env, shape, "stopped"
+            pod.observe("stopped", error=None)
+            self.pods.write(pod)
+            return self._pod_result(pod)
         if entry.disabled:
             raise ValueError(f"{app} is disabled in apps.yaml")
-        if (member.desired == "running" and member.name in self.supervisor.names()
-                and not changed(member, revision, env, shape, env_once)):
-            return self._member_result(member)
+        if (pod.desired == "running" and pod.name in self.supervisor.names()
+                and not changed(pod, revision, env, shape, env_once)):
+            return self._pod_result(pod)
         capabilities = shim.capabilities(cfg.cluster)
-        candidate = replace(member, revision=revision, env=env, shape=shape)
+        candidate = replace(pod, revision=revision, env=env, shape=shape)
         spec = launch_spec(candidate, template, cfg.cluster, env_once)
         if missing := shim.required_capabilities(spec) - set(capabilities):
-            raise ValueError(f"node does not run members: it lacks {', '.join(sorted(missing))}")
-        disk = self.ledger.get(member.disk_holder)
+            raise ValueError(f"node does not run pods: it lacks {', '.join(sorted(missing))}")
+        disk = self.ledger.get(pod.disk_holder)
         image = spec.disk_bytes or 0
         if disk is not None and disk.disk_bytes > image:
-            raise ValueError(f"a member's disk does not shrink: it holds {disk.disk_bytes / 2**30:g} GiB of image")
-        # The disk first: a member keeps it while stopped. Its run's share is claimed anew.
-        self._stop_member(member)
-        self.ledger.claim(member.disk_holder, Need(disk_bytes=image), replace=True)
-        member.revision, member.env, member.shape, member.desired = revision, env, shape, "running"
-        member.env_once_keys = sorted(env_once)
-        member.observe("starting", error=None)
-        self.members.write(member)
-        bound = self._bind(spec, command_id, shim.LAUNCH_REVISION, member.run_holder,
+            raise ValueError(f"a pod's disk does not shrink: it holds {disk.disk_bytes / 2**30:g} GiB of image")
+        # The disk first: a pod keeps it while stopped. Its run's share is claimed anew.
+        self._stop_pod(pod)
+        self.ledger.claim(pod.disk_holder, Need(disk_bytes=image), replace=True)
+        pod.revision, pod.env, pod.shape, pod.desired = revision, env, shape, "running"
+        pod.env_once_keys = sorted(env_once)
+        pod.observe("starting", error=None)
+        self.pods.write(pod)
+        bound = self._bind(spec, command_id, shim.LAUNCH_REVISION, pod.run_holder,
                            reconcile.need(spec, overcommit=cfg.cluster.memory_overcommit))
         assert bound.execution is not None
-        member.generation = bound.execution.generation
-        self.members.write(member)
-        record = self.runtimes.read(member.name)
+        pod.generation = bound.execution.generation
+        self.pods.write(pod)
+        record = self.runtimes.read(pod.name)
         assert record is not None
         self.supervisor.watch(shim.replica(record, bound, capabilities))
-        return self._member_result(member)
+        return self._pod_result(pod)
 
-    def _member_result(self, member: Member) -> dict[str, Any]:
-        return {"member": member.key, "state": member.state, "generation": member.generation}
+    def _pod_result(self, pod: Pod) -> dict[str, Any]:
+        return {"pod": pod.key, "state": pod.state, "generation": pod.generation}
 
-    def _stop_member(self, member: Member) -> None:
-        """Ends the member's generation, if it has one running; its disk stays."""
-        self._remove_replicas([member.name])
+    def _stop_pod(self, pod: Pod) -> None:
+        """Ends the pod's generation, if it has one running; its disk stays."""
+        self._remove_replicas([pod.name])
 
-    def _stop_members(self, app: str) -> None:
-        for member in self.members.all(app):
-            with self.resource_lock(member.name):
-                self._stop_member(member)
-                member.desired = "stopped"
-                member.observe("stopped", error=None)
-                self.members.write(member)
+    def _stop_pods(self, app: str) -> None:
+        for pod in self.pods.all(app):
+            with self.resource_lock(pod.name):
+                self._stop_pod(pod)
+                pod.desired = "stopped"
+                pod.observe("stopped", error=None)
+                self.pods.write(pod)
 
-    def _delete_member(self, member: Member) -> None:
-        """Stops the member, deletes its disk and forgets it. Its allocation's record stays,
-        so a member made again with the key goes on counting generations."""
-        self._stop_member(member)
-        record = self.runtimes.read(member.name)
-        if record is not None and self.ledger.get(member.disk_holder) is not None:
+    def _delete_pod(self, pod: Pod) -> None:
+        """Stops the pod, deletes its disk and forgets it. Its allocation's record stays,
+        so a pod made again with the key goes on counting generations."""
+        self._stop_pod(pod)
+        record = self.runtimes.read(pod.name)
+        if record is not None and self.ledger.get(pod.disk_holder) is not None:
             shim.invoke(record.binary, record.state_dir, socket.gethostname(),
                         {"operation": "delete_disks", "execution": record.execution}, daemon=record.daemon)
-        self.ledger.release(member.disk_holder)
+        self.ledger.release(pod.disk_holder)
         log_dir = Path(self.config().cluster.log_dir)
-        for path in log_dir.glob(glob.escape(member.name) + ".node.log*"):
+        for path in log_dir.glob(glob.escape(pod.name) + ".node.log*"):
             path.unlink(missing_ok=True)
-        self.members.delete(member)
-        self.members.drop_unpinned()
+        self.pods.delete(pod)
+        self.pods.drop_unpinned()
 
-    def _delete_members(self, app: str) -> None:
-        for member in self.members.all(app):
-            with self.resource_lock(member.name):
-                self._delete_member(member)
-        self.members.remove_app(app)
+    def _delete_pods(self, app: str) -> None:
+        for pod in self.pods.all(app):
+            with self.resource_lock(pod.name):
+                self._delete_pod(pod)
+        self.pods.remove_app(app)
 
-    def _observe(self, member: Member, supervised: set[str]) -> None:
-        """Records in the member's record what the supervisor saw last."""
-        health = self.supervisor.health(member.name) if member.name in supervised else None
-        if member.name not in supervised:
-            changed_ = member.observe("stopped", error=member.error if member.desired == "running" else None)
+    def _observe(self, pod: Pod, supervised: set[str]) -> None:
+        """Records in the pod's record what the supervisor saw last."""
+        health = self.supervisor.health(pod.name) if pod.name in supervised else None
+        if pod.name not in supervised:
+            changed_ = pod.observe("stopped", error=pod.error if pod.desired == "running" else None)
         elif health is None:
-            changed_ = member.observe("starting", error=None)
+            changed_ = pod.observe("starting", error=None)
         elif health.fatal is not None:
-            changed_ = member.observe("failed", error=health.fatal, exit=health.exit)
+            changed_ = pod.observe("failed", error=health.fatal, exit=health.exit)
         else:
-            changed_ = member.observe("running" if health.is_ready else "starting",
+            changed_ = pod.observe("running" if health.is_ready else "starting",
                                       error=None if health.is_ready else health.error, exit=health.exit)
         if changed_:
-            self.members.write(member)
+            self.pods.write(pod)
 
     def app(self, p: dict[str, Any]) -> tuple[dict[str, Any], Any]:
         """An app-level change from the scheduler, for an app (`p["app"]`: the entries that
@@ -750,8 +750,8 @@ class NodeExecutor:
             return {"updated": [a.name for a in apps]}, nothing
         removed = []
         for app in apps:
-            # Its members stop with it; their disks are data, which only a deletion removes.
-            self._stop_members(app.name)
+            # Its pods stop with it; their disks are data, which only a deletion removes.
+            self._stop_pods(app.name)
             self._remove_replicas([f"{app.name}-{index}" for index in range(app.replicas)])
             if remove_entry(self.apps_file, "apps", app.name):
                 removed.append(app)
@@ -763,7 +763,7 @@ class NodeExecutor:
 
         def delete() -> dict[str, Any]:
             for app in removed:
-                self._delete_members(app.name)
+                self._delete_pods(app.name)
             return self._delete_app_files(removed, log_dir, in_use, p["delete"].get("files") or [])
         return {"removed": [a.name for a in removed]}, delete
 
@@ -830,7 +830,7 @@ class NodeExecutor:
             self._delete(path, self._refusal(path, in_use, log_dir, inside_ok=True), deleted, kept)
         logs = sorted(os.listdir(log_dir)) if os.path.isdir(log_dir) else []
         for a in removed:
-            # A replica's or a member's, with its rotated files and its follower's cursor.
+            # A replica's or a pod's, with its rotated files and its follower's cursor.
             pattern = re.compile(rf"{re.escape(a.name)}(?:-\d+|@[a-z0-9][a-z0-9-]*)\.node\.log(?:\.cursor|\.\d+)?")
             for name in filter(pattern.fullmatch, logs):
                 self._delete(os.path.join(log_dir, name), None, deleted, kept)
@@ -873,7 +873,7 @@ class NodeExecutor:
     # ── a restarted bridge ────────────────────────────────────────────────────
 
     def adopt(self) -> None:
-        """Takes up what runs on this node from the records: every replica and member
+        """Takes up what runs on this node from the records: every replica and pod
         allocation that is not cleaned, and every job attempt in flight, each with the
         resources the ledger holds for it. Claims nothing holds any more are released."""
         cfg = self.config()
@@ -912,7 +912,7 @@ class NodeExecutor:
         if spec is None:
             log.warning("%s runs an allocation without a bound replica; it waits for cleanup", name)
             return
-        need = reconcile.need(spec, overcommit=overcommit and spec.member is not None)
+        need = reconcile.need(spec, overcommit=overcommit and spec.pod is not None)
         self.ledger.adopt(Claim(holder=app_holder(name), cpus=need.cpus, gpus=list(spec.gpus),
                                 memory_bytes=need.memory_bytes))
         self.supervisor.watch(shim.replica(record, spec, capabilities))
@@ -934,15 +934,15 @@ class NodeExecutor:
 
     def _release_stale_claims(self) -> None:
         supervised = self.supervisor.names()
-        members = {m.name for m in self.members.all()}
+        pods = {m.name for m in self.pods.all()}
         for claim in list(self.ledger.claims()):
             kind, _, name = claim.holder.partition(":")
-            if kind in ("app", "member"):
+            if kind in ("app", "pod"):
                 stale = name not in supervised and ((record := self.runtimes.read(name)) is None or record.cleaned)
             elif kind == "job":
                 stale = not jobs._going(name) and job_gone(self.jobs_dir, name)
             elif kind == "disk":
-                stale = name not in members
+                stale = name not in pods
             else:
                 stale = True
             if stale:
@@ -961,27 +961,27 @@ class NodeExecutor:
         running = self.supervisor.names()
         with self.lock:
             starting = set(self.starting)
-        members = list(self.members.all())
-        for member in members:
-            # A member being changed is observed in the next report.
-            lock = self.resource_lock(member.name)
+        pods = list(self.pods.all())
+        for pod in pods:
+            # A pod being changed is observed in the next report.
+            lock = self.resource_lock(pod.name)
             if lock.acquire(blocking=False):
                 try:
-                    self._observe(member, running)
+                    self._observe(pod, running)
                 finally:
                     lock.release()
         runtime_instances = []
-        for member in members:
-            health = self.supervisor.health(member.name) if member.state == "running" else None
-            configured = next((a for a in cfg.apps if a.name == member.app), None)
+        for pod in pods:
+            health = self.supervisor.health(pod.name) if pod.state == "running" else None
+            configured = next((a for a in cfg.apps if a.name == pod.app), None)
             if health is not None and health.is_ready and health.execution is not None and configured is not None:
-                record = self.runtimes.read(member.name)
+                record = self.runtimes.read(pod.name)
                 if record is not None and not record.cleaned and record.execution == health.execution:
-                    runtime_instances.append(RuntimeInstance(entry_name=member.app, execution=health.execution,
+                    runtime_instances.append(RuntimeInstance(entry_name=pod.app, execution=health.execution,
                                                              ready=True, services=list(configured.services)).dump())
         for app in apps:
             names = [f"{app['name']}-{i}" for i in range(app.get("replicas", 1))]
-            if app.get("members"):
+            if app.get("pods"):
                 names = []
             app.setdefault("namespace", "0" * 32)
             app.setdefault("app", app["name"])
@@ -1030,8 +1030,8 @@ class NodeExecutor:
             # runs, and its allocation is cleaned above, so it does not keep the app from being
             # cleaned: the app is deletable, and the scheduler fails its scale with the reason.
             app["cleaned"] = not any(name in running and name not in fatal for name in names) and all((not (record := self.runtimes.read(name)) or record.cleaned) for name in names)
-            if app.get("members"):
-                app["cleaned"] = not any(m.name in running for m in members if m.app == app["name"])
+            if app.get("pods"):
+                app["cleaned"] = not any(m.name in running for m in pods if m.app == app["name"])
         job_reports = []
         # A node keeps every job's directory, so only those that may still change are read.
         settled, self.settled = self.settled, {}
@@ -1081,7 +1081,7 @@ class NodeExecutor:
             "free_gpus": max(0, free_gpus), "free_cpus": max(0.0, free.cpus),
             "total_memory_bytes": total.memory_bytes, "free_memory_bytes": max(0, free.memory_bytes),
             "total_disk_bytes": total.disk_bytes, "free_disk_bytes": max(0, free.disk_bytes),
-            "members": self.members.rows(members, full=full, now=now), "members_full": full,
+            "pods": self.pods.rows(pods, full=full, now=now), "pods_full": full,
             "batches": {k: v.dump() for k, v in config.batches.items()},
             "apps": apps, "jobs": job_reports, "results": results}
 

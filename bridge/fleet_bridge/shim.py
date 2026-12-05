@@ -26,7 +26,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator
 
-from .model import (MEMBER_ISOLATION, AppReplicaSpec, AppRuntime, ControlPlaneConfig, ExecutorKind, MemberShape, Record,
+from .model import (POD_ISOLATION, AppReplicaSpec, AppRuntime, ControlPlaneConfig, ExecutorKind, PodShape, Record,
                     ReplicaHealth, RuntimeIdentity, ServiceProtocol, to_dict)
 
 CAPABILITY = "shim-docker-v1"
@@ -44,8 +44,8 @@ LOG_LIMIT = {"bytes": 16 * 2**20, "files": 3}
 # A node whose shim isolates containers: capabilities, privileges, processes,
 # a read-only root, rotated logs and the isolated network.
 ISOLATION_CAPABILITY = "shim-isolation-v1"
-# A node that runs members: an isolating shim with image-file disks, and a disk budget.
-MEMBERS_CAPABILITY = "shim-members-v1"
+# A node that runs pods: an isolating shim with image-file disks, and a disk budget.
+PODS_CAPABILITY = "shim-pods-v1"
 # The CPU weight of a container that reserves no CPU (`cpus: 0`), Docker's
 # `--cpu-shares`; the default weight is 1024. Under contention such a replica
 # yields to reserved ones, and its `cpu_limit` caps it either way.
@@ -148,9 +148,9 @@ def required_capabilities(spec: AppReplicaSpec) -> set[str]:
             (CPU_SHARES_CAPABILITY, app.cpus == 0),
             (HOST_NETWORK_CAPABILITY, app.network is not None),
             (TEE_CPU_OVERCOMMIT_CAPABILITY, app.cpus == 0 and app.runtime.driver in TEE_DRIVERS),
-            # A member is isolated on the isolated network whether or not its entry says so.
-            (ISOLATION_CAPABILITY, app.isolation is not None or app.network == "isolated" or app.members is not None),
-            (MEMBERS_CAPABILITY, app.members is not None),
+            # A pod is isolated on the isolated network whether or not its entry says so.
+            (ISOLATION_CAPABILITY, app.isolation is not None or app.network == "isolated" or app.pods is not None),
+            (PODS_CAPABILITY, app.pods is not None),
         ) if needed)
     return required
 
@@ -236,7 +236,7 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
             (HOST_NETWORK_CAPABILITY, "docker" in value.get("drivers", []) and "runtime-network-v1" in features),
             (BATCH_CAPABILITY, "docker" in value.get("drivers", []) and all(f in features for f in BATCH_FEATURES)),
             (ISOLATION_CAPABILITY, isolating),
-            (MEMBERS_CAPABILITY, isolating and "runtime-disks-v1" in features
+            (PODS_CAPABILITY, isolating and "runtime-disks-v1" in features
              and "runtime-disk-inode-ratio-v1" in features and config.disk_budget_gb > 0),
         ) if supported and local]
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -534,19 +534,19 @@ def launch_request(spec: AppReplicaSpec) -> dict[str, Any]:
     if driver == "docker" and revision >= 2 and gpus and spec.kind is AppRuntime.APP:
         # The app's own value wins.
         environment.setdefault("NVIDIA_DRIVER_CAPABILITIES", "all")
-    isolation = app.isolation or (MEMBER_ISOLATION if app.members else None)
+    isolation = app.isolation or (POD_ISOLATION if app.pods else None)
     revised: dict[str, Any] = {}
     if driver == "docker" and revision >= 3:
         revised["log"] = LOG_LIMIT
     if isolation is not None:
         revised["isolation"] = isolation.to_shim()
-    if app.network == "isolated" or app.members:
+    if app.network == "isolated" or app.pods:
         revised["network"] = "isolated"
-    if app.members:
+    if app.pods:
         if spec.disk_bytes is None:
-            raise ValueError("a member launches with its disk")
-        target = app.members.disk_target
-        shape = MemberShape.load(spec.config["shape"])
+            raise ValueError("a pod launches with its disk")
+        target = app.pods.disk_target
+        shape = PodShape.load(spec.config["shape"])
         revised["disks"] = [{"name": "home", "target": target, "bytes": spec.disk_bytes,
                              "bytes_per_inode": shape.inode_ratio}]
         # Its home and temporary files are on its disk: a rename from /tmp, a tmpfs, would cross filesystems.
@@ -920,7 +920,7 @@ def permanent_refusal(refusal: ShimRejected) -> bool:
 
 
 class Replica:
-    """One bound app replica or member under the node's supervision (reconcile.Supervisor).
+    """One bound app replica or pod under the node's supervision (reconcile.Supervisor).
 
     `launch` makes its execution run, or finds it running; `probe` observes it and keeps
     it going: it resumes an exited container, reconnects the connector and follows the

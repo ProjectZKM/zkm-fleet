@@ -54,10 +54,10 @@ impl Resources {
     }
 }
 
-/// A member disk's bytes per file slot (ext4 inode) unless its shape sets another.
+/// A pod disk's bytes per file slot (ext4 inode) unless its shape sets another.
 pub const DEFAULT_BYTES_PER_INODE: u64 = 8192;
 
-/// The image a member's disk of `disk_gb` usable GiB, with a file slot per `bytes_per_inode`,
+/// The image a pod's disk of `disk_gb` usable GiB, with a file slot per `bytes_per_inode`,
 /// takes: its filesystem's overhead (a 256-byte inode per slot, and the journal) and slack
 /// included. The node's ledger counts the same.
 pub fn disk_image_bytes(disk_gb: f64, bytes_per_inode: u64) -> u64 {
@@ -216,9 +216,9 @@ impl<'a> Entry<'a> {
         let memory = self.memory_limit_gb().or(self.memory_gb()).unwrap_or(0.0);
         Resources { gpus: self.gpus().unwrap_or(gpus) * n, cpus: self.cpus() * n, memory: memory * GIB * n, disk: 0.0 }
     }
-    /// A member-mode app's members: it runs them instead of replicas.
-    pub fn members(self) -> Option<Members<'a>> {
-        self.0.get("members").filter(|m| !m.is_null()).map(Members)
+    /// An app's pods: it runs them instead of replicas.
+    pub fn pods(self) -> Option<Pods<'a>> {
+        self.0.get("pods").filter(|m| !m.is_null()).map(Pods)
     }
     /// Whether `other` gives it the same resources. A missing setting is one, and no GPU when
     /// `other` is a CPU prover; a missing hard limit is none.
@@ -246,13 +246,13 @@ impl<'a> Entry<'a> {
     }
 }
 
-/// A member-mode app's `members` setting: how many it may have, where each one's disk is
+/// An app's `pods` setting: how many it may have, where each one's disk is
 /// mounted, and the shapes they take.
 #[derive(Clone, Copy, Debug)]
-pub struct Members<'a>(pub &'a Value);
+pub struct Pods<'a>(pub &'a Value);
 
-impl<'a> Members<'a> {
-    /// The most members the app has.
+impl<'a> Pods<'a> {
+    /// The most pods the app has.
     pub fn max(self) -> u64 {
         self.0["max"].as_u64().unwrap_or(0)
     }
@@ -267,7 +267,7 @@ impl<'a> Members<'a> {
     }
 }
 
-/// What one member reserves and may use: its CPUs, memory, limits and disk.
+/// What one pod reserves and may use: its CPUs, memory, limits and disk.
 #[derive(Clone, Copy, Debug)]
 pub struct Shape<'a>(pub &'a Value);
 
@@ -285,9 +285,9 @@ impl Shape<'_> {
     pub fn bytes_per_inode(self) -> u64 {
         self.0["bytes_per_inode"].as_u64().unwrap_or(DEFAULT_BYTES_PER_INODE)
     }
-    /// What a member of this shape claims of its node: its disk image, and while it runs its
+    /// What a pod of this shape claims of its node: its disk image, and while it runs its
     /// CPUs and its hard memory limit. A node that overcommits memory counts less, its
-    /// request; this is the most a member takes.
+    /// request; this is the most a pod takes.
     pub fn claim(self, running: bool) -> Resources {
         let disk = disk_image_bytes(self.disk_gb(), self.bytes_per_inode()) as f64;
         if !running {
@@ -297,21 +297,21 @@ impl Shape<'_> {
     }
 }
 
-/// A node whose bridge runs members of member-mode apps: its shim isolates and gives disks,
+/// A node whose bridge runs pods of apps with pods: its shim isolates and gives disks,
 /// and it has a disk budget for them.
-pub const MEMBERS_CAPABILITY: &str = "shim-members-v1";
+pub const PODS_CAPABILITY: &str = "shim-pods-v1";
 
-/// A member's key, which its client picks: lowercase letters, digits and `-`, at most 63.
+/// A pod's key, which its client picks: lowercase letters, digits and `-`, at most 63.
 /// It is its execution's allocation id.
-pub fn valid_member_key(key: &str) -> bool {
+pub fn valid_pod_key(key: &str) -> bool {
     let b = key.as_bytes();
     !b.is_empty() && b.len() <= 63 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-/// The entry a member-mode app's members run, as a revision holds it: the app's entry
+/// The entry an app's pods run, as a revision holds it: the app's entry
 /// without what only enables, ranks or places it.
-pub fn member_template(entry: &Value) -> Value {
+pub fn pod_template(entry: &Value) -> Value {
     let mut template = entry.clone();
     if let Some(fields) = template.as_object_mut() {
         for key in ["disabled", "priority", "replicas", "machine"] {
@@ -451,7 +451,7 @@ impl NodeReport {
     pub fn supports_runtime(&self, entry: Entry<'_>) -> bool {
         let has = |cap: &str| self.runtime_capabilities.iter().any(|v| v == cap);
         if !entry.runtime_capability().is_none_or(has) { return false; }
-        if entry.members().is_some() && !has(MEMBERS_CAPABILITY) { return false; }
+        if entry.pods().is_some() && !has(PODS_CAPABILITY) { return false; }
         // A legacy bound record cannot silently become an unbound launch.
         if !entry.0["mandates"].is_null() { return false; }
         if let Some(extensions) = entry.0.get("extensions") {
@@ -521,9 +521,9 @@ impl NodeReport {
         let bytes = |v: Option<u64>| v.map_or(f64::INFINITY, |v| v as f64);
         Resources { gpus, cpus, memory: bytes(memory), disk: bytes(disk) }
     }
-    /// Whether it runs members of member-mode apps.
-    pub fn runs_members(&self) -> bool {
-        self.runtime_capabilities.iter().any(|c| c == MEMBERS_CAPABILITY)
+    /// Whether it runs pods of apps with pods.
+    pub fn runs_pods(&self) -> bool {
+        self.runtime_capabilities.iter().any(|c| c == PODS_CAPABILITY)
     }
     /// The entries the node configures, with how each runs there.
     pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
@@ -772,12 +772,12 @@ impl CommandRecord {
     pub fn lease(&self) -> &str {
         text(&self.parameters, "lease")
     }
-    /// A member command's app, by its entry's name, and key.
-    pub fn member(&self) -> Option<(&str, &str)> {
-        let m = &self.parameters["member"];
-        (self.is(NodeOperation::SetMember)).then(|| (text(m, "app"), text(m, "key")))
+    /// A pod command's app, by its entry's name, and key.
+    pub fn pod(&self) -> Option<(&str, &str)> {
+        let m = &self.parameters["pod"];
+        (self.is(NodeOperation::SetPod)).then(|| (text(m, "app"), text(m, "key")))
     }
-    /// A member command's state for its member: `running`, `stopped` or `deleted`.
+    /// A pod command's state for its pod: `running`, `stopped` or `deleted`.
     pub fn desired(&self) -> &str {
         text(&self.parameters, "desired")
     }
@@ -903,11 +903,11 @@ pub mod command {
     pub fn create(entry: &Value) -> Value {
         json!({"create": entry})
     }
-    /// Puts member `key` of the app entry `app` in state `desired` (NODE_OPERATION_SET_MEMBER):
+    /// Puts pod `key` of the app entry `app` in state `desired` (NODE_OPERATION_SET_POD):
     /// `running`, `stopped` or `deleted`. It runs `template`, revision `revision`, in `shape`,
     /// with `settings`' `env` and `labels`.
-    pub fn set_member(app: &str, key: &str, revision: &str, template: &Value, shape: &Value, settings: &Value, desired: &str) -> Value {
-        json!({"member": {"app": app, "key": key}, "revision": revision, "template": template, "shape": shape,
+    pub fn set_pod(app: &str, key: &str, revision: &str, template: &Value, shape: &Value, settings: &Value, desired: &str) -> Value {
+        json!({"pod": {"app": app, "key": key}, "revision": revision, "template": template, "shape": shape,
             "env": settings["env"], "labels": settings["labels"], "desired": desired})
     }
     /// `address` with `change`: an app message.
@@ -954,7 +954,7 @@ mod tests {
     }
 
     #[test]
-    fn a_members_disk_counts_its_image_and_a_running_member_its_cpus_and_memory_limit() {
+    fn a_pods_disk_counts_its_image_and_a_running_pod_its_cpus_and_memory_limit() {
         // The node's ledger counts the same: ceil_MiB(disk_gb * 2^30 * (1 + 256/ratio + 0.0175)) + 64 MiB.
         assert_eq!([1.0, 5.0, 0.5, 10.3].map(|gb| disk_image_bytes(gb, 8192)), [1193279488, 5697961984, 630194176, 11666456576]);
         assert_eq!([1.0, 5.0, 0.5, 10.3].map(|gb| disk_image_bytes(gb, 4096)), [1226833920, 5865734144, 646971392, 12011438080]);
@@ -965,31 +965,31 @@ mod tests {
         assert_eq!(Shape(&shape).claim(false), Resources { disk: 1226833920.0, ..Default::default() });
         shape.as_object_mut().unwrap().remove("bytes_per_inode");
         assert_eq!(Shape(&shape).claim(true), Resources { gpus: 0.0, cpus: 0.5, memory: 2.0 * GIB, disk });
-        let app = json!({"kind": "app", "replicas": 0, "gpus": 0, "members": {"max": 3, "disk_target": "/home/agent", "shapes": {"small": shape}}});
-        let members = Entry(&app).members().unwrap();
-        assert_eq!((members.max(), members.disk_target(), members.shapes().count()), (3, "/home/agent", 1));
-        assert!(members.shape("small").is_some() && members.shape("big").is_none());
+        let app = json!({"kind": "app", "replicas": 0, "gpus": 0, "pods": {"max": 3, "disk_target": "/home/agent", "shapes": {"small": shape}}});
+        let pods = Entry(&app).pods().unwrap();
+        assert_eq!((pods.max(), pods.disk_target(), pods.shapes().count()), (3, "/home/agent", 1));
+        assert!(pods.shape("small").is_some() && pods.shape("big").is_none());
         assert_eq!(Entry(&app).total(1.0), Resources::default(), "it runs no replicas");
-        assert!(Entry(&json!({"members": null})).members().is_none());
-        assert!(["a", "agent-1", "0x"].iter().all(|k| valid_member_key(k)));
-        assert!(["", "-a", "A", "a_b", "a.b", &"a".repeat(64)].iter().all(|k| !valid_member_key(k)));
+        assert!(Entry(&json!({"pods": null})).pods().is_none());
+        assert!(["a", "agent-1", "0x"].iter().all(|k| valid_pod_key(k)));
+        assert!(["", "-a", "A", "a_b", "a.b", &"a".repeat(64)].iter().all(|k| !valid_pod_key(k)));
     }
 
     #[test]
     fn a_revision_is_the_hash_of_the_templates_canonical_json() {
         // Python: hashlib.sha256(json.dumps(t, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
-        let template = json!({"name":"a","image":"x:1","port_base":0,"members":{"max":1,"disk_target":"/home/agent",
+        let template = json!({"name":"a","image":"x:1","port_base":0,"pods":{"max":1,"disk_target":"/home/agent",
             "shapes":{"s":{"cpus":0,"memory_limit_gb":1,"disk_gb":1}}},"user":"1000:1000"});
-        assert_eq!(canonical(&template), r#"{"image":"x:1","members":{"disk_target":"/home/agent","max":1,"shapes":{"s":{"cpus":0,"disk_gb":1,"memory_limit_gb":1}}},"name":"a","port_base":0,"user":"1000:1000"}"#);
-        assert_eq!(revision(&template), "059d72e3fa6d4907a79c44244e5616d2b58c80670da2b95e19db8baf46f5933b");
+        assert_eq!(canonical(&template), r#"{"image":"x:1","name":"a","pods":{"disk_target":"/home/agent","max":1,"shapes":{"s":{"cpus":0,"disk_gb":1,"memory_limit_gb":1}}},"port_base":0,"user":"1000:1000"}"#);
+        assert_eq!(revision(&template), "a38905a0f2fc3c505e41f3a6d96c9c473df8413e7615eb9a458259a4c5979b88");
         let mut unicode = template.clone();
         unicode["env"] = json!({"Ü": "é"});
-        assert_eq!(revision(&unicode), "94572adfbe2eff70f41ba4b7d2e23fd97b56409dc0c4bdccfcc77772a3b443f9");
+        assert_eq!(revision(&unicode), "90dd9b32b80ae3762f7b60d51bb2d1f6478c06c6d5d219fe13429b4d7037bfb1");
         let mut entry = template.clone();
         for (key, value) in [("disabled", json!(true)), ("priority", json!(3)), ("replicas", json!(0)), ("machine", json!("m"))] {
             entry[key] = value;
         }
-        assert_eq!(member_template(&entry), template, "enabling, ranking or placing it is no new revision");
+        assert_eq!(pod_template(&entry), template, "enabling, ranking or placing it is no new revision");
     }
 
     #[test]
@@ -1069,10 +1069,10 @@ mod tests {
         assert!(set.updated("model-a") && !set.updated("model-b"));
         let job = record(NodeOperation::CancelJob, command::job("j1", "l1"), json!(null));
         assert_eq!((job.job_id(), job.lease()), (Some("j1"), "l1"));
-        assert_eq!(job.member(), None);
-        let member = record(NodeOperation::SetMember, command::set_member("agents", "a1", "r", &json!({}), &json!({"cpus": 0}),
+        assert_eq!(job.pod(), None);
+        let pod = record(NodeOperation::SetPod, command::set_pod("agents", "a1", "r", &json!({}), &json!({"cpus": 0}),
             &json!({"env": {"K": "V"}}), "running"), json!(null));
-        assert_eq!((member.member(), member.desired()), (Some(("agents", "a1")), "running"));
-        assert_eq!(member.parameters["env"], json!({"K": "V"}));
+        assert_eq!((pod.pod(), pod.desired()), (Some(("agents", "a1")), "running"));
+        assert_eq!(pod.parameters["env"], json!({"K": "V"}));
     }
 }

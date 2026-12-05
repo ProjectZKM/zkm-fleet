@@ -25,8 +25,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "NodeReport",
         "NodeHardware",
         "GpuDevice",
-        "MemberReport",
-        "MemberExit",
+        "PodReport",
+        "PodExit",
         "RuntimeExecutionIdentity",
         "PolicyActivationRequest",
         "PolicyStageRequest",
@@ -85,8 +85,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "NodeReport",
         "NodeHardware",
         "GpuDevice",
-        "MemberReport",
-        "MemberExit",
+        "PodReport",
+        "PodExit",
         "RuntimeExecutionIdentity",
         "RuntimeInstance",
         "RuntimeDeliveryOffer",
@@ -140,10 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     for path in ["ScaleStatus.refused", "RouterSubjectRevocation.application_only", "RouterSubjectRevocation.expires_at", "RouterSyncRequest.applied_authorization_revision", "RouterSyncResponse.authorization", "RouterAuthorization.retired_policy_version", "RuntimeInstance.native_observation_base64", "NodeReport.hardware",
         "NodeReport.total_memory_bytes", "NodeReport.free_memory_bytes", "NodeReport.total_disk_bytes", "NodeReport.free_disk_bytes",
-        "NodeReport.members_full", "MemberReport.error", "MemberReport.exit", "MemberExit.code", "MemberExit.finished_at"] {
+        "NodeReport.pods_full", "PodReport.error", "PodReport.exit", "PodExit.code", "PodExit.finished_at"] {
         build = build.field_attribute(format!(".fleet.model.v1.{path}"), "#[serde(default, skip_serializing_if = \"Option::is_none\")]" );
     }
-    for path in ["RuntimeInstance.gpu_ids", "NodeReport.members", "MemberReport.env_once_keys"] {
+    for path in ["RuntimeInstance.gpu_ids", "NodeReport.pods", "PodReport.env_once_keys"] {
         build = build.field_attribute(format!(".fleet.model.v1.{path}"), "#[serde(default, skip_serializing_if = \"Vec::is_empty\")]");
     }
     build = build

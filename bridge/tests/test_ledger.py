@@ -22,7 +22,7 @@ def test_capacity_is_the_machine_or_what_apps_yaml_names_less_the_memory_reserve
     monkeypatch.setattr(ledger, "detect_gpus", lambda: ("0", "1", "2"))
     monkeypatch.setattr(ledger.os, "cpu_count", lambda: 124)
     detected = Capacity.detect(ControlPlaneConfig())
-    # 4 GiB stay for the host by default; no disk budget means no members' disks.
+    # 4 GiB stay for the host by default; no disk budget means no pods' disks.
     assert detected == Capacity(cpus=124, gpus=("0", "1", "2"), memory_bytes=921 * GiB, disk_bytes=0)
     named = Capacity.detect(ControlPlaneConfig(node_cpus=48, node_gpus=["2"], reserved_memory_gb=25, disk_budget_gb=500))
     assert named == Capacity(cpus=48, gpus=("2",), memory_bytes=900 * GiB, disk_bytes=500 * GiB)
@@ -65,8 +65,8 @@ def test_a_node_without_room_refuses_and_says_what_is_short(tmp_path):
     assert message.startswith("no room: ") and "cpus: 1 free, needs 2" in message and "gpus: 4 free, needs 5" in message
     assert "memory GiB: 4 free, needs 8" in message and "disk GiB: 1 free, needs 2" in message
     assert claims.get("app:more") is None
-    # What a holder asks nothing of is never short: a member's run takes no disk.
-    claims.claim("member:a@k", Need(cpus=1))
+    # What a holder asks nothing of is never short: a pod's run takes no disk.
+    claims.claim("pod:a@k", Need(cpus=1))
 
 
 def test_gpus_something_else_computes_on_are_not_handed_out(tmp_path):
@@ -94,16 +94,16 @@ def test_a_replacing_claim_counts_without_the_share_it_replaces(tmp_path):
 
 def test_claims_are_files_a_restarted_bridge_reads_back(tmp_path):
     claims = book(tmp_path)
-    made = claims.claim("member:agents@a", Need(cpus=0.5, memory_bytes=GiB))
+    made = claims.claim("pod:agents@a", Need(cpus=0.5, memory_bytes=GiB))
     files = list((tmp_path / "claims").glob("*.json"))
-    assert len(files) == 1 and json.loads(files[0].read_text())["holder"] == "member:agents@a"
+    assert len(files) == 1 and json.loads(files[0].read_text())["holder"] == "pod:agents@a"
     again = book(tmp_path)
-    assert again.get("member:agents@a") == made and [c.holder for c in again.claims()] == ["member:agents@a"]
+    assert again.get("pod:agents@a") == made and [c.holder for c in again.claims()] == ["pod:agents@a"]
     assert again.free().cpus == 7.5
-    again.release("member:agents@a")
+    again.release("pod:agents@a")
     assert list((tmp_path / "claims").glob("*.json")) == []
     # Releasing what is not held does nothing.
-    again.release("member:agents@a")
+    again.release("pod:agents@a")
 
 
 def test_adopting_records_what_runs_without_checking_and_keeps_an_existing_claim(tmp_path, caplog):
