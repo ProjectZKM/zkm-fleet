@@ -488,7 +488,41 @@ impl RegisterAppRequest {
     pub const SPEC_SETTINGS: [&'static str; 13] = ["kind", "image", "replicas", "gpus", "cpus", "shm_gb",
         "memory_gb", "env", "volumes", "ready_timeout_s", "stop_timeout_s", "cpu_limit", "memory_limit_gb"];
     /// Settings only a container app's spec (`kind: app`) may give.
-    pub const CONTAINER_SETTINGS: [&'static str; 16] = ["command", "port_base", "health_path", "workdir", "user", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "access_policy_sha256", "health_tcp_banner", "mounts", "extensions", "pods"];
+    pub const CONTAINER_SETTINGS: [&'static str; 18] = ["command", "port_base", "health_path", "workdir", "user", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "access_policy_sha256", "health_tcp_banner", "mounts", "extensions", "pods", "isolation", "network"];
+
+    /// An app's `isolation` and `network`, for code the node's operator does not control.
+    /// `isolation` drops every capability but those it names (from Docker's default set),
+    /// allows at most `pids` processes, and with `read_only_root` writes only to its
+    /// `tmpfs_mb` mounts. `network: isolated` puts its containers on the shim's network,
+    /// where they can't reach each other. Both apply to a container app on shim Docker
+    /// without an access policy. The node checks the same.
+    pub fn validate_isolation(spec: &serde_json::Map<String, Value>) -> anyhow::Result<()> {
+        let set = |key: &str| spec.get(key).filter(|v| !v.is_null());
+        if set("isolation").is_none() && set("network").is_none() {
+            return Ok(());
+        }
+        let value = Value::Object(spec.clone());
+        let entry = crate::workload::Entry(&value);
+        anyhow::ensure!(entry.is_container() && spec.get("runtime") == Some(&serde_json::json!({"executor":"shim","driver":"docker"}))
+            && !entry.native_access(),
+            "isolation and network apply to a container app (kind: app) on shim Docker without an access policy");
+        anyhow::ensure!(set("network").is_none_or(|n| n == "isolated"), "network: isolated, or null");
+        let Some(isolation) = set("isolation") else { return Ok(()) };
+        let fields = isolation.as_object().ok_or_else(|| anyhow::anyhow!("isolation must be an object"))?;
+        let capability = |c: &Value| c.as_str().is_some_and(|c| (2..=32).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'));
+        let valid = fields.iter().all(|(k, v)| match k.as_str() {
+            "read_only_root" => v.is_boolean(),
+            "pids" => v.as_u64().is_some_and(|p| (16..=1 << 20).contains(&p)),
+            "tmpfs_mb" => v.as_object().is_some_and(|t| t.len() <= 16 && t.iter().all(|(path, mb)|
+                crate::workload::valid_container_path(path) && mb.as_u64().is_some_and(|mb| (1..=1 << 20).contains(&mb)))),
+            "capabilities" => v.as_array().is_some_and(|c| c.iter().all(capability)
+                && c.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == c.len()),
+            _ => false,
+        });
+        anyhow::ensure!(valid, "isolation takes read_only_root, pids (16 to 1048576), tmpfs_mb (at most 16 container paths, \
+            1 to 1048576 MiB each) and capabilities (names like NET_BIND_SERVICE, each once)");
+        Ok(())
+    }
 
     /// An app's `pods`: at most `max` pods, each with its disk at
     /// `disk_target` and one of `shapes`. Its pods run on shim Docker as `kind: app`,
@@ -813,6 +847,7 @@ impl RegisterAppRequest {
             anyhow::bail!("invalid app setting {key}");
         }
         Self::validate_pods(&execution)?;
+        Self::validate_isolation(&execution)?;
         Self::validate_resources(&execution)
     }
 }
@@ -996,6 +1031,32 @@ mod tests {
             ("health_path",json!("/a\\b")),("health_path",json!("/a\n")),("health_path",Value::Null)] {
             let mut bad=http.clone();bad[field]=value;assert!(request(bad).validate().is_err(),"{field}");
         }
+    }
+
+    #[test]
+    fn isolation_and_an_isolated_network_are_app_settings_that_need_an_isolating_node() {
+        let request = |spec:&Value| RegisterAppRequest {name:"agent".into(),spec:spec.clone().into(),..Default::default()};
+        let spec = json!({"runtime":{"executor":"shim","driver":"docker"},"image":"x","port_base":8000,"network":"isolated",
+            "isolation":{"read_only_root":true,"tmpfs_mb":{"/tmp":64},"capabilities":["NET_BIND_SERVICE"],"pids":4096}});
+        request(&spec).validate().unwrap();
+        let mut node = NodeReport::default();
+        node.runtime_capabilities = vec!["shim-docker-v1".into()];
+        assert!(!node.supports_runtime(crate::workload::Entry(&spec)));
+        node.runtime_capabilities.push("shim-isolation-v1".into());
+        assert!(node.supports_runtime(crate::workload::Entry(&spec)));
+        for (key, value) in [("network", json!("host")), ("network", json!("bridge")), ("isolation", json!([])),
+            ("isolation", json!({"pids":8})), ("isolation", json!({"pids":2_000_000})), ("isolation", json!({"read_only_root":"yes"})),
+            ("isolation", json!({"tmpfs_mb":{"tmp":64}})), ("isolation", json!({"tmpfs_mb":{"/tmp":0}})),
+            ("isolation", json!({"capabilities":["net_admin"]})), ("isolation", json!({"capabilities":["CHOWN","CHOWN"]})),
+            ("isolation", json!({"privileged":true}))] {
+            let mut bad = spec.clone(); bad[key] = value.clone();
+            assert!(request(&bad).validate().is_err(), "{key}: {value}");
+        }
+        // Only for a container app on shim Docker without an access policy.
+        let mut native = spec.clone(); native["access_policy_sha256"] = json!("ab".repeat(32));
+        assert!(request(&native).validate().is_err());
+        let mut tee = spec.clone(); tee["runtime"]["driver"] = json!("tee");
+        assert!(request(&tee).validate().is_err());
     }
 
     #[test]

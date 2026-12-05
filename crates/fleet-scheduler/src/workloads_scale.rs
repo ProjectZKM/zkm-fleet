@@ -256,8 +256,8 @@ impl WorkloadController {
 
     /// Settings an update may change on an app. The rest is identity, placement or the
     /// node's own configuration, or has its own operation (scale, enable/disable, priority).
-    pub(super) const APP_SETTINGS: [&'static str; 20] = ["image", "env", "command", "user", "workdir", "volumes", "port_base",
-        "shm_gb", "memory_gb", "health_path", "stop_timeout_s", "ready_timeout_s", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "extensions", "pods"];
+    pub(super) const APP_SETTINGS: [&'static str; 22] = ["image", "env", "command", "user", "workdir", "volumes", "port_base",
+        "shm_gb", "memory_gb", "health_path", "stop_timeout_s", "ready_timeout_s", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "extensions", "pods", "isolation", "network"];
     // Apps can access host networking, storage and prover credentials. Changing
     // their executable or environment is as privileged as changing their mounts.
     pub(super) const ADMIN_APP_SETTINGS: [&'static str; 14] = ["image", "env", "command", "user", "workdir", "volumes", "port_base", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "extensions"];
@@ -358,6 +358,8 @@ impl WorkloadController {
                 "shm_gb" | "stop_timeout_s" | "container_port" => value.as_u64().is_some(),
                 "memory_gb" | "ready_timeout_s" => value.as_f64().is_some_and(|v| v.is_finite() && v > 0.0),
                 "pods" => self.pod_app(namespace, app).is_some(),
+                // Checked with the whole target below.
+                "isolation" | "network" => true,
                 _ => return Err(fail(400, format!("{key} cannot be updated; settings: {}", Self::APP_SETTINGS.join(", ")))),
             };
             if !valid {
@@ -381,6 +383,8 @@ impl WorkloadController {
             target[k.as_str()] = v.clone();
         }
         fleet_proto::model::v1::RegisterAppRequest::validate_transport(target.as_object().ok_or_else(|| fail(400,"invalid target"))?)
+            .map_err(|e| fail(400,e.to_string()))?;
+        fleet_proto::model::v1::RegisterAppRequest::validate_isolation(target.as_object().ok_or_else(|| fail(400,"invalid target"))?)
             .map_err(|e| fail(400,e.to_string()))?;
         // A reservation and its limits must still fit the app's memory and runtime.
         if set.contains_key("memory_gb") || set.contains_key("runtime") {
@@ -431,6 +435,7 @@ impl WorkloadController {
             fleet_proto::model::v1::RegisterAppRequest::validate_resources(settings).map_err(|e| fail(400, e.to_string()))?;
         }
         fleet_proto::model::v1::RegisterAppRequest::validate_pods(settings).map_err(|e| fail(400, e.to_string()))?;
+        fleet_proto::model::v1::RegisterAppRequest::validate_isolation(settings).map_err(|e| fail(400, e.to_string()))?;
         if !self.inner.lock().workers.values().any(|w| w.report.supports_runtime(Entry(&target))) {
             return Err(fail(409, if set.contains_key("runtime") { "no node supports the selected runtime" }
                 else { "no node supports the selected runtime services" }));
