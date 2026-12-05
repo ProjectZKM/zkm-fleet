@@ -68,10 +68,10 @@ impl WorkloadController {
             .filter(|(_, w)| !w.ended && now() - w.seen < self.fleet.cfg.node_stale_secs as f64)
             .flat_map(|(id, w)| w.report.runtime_instances.iter().map(move |r| (id, r)))
             .filter_map(|(id, r)| {
-                let spec = &i.deployments.get(&format!("{id}-{}", r.entry_name))?.spec;
-                fleet_proto::workload::Entry(spec).native_access().then(|| crate::openshell::Reservation {
+                let (spec, _) = admitted(&i, id, &r.entry_name, &r.execution.namespace, &r.execution.allocation_id).ok()?;
+                fleet_proto::workload::Entry(&spec).native_access().then(|| crate::openshell::Reservation {
                     execution: crate::policy_gateway::identity(r.execution.clone()),
-                    spec: spec.0.clone(),
+                    spec,
                     gpus: r.gpu_ids.clone(),
                 })
             })
@@ -80,6 +80,16 @@ impl WorkloadController {
     pub(crate) fn app_exists(&self, namespace: &str, app: &str) -> bool {
         self.inner.read().apps.get(app).is_some_and(|a| !a.removed && a.namespace == namespace)
     }
+}
+
+/// What a native runtime instance of `entry` on `worker` must launch, and the quota allocation
+/// it runs under: a pod's own (`allocation_id` its key), or its deployment's entry.
+fn admitted(i: &WorkloadState, worker: &str, entry: &str, namespace: &str, allocation_id: &str) -> Result<(Value, String)> {
+    let deployment = i.deployments.get(&format!("{worker}-{entry}")).ok_or(Error::Rejected)?;
+    if deployment.entry().pods().is_some() {
+        return super::pods::native_pod_launch(i, worker, entry, namespace, allocation_id).ok_or(Error::Rejected);
+    }
+    Ok((deployment.spec.0.clone(), format!("deployment:{worker}-{entry}")))
 }
 
 fn owner<'a>(
@@ -188,11 +198,12 @@ impl WorkloadController {
         {
             return false;
         }
-        if self
-            .fleet
-            .policy_allocation_admits(&execution.namespace, &format!("deployment:{worker_id}-{}", instance.entry_name))
-            .is_err()
-        {
+        let Ok((_, allocation)) =
+            admitted(i, worker_id, &instance.entry_name, &execution.namespace, &execution.allocation_id)
+        else {
+            return false;
+        };
+        if self.fleet.policy_allocation_admits(&execution.namespace, &allocation).is_err() {
             return false;
         }
         crate::openshell::services_ready(self, instance, &worker.session)
@@ -273,11 +284,8 @@ impl WorkloadController {
             .find(|r| crate::policy_gateway::identity(r.execution.clone()) == *e)
             .ok_or(Error::Rejected)?;
         intent(&i, worker_id, worker, &instance.entry_name, e)?;
-        let deployment = i
-            .deployments
-            .get(&format!("{worker_id}-{}", instance.entry_name))
-            .ok_or(Error::Rejected)?;
-        let spec = &deployment.spec;
+        let (spec, allocation) = admitted(&i, worker_id, &instance.entry_name, &e.namespace, &e.allocation_id)?;
+        let spec = &spec;
         if !fleet_proto::workload::Entry(spec).native_access() {
             return Err(Error::Rejected);
         }
@@ -320,6 +328,10 @@ impl WorkloadController {
                 || spec.get("mounts").map_or(Some(Vec::new()), |m| {
                     serde_json::from_value::<Vec<trusted_shim::runtime::DurableMount>>(m.clone()).ok()
                 }).as_ref() != Some(&r.mounts)
+                // And exactly a pod's own disk.
+                || spec.get("disks").map_or(Some(Vec::new()), |d| {
+                    serde_json::from_value::<Vec<trusted_shim::disk::Disk>>(d.clone()).ok()
+                }).as_ref() != Some(&r.disks)
             {
                 return Err(Error::Rejected);
             }
@@ -352,10 +364,7 @@ impl WorkloadController {
                 return Err(Error::Rejected);
             }
         }
-        self.fleet.policy_allocation_admits(
-            &e.namespace,
-            &format!("deployment:{worker_id}-{}", instance.entry_name),
-        )?;
+        self.fleet.policy_allocation_admits(&e.namespace, &allocation)?;
         Ok((worker_id.to_owned(), instance.clone(), worker.session.clone()))
     }
 
@@ -428,8 +437,9 @@ impl WorkloadController {
                 && e.generation == execution.generation
                 && e.node_id == execution.node_id
         });
-        let entry = if let Some(instance) = instance {
-            instance.entry_name.as_str()
+        let (entry, allocation) = if let Some(instance) = instance {
+            let entry = instance.entry_name.as_str();
+            (entry, admitted(&i, worker_id, entry, &execution.namespace, &execution.allocation_id)?.1)
         } else {
             if i.policy_preparations.get(&preparation_key(execution)?) != Some(execution)
                 || worker.report.runtime_instances.iter().any(|r| {
@@ -441,12 +451,10 @@ impl WorkloadController {
             {
                 return Err(Error::Rejected);
             }
-            pending_entry(&i, worker_id, execution)?
+            let entry = pending_entry(&i, worker_id, execution)?;
+            (entry, format!("deployment:{worker_id}-{entry}"))
         };
         intent(&i, worker_id, worker, entry, execution)?;
-        self.fleet.policy_allocation_admits(
-            &execution.namespace,
-            &format!("deployment:{worker_id}-{entry}"),
-        )
+        self.fleet.policy_allocation_admits(&execution.namespace, &allocation)
     }
 }

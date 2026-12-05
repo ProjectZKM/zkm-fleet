@@ -106,10 +106,14 @@ def launch_spec(pod: Pod, template: dict[str, Any], cluster: ControlPlaneConfig,
     """What a start of `pod` runs: its template (the app's, with the pod's own launch
     over it, as the scheduler sends it) with the pod's own environment and shape, and its disk."""
     shape = pod.shape
+    limits = {"cpus": shape.cpus, "cpu_limit": shape.cpu_limit, "memory_gb": shape.memory_gb,
+              "memory_limit_gb": shape.memory_limit_gb}
+    if template.get("extensions") or template.get("access_policy_sha256") is not None:
+        # A policy-bound pod: the scheduler launches it with its shape's limits, and its node
+        # reserves what the scheduler counts, its CPUs and its memory limit.
+        limits = {"cpus": shape.cpus, "memory_gb": shape.memory_limit_gb}
     entry = {**template, "name": pod.app, "replicas": 0, "gpus": 0,
-             "env": {**template.get("env", {}), **pod.env, **(env_once or {})},
-             "cpus": shape.cpus, "cpu_limit": shape.cpu_limit, "memory_gb": shape.memory_gb,
-             "memory_limit_gb": shape.memory_limit_gb}
+             "env": {**template.get("env", {}), **pod.env, **(env_once or {})}, **limits}
     app = AppSpec.load(entry)
     if app.pods is None:
         raise ValueError(f"{pod.app}: its revision {pod.revision[:12]} is not an app with pods")

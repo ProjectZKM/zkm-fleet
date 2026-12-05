@@ -855,6 +855,9 @@ class AppSpec(Record):
                 and (self.memory_gb is None or self.memory_limit_gb >= self.memory_gb)):
             raise ModelError("memory_limit_gb must be at least 6 MiB and at least memory_gb, which the node reserves")
         if self.native_access:
+            # A policy-bound pod runs as its policy's user, which owns its disk, with its
+            # shape's resources and no host port; its app's entry gives none of them.
+            pod = self.pods is not None
             if (len(self.mounts) > MAX_NATIVE_ATTACHMENTS
                     or len({m.name for m in self.mounts}) != len(self.mounts)
                     or len({m.target for m in self.mounts}) != len(self.mounts)):
@@ -862,12 +865,14 @@ class AppSpec(Record):
             # Whole GPUs only: shim attaches exactly the device ids the node's ledger claimed.
             if (self.gpus or self.mounts) and self.runtime.driver not in ("docker", "openshell"):
                 raise ModelError("native GPUs and durable mounts require a non-TEE driver")
-            if (not 0 <= self.gpus <= MAX_NATIVE_ATTACHMENTS or self.gpus != int(self.gpus) or not 0 < self.cpus <= 2**32 / 1000 or self.cpus != int(self.cpus)
-                    or not self.memory_gb or not 6 * 1024**2 <= self.memory_gb * 2**30 < 2**64
+            if (not 0 <= self.gpus <= MAX_NATIVE_ATTACHMENTS or self.gpus != int(self.gpus)
+                    or not pod and (not 0 < self.cpus <= 2**32 / 1000 or self.cpus != int(self.cpus)
+                                    or not self.memory_gb or not 6 * 1024**2 <= self.memory_gb * 2**30 < 2**64)
                     # A native node holds no application credential: callers send their own.
                     or any(rule.bearer_env for rule in self.ingress.values())
                     or self.volumes or self.shm_gb is not None
-                    or any(v is not None for v in (self.port_base, self.entrypoint, self.user, self.workdir))
+                    or any(v is not None for v in (self.entrypoint, self.workdir))
+                    or not pod and (self.port_base is not None or self.user is not None)
                     # `control` is the logs-only service beside an application service.
                     or self.services and all(s == "control" for s in self.services)
                     or self.service_protocol is ServiceProtocol.TCP and (
@@ -907,11 +912,11 @@ class AppSpec(Record):
         if self.isolation is not None and (self.runtime.driver != "docker" or self.native_access):
             raise ModelError("isolation applies to shim Docker")
         if self.pods is not None:
-            if (self.kind is not AppRuntime.APP or self.runtime.driver != "docker" or self.native_access or self.gpus
+            if (self.kind is not AppRuntime.APP or self.runtime.driver != "docker" or self.gpus or self.mounts
                     or self.replicas not in (0, 1) or self.user is not None and not pod_user(self.user)
-                    or self.port_base != 0 or self.container_port is None or self.extensions):
-                raise ModelError(f"{self.name}: pods run on shim Docker as kind: app, without GPUs, replicas or "
-                                 "extensions, as a numeric user uid:gid other than root that owns their disks (the "
+                    or self.port_base != 0 or self.container_port is None):
+                raise ModelError(f"{self.name}: pods run on shim Docker as kind: app, without GPUs, mounts or "
+                                 "replicas, as a numeric user uid:gid other than root that owns their disks (the "
                                  "app's or each pod's own), and port_base 0 with the container_port they listen on")
             # An app with pods runs no replicas.
             self.replicas = 0

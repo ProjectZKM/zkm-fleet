@@ -167,3 +167,19 @@ def test_a_pod_runs_the_template_the_scheduler_sends_which_needs_an_image_and_a_
     spec = launch_spec(pod(), own, CLUSTER)
     assert (spec.app.image, spec.app.user, spec.app.entrypoint, spec.app.health_path, spec.app.pods.disk_target) == (
         "openclaw:1", "1000:1000", "sh", "/ready", "/home/node")
+
+
+def test_a_policy_bound_pod_reserves_its_shape_and_the_scheduler_launches_it():
+    bound = {**TEMPLATE, "access_policy_sha256": "a" * 64, "services": ["app"]}
+    shape = PodShape(cpus=2, cpu_limit=4, memory_gb=1, memory_limit_gb=2, disk_gb=5)
+    spec = launch_spec(replace(pod(), shape=shape), bound, CLUSTER)
+    assert spec.app.native_access and spec.app.pods is not None
+    # Its node reserves what the scheduler counts; the launch's limits are the scheduler's.
+    assert (spec.app.cpus, spec.app.memory_gb, spec.app.cpu_limit, spec.app.memory_limit_gb) == (2, 2, None, None)
+    assert spec.disk_bytes == disk_image_bytes(5, 8192)
+    assert shim.POD_NATIVE_DISKS_CAPABILITY in shim.required_capabilities(spec)
+    assert isinstance(shim.replica(None, spec, []), shim.ProvisionedReplica)
+    # It runs its image's own entrypoint and workdir, as its policy's user; no mounts.
+    for field, value in (("entrypoint", "sh"), ("workdir", "/w"), ("mounts", [{"name": "d", "target": "/d"}])):
+        with pytest.raises(ModelError):
+            AppSpec.load({**bound, field: value})

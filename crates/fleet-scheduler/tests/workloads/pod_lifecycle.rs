@@ -341,3 +341,69 @@ async fn a_pod_carries_its_own_launch_over_a_template_without_image_or_user() {
     let (status, moved) = call(&c, "PUT", &path("a1", ""), json!({"env":{"A":"2"}})).await;
     assert_eq!((status, &moved["latest"]), (StatusCode::OK, &json!(true)), "{moved}");
 }
+
+#[tokio::test]
+async fn a_policy_bound_pod_is_launched_as_its_own_record_says() {
+    let (_dir, c, ns) = setup().await;
+    let mut node = pods_node(&ns);
+    node.runtime_capabilities.extend(["shim-network-v1", "shim-openshell-services-v1", fleet_proto::workload::POD_NATIVE_DISKS_CAPABILITY].map(String::from));
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let mut spec = agents_spec();
+    (spec["extensions"], spec["services"], spec["env"]) = (json!({"example-v1":{"mode":"shared"}}), json!(["app"]), json!({"A":"template"}));
+    let (status, app) = call(&c, "POST", &format!("/apps?namespace={ns}"), json!({"name":"agents","spec":spec})).await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let path = |key: &str, action: &str| format!("/apps/agents/pods/{key}{action}?namespace={ns}");
+    // A pod gives payloads only for the extensions its app names, and runs its image's own entrypoint.
+    for body in [json!({"shape":"small","extensions":{"other-v1":{}}}), json!({"shape":"small","entrypoint":"sh"})] {
+        assert_eq!(call(&c, "PUT", &path("a1", ""), body.clone()).await.0, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let own = json!({"shape":"small","env":{"B":"pod"},"extensions":{"example-v1":{"mode":"own"}}});
+    let (status, a1) = call(&c, "PUT", &path("a1", ""), own).await;
+    assert_eq!(status, StatusCode::CREATED, "{a1}");
+    let create = c.inner.lock().commands.open().find(|o| o.created().is_some()).cloned().unwrap();
+    let mut entry = create.created().unwrap().0.clone();
+    (entry["ready"], entry["cleaned"], entry["app"]) = (json!(true), json!(true), json!("agents"));
+    node.apps = vec![entry.clone().into()];
+    node.results = vec![CommandResult { id: create.id.clone(), result: json!({}).into(), error: None }];
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    c.inner.lock().apps.get_mut("agents").unwrap().set_disabled(false);
+    c.inner.lock().deployments.get_mut("agents-node-agents").unwrap().disabled = false;
+    entry["disabled"] = json!(false);
+    node.apps = vec![entry.into()];
+    node.results.clear();
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    // Fleet holds its launch to what it keeps of it, which a one-off environment is not.
+    assert_eq!(call(&c, "POST", &path("a1", "/start"), json!({"env_once":{"T":"x"}})).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(call(&c, "POST", &path("a1", "/start"), json!({})).await.0, StatusCode::ACCEPTED);
+    c.advance_pods().await.unwrap();
+    let start = pod_command(&c, "a1").unwrap();
+    assert_eq!(start.parameters["template"]["extensions"], json!({"example-v1":{"mode":"own"}}));
+    node.results = vec![CommandResult { id: start.id.clone(), result: json!({"pod":"a1","state":"starting","generation":1}).into(), error: None }];
+
+    // Its node reports its reservation: Fleet launches its pod's environment, its shape's
+    // limits and its disk, under its pod's quota.
+    let instance = |ready: bool| json!({"entry_name":"agents","ready":ready,"services":if ready { json!(["app"]) } else { json!([]) },
+        "execution":{"namespace":ns,"workload":"agents","allocation_id":"a1","lease_id":start.id,"generation":1,"node_id":"agents-machine"}});
+    node.runtime_instances = serde_json::from_value(json!([instance(false)])).unwrap();
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let [r] = <[_; 1]>::try_from(c.native_reservations()).ok().expect("one reservation");
+    assert_eq!(r.execution.allocation_id, "a1");
+    assert_eq!(r.spec["env"], json!({"A":"template","B":"pod","HOME":"/home/agent","TMPDIR":"/home/agent"}));
+    assert_eq!((&r.spec["cpus"], &r.spec["memory_gb"], &r.spec["extensions"]), (&json!(1.0), &json!(1.0), &json!({"example-v1":{"mode":"own"}})));
+    let bytes = fleet_proto::workload::disk_image_bytes(1.0, fleet_proto::workload::DEFAULT_BYTES_PER_INODE);
+    assert_eq!(r.spec["disks"], json!([{"name":"home","target":"/home/agent","bytes":bytes,"bytes_per_inode":fleet_proto::workload::DEFAULT_BYTES_PER_INODE}]));
+
+    // Ready on its node, it is reachable only once its policy route is: here there is none.
+    node.results.clear();
+    node.pods = vec![serde_json::from_value(json!({"app":"agents","key":"a1","state":"running","revision":start.parameters["revision"],
+        "generation":1,"updated_at":10.0})).unwrap()];
+    node.runtime_instances = serde_json::from_value(json!([instance(true)])).unwrap();
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let (_, a1) = call(&c, "GET", &path("a1", ""), Value::Null).await;
+    assert_eq!(a1["state"], "running", "{a1}");
+    assert!(a1["runtime_instance"].is_null(), "{a1}");
+
+    // A pod that is not to run has no launch.
+    assert_eq!(call(&c, "POST", &path("a1", "/stop"), json!({})).await.0, StatusCode::ACCEPTED);
+    assert!(c.native_reservations().is_empty());
+}

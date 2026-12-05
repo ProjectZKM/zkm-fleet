@@ -367,7 +367,7 @@ Its spec sets `pods`, and no `replicas` (or 0) and no `gpus` (or 0):
   `memory_gb` (at most its limit), and `bytes_per_inode` (a power of two from 1024 to
   65536, default 8192): its disk has one file slot per that many bytes, so 8192 gives a
   5 GiB disk about 655000 files. Shape names are lowercase letters, digits and `-`.
-- It runs on shim Docker as `kind: app`, without extensions or a native policy, on
+- It runs on shim Docker as `kind: app`, without mounts, on
   `port_base: 0` with a `container_port`. Its `image` and `user` may be left to its pods,
   each of which then gives its own: the app's owner creates it without an administrator.
   A `user` is numeric (`uid:gid`, neither of them 0) and owns the pod's disk.
@@ -380,7 +380,7 @@ and a user. Any public image its owner names may run: before each new generation
 node pulls the image with no registry login, and refuses the start when that pull
 fails, so a pod never runs an image the node holds but no registry gives anyone, or one
 only the node's own login can pull. The pod still runs with the app's isolation, no
-extensions or volumes, and its own disk only. Its `user` and `disk_target`
+volumes, and its own disk only. Its `user` and `disk_target`
 are what its disk was made for, so once it has started they can't change (409), whether
 by the pod's launch or by a latest revision.
 
@@ -415,16 +415,30 @@ holds it, then as its node reports it), `generation`, `error`, `exit`,
 `env_once_keys`, `created_at` and `runtime_instance`. `env_once` is sent to its node with that one start
 and kept nowhere else; the node keeps only its names.
 
+**A policy-bound pod.** An app with pods may set `access_policy_sha256` or `extensions`,
+which an administrator sets as for any app. Its pods are then policy-bound: the scheduler
+launches each through OpenShell under the app's policy, as it does a policy-bound app's
+replicas, with the pod's environment, its shape's limits (`cpu_limit`, or `cpus`
+without one, and `memory_limit_gb`) and its disk, which its node's shim mounts and binds
+at `disk_target`. A pod may give its own payload for an extension its app names,
+`"extensions": {"NAME": {...}}` in its `PUT`, which replaces the app's for that pod;
+a payload for an extension the app does not name is refused (400). The app's policy must
+run the pod as its `user`: `process.run_as_user` and `run_as_group` are the pod's numeric
+uid and gid, which own its disk, or the launch is refused. A policy-bound pod runs its
+image's own entrypoint and workdir (400 for `entrypoint` or `workdir`), and takes no
+`env_once` (400): Fleet launches it only as its record says. Its node also reports
+`shim-openshell-disks-v1`.
+
 **Reaching a pod.** While a pod runs ready on a live node, its `runtime_instance` is
 `{execution, services}`: the execution identity (`namespace`, `workload` the app,
 `allocation_id` its key, `lease_id`, `generation`, `node_id`) and the app's services the
-data router reaches it by, as the app's `runtime_instances` also list it. Otherwise it is
-null. Each start is a new generation, and so a new route: an owner reads the pod again
+data router reaches it by, as the app's `runtime_instances` also list it; a
+policy-bound pod's once its policy route is ready too. Otherwise it is null. Each start is a new generation, and so a new route: an owner reads the pod again
 after a start, and never reaches a pod by its node's address. A node's full listing without a
 pod it held marks the pod `failed`; starting it creates it anew.
 
 **Placement and room.** A new pod goes, for good, to the live, ready node that
-reports `shim-pods-v1` and the app's runtime, is not draining, has room for its disk,
+reports `shim-pods-v1` (and `shim-openshell-disks-v1` for a policy-bound pod) and the app's runtime, is not draining, has room for its disk,
 and has room for the most pods of its shape running. Its node creates the app's
 entry the first time. A pod's disk claims `disk_image_bytes(disk_gb, bytes_per_inode)`
 of its node's disk budget, `ceil(disk_gb × 2³⁰ × (1 + 256 / bytes_per_inode + 0.0175) / 2²⁰)`

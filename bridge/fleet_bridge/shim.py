@@ -44,6 +44,8 @@ LOG_LIMIT = {"bytes": 16 * 2**20, "files": 3}
 # A node whose shim isolates containers: capabilities, privileges, processes,
 # a read-only root, rotated logs and the isolated network.
 ISOLATION_CAPABILITY = "shim-isolation-v1"
+# A node that runs policy-bound pods too: its shim mounts their disks for the native driver.
+POD_NATIVE_DISKS_CAPABILITY = "shim-openshell-disks-v1"
 # A node that runs pods: an isolating shim with image-file disks, and a disk budget.
 PODS_CAPABILITY = "shim-pods-v1"
 # The CPU weight of a container that reserves no CPU (`cpus: 0`), Docker's
@@ -125,6 +127,8 @@ def required_capabilities(spec: AppReplicaSpec) -> set[str]:
     required = {required_capability(spec)}
     if app.native_access and (app.gpus or app.mounts):
         required.add("shim-openshell-attachments-v1")
+    if app.native_access and app.pods:
+        required.add(POD_NATIVE_DISKS_CAPABILITY)
     if app.native_access and (app.ingress or "control" in app.services):
         required.add("shim-openshell-ingress-v1")
     if app.runtime.driver == "docker":
@@ -202,6 +206,9 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
                 native.append("shim-openshell-provisioning-v1")
                 if "openshell-attachments-v1" in features:
                     native.append("shim-openshell-attachments-v1")
+                # A policy-bound pod's disk, which the shim's helper mounts and the native driver binds.
+                if "openshell-disks-v1" in features and config.disk_budget_gb > 0:
+                    native.append(POD_NATIVE_DISKS_CAPABILITY)
                 if config.shim_network and upstream and "openshell-service-health-v1" in features:
                     native.append("shim-openshell-services-v1")
                     if "openshell-tcp-services-v1" in features:

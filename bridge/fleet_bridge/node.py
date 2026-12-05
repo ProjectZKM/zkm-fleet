@@ -604,6 +604,8 @@ class NodeExecutor:
         capabilities = shim.capabilities(cfg.cluster)
         candidate = replace(pod, revision=revision, env=env, shape=shape)
         spec = launch_spec(candidate, template, cfg.cluster, env_once)
+        if spec.app.native_access and env_once:
+            raise ValueError("a policy-bound pod starts with its own environment only, without env_once")
         if missing := shim.required_capabilities(spec) - set(capabilities):
             raise ValueError(f"node does not run pods: it lacks {', '.join(sorted(missing))}")
         disk = self.ledger.get(pod.disk_holder)
@@ -975,13 +977,21 @@ class NodeExecutor:
                     lock.release()
         runtime_instances = []
         for pod in pods:
-            health = self.supervisor.health(pod.name) if pod.state == "running" else None
+            health = self.supervisor.health(pod.name) if pod.name in running else None
             configured = next((a for a in cfg.apps if a.name == pod.app), None)
-            if health is not None and health.is_ready and health.execution is not None and configured is not None:
-                record = self.runtimes.read(pod.name)
-                if record is not None and not record.cleaned and record.execution == health.execution:
-                    runtime_instances.append(RuntimeInstance(entry_name=pod.app, execution=health.execution,
-                                                             ready=True, services=list(configured.services)).dump())
+            if health is None or health.execution is None or configured is None:
+                continue
+            record = self.runtimes.read(pod.name)
+            if record is None or record.cleaned or record.execution != health.execution:
+                continue
+            if health.allocation_reserved:
+                # A policy-bound pod's reservation, ready or not: the scheduler launches it.
+                runtime_instances.append(RuntimeInstance(entry_name=pod.app, execution=health.execution,
+                    ready=health.is_ready, services=list(configured.services) if health.is_ready else [],
+                    native_observation_base64=health.native_observation_base64, gpu_ids=health.gpus).dump())
+            elif health.is_ready and pod.state == "running":
+                runtime_instances.append(RuntimeInstance(entry_name=pod.app, execution=health.execution,
+                                                         ready=True, services=list(configured.services)).dump())
         for app in apps:
             names = [f"{app['name']}-{i}" for i in range(app.get("replicas", 1))]
             if app.get("pods"):
