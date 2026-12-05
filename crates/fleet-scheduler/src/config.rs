@@ -62,7 +62,14 @@ pub struct PolicyGatewayConfig {
 #[serde(deny_unknown_fields)]
 pub struct OpenShellConfig {
     /// Same-host private Unix socket selected in the stock gateway config.
+    /// Unused when the gateway is embedded.
+    #[serde(default)]
     pub compute_socket: PathBuf,
+    /// Run the OpenShell gateway inside this scheduler, with these arguments
+    /// (for example `--config /etc/fleet/openshell/gateway.toml`), instead of
+    /// serving a separate gateway over `compute_socket`.
+    #[serde(default)]
+    pub embedded_args: Option<Vec<String>>,
     /// Exact versioned resource-admission acknowledgement of the native driver.
     pub admission_policy: String,
     /// Authenticated stock gateway API used to observe policy readiness.
@@ -178,7 +185,7 @@ impl SchedulerConfig {
                     "invalid preflight proof-network configuration");
             }
             if let Some(o) = &policy.openshell {
-                anyhow::ensure!(o.compute_socket.is_absolute() && !o.admission_policy.is_empty()
+                anyhow::ensure!((o.embedded_args.is_some() || o.compute_socket.is_absolute()) && !o.admission_policy.is_empty()
                     && policy.preflight.is_some(), "OpenShell requires a private socket, admission policy and remote proof network");
                 if let Some(g) = &o.gateway { g.validate()?; }
             }

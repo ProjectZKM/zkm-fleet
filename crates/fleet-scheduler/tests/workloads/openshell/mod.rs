@@ -776,3 +776,46 @@ async fn startup(forged: bool, stock: bool, driver: &str) {
     native_task.abort();
     http.abort();
 }
+
+/// The OpenShell gateway runs inside the scheduler, with Fleet's driver in-process:
+/// it starts, answers its health check, and stops when the scheduler says so. Its
+/// health listener starts only after the compute runtime is built, which asks the
+/// in-process driver for its capabilities, so an answer means Fleet's driver answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embedded_gateway_starts_with_fleets_driver_and_stops_on_request() {
+    let (dir, c, _report, _policy, _request) = policy_setup_with_inventory("openshell", |_| {}).await;
+    let mut c = Arc::try_unwrap(c).ok().unwrap();
+    let p = Arc::get_mut(c.policy.as_mut().unwrap()).unwrap();
+    p.openshell = Some(Arc::new(
+        crate::openshell::Launches::open(&dir.path().join("launches"), admission()).unwrap(),
+    ));
+    let c = Arc::new(c);
+    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let (port, health) = (free(), free());
+    let config = dir.path().join("gateway.toml");
+    std::fs::write(&config, "[openshell]\nversion = 2\n[openshell.gateway.auth]\nallow_unauthenticated_users = true\n").unwrap();
+    let args = vec![
+        "--config".to_string(), config.display().to_string(),
+        "--disable-tls".into(),
+        "--db-url".into(), format!("sqlite://{}?mode=rwc", dir.path().join("gateway.db").display()),
+        "--port".into(), port.to_string(),
+        "--health-port".into(), health.to_string(),
+    ];
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let gateway = tokio::spawn(crate::openshell::serve_embedded(c.clone(), args,
+        Box::pin(async move { let _ = stopped.await; })));
+    let http = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{health}/healthz");
+    let mut healthy = false;
+    for _ in 0..300 {
+        if gateway.is_finished() { break; }
+        if http.get(&url).send().await.is_ok_and(|r| r.status() == 200) { healthy = true; break; }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !healthy && gateway.is_finished() {
+        panic!("the embedded gateway exited: {:?}", gateway.await.unwrap());
+    }
+    assert!(healthy, "the embedded gateway never answered {url}");
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), gateway).await.expect("it stops").unwrap().unwrap();
+}

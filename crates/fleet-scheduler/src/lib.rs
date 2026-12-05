@@ -133,10 +133,15 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         if let Some(observer) = readiness_observer { observer.run(readiness_controller).await; }
         std::future::pending::<()>().await;
     };
-    let compute_socket = cfg.policy_gateway.as_ref().and_then(|p| p.openshell.as_ref()).map(|o| o.compute_socket.clone());
+    let openshell_cfg = cfg.policy_gateway.as_ref().and_then(|p| p.openshell.as_ref()).cloned();
     let compute_loop = async move {
-        if let Some(path) = compute_socket { return openshell::serve(compute_controller,path).await; }
-        std::future::pending::<anyhow::Result<()>>().await
+        match openshell_cfg {
+            // The gateway lives as long as the scheduler: the select below drops it on exit.
+            Some(o) if o.embedded_args.is_some() => openshell::serve_embedded(compute_controller,
+                o.embedded_args.unwrap_or_default(), Box::pin(std::future::pending())).await,
+            Some(o) => openshell::serve(compute_controller, o.compute_socket).await,
+            None => std::future::pending::<anyhow::Result<()>>().await,
+        }
     };
     let receipt_loop = async move {
         if let Some(policy) = policy { policy.receipt_loop().await; }
