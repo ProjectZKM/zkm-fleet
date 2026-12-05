@@ -925,8 +925,11 @@ def pod_app(**fields):
 
 
 @pytest.fixture
-def agents(executor):
+def agents(executor, monkeypatch):
     configure(executor, pod_app())
+    # The images its pods' starts pull, as anyone may.
+    executor.pulls = []
+    monkeypatch.setattr(shim, "pull_public", lambda name, image: executor.pulls.append((name, image)))
     return executor
 
 
@@ -969,6 +972,25 @@ def test_a_pod_started_again_unchanged_is_left_as_it_is(agents):
     set_pod(agents, "s1")
     assert set_pod(agents, "s2") == ({"pod": "m1", "state": "starting", "generation": 1}, None)
     assert agents.runtimes.read("agents@m1").execution.lease_id == "s1" and not agents.invoked
+
+
+def test_each_new_generation_of_a_pod_first_pulls_its_image_as_anyone_may(agents, monkeypatch):
+    set_pod(agents, "s1")
+    set_pod(agents, "s2")
+    assert agents.pulls == [("agents@m1", "agent:1")], "an unchanged pod is left as it is"
+    set_pod(agents, "s3", env={"A": "2"})
+    assert agents.pulls == [("agents@m1", "agent:1")] * 2
+    # An image no registry gives anyone does not run, whatever the node holds: the pod
+    # runs on as it was, and nothing is claimed or bound for it.
+    def refused(name, image):
+        raise RuntimeError(f"{name}: could not pull image {image}: pull access denied")
+    monkeypatch.setattr(shim, "pull_public", refused)
+    result, error = set_pod(agents, "s4", env={"A": "3"})
+    assert "pull access denied" in error
+    assert agents.runtimes.read("agents@m1").execution.generation == 2 and agents.supervisor.names() == {"agents@m1"}
+    result, error = set_pod(agents, "n1", key="m2")
+    assert "pull access denied" in error
+    assert agents.runtimes.read("agents@m2") is None and agents.ledger.get("pod:agents@m2") is None
 
 
 def test_a_changed_pod_runs_a_new_generation_on_the_same_disk(agents):

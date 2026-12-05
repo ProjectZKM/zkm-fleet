@@ -723,11 +723,13 @@ def image_present(image: str) -> bool:
         return False
 
 
-def pull_image(name: str, image: str, timeout: float = PULL_TIMEOUT_S) -> None:
-    """Fetches `image` into the shim's Docker within `timeout` seconds."""
+def pull_image(name: str, image: str, timeout: float = PULL_TIMEOUT_S, *, config: str | None = None) -> None:
+    """Fetches `image` into the shim's Docker within `timeout` seconds, with the registry
+    logins of Docker's client configuration `config` (the node user's by default)."""
+    env = _docker_env() if config is None else {**_docker_env(), "DOCKER_CONFIG": config}
     try:
         result = subprocess.run([*DOCKER, "pull", "--", image], capture_output=True, text=True,
-                                env=_docker_env(), timeout=timeout)
+                                env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"{name}: pulling image {image} did not finish within {timeout:g} s") from None
     except OSError as error:
@@ -735,6 +737,14 @@ def pull_image(name: str, image: str, timeout: float = PULL_TIMEOUT_S) -> None:
     if result.returncode != 0:
         detail = (result.stderr.strip() or result.stdout.strip())[-500:]
         raise RuntimeError(f"{name}: could not pull image {image}: {detail or f'docker pull exited with {result.returncode}'}")
+
+
+def pull_public(name: str, image: str, timeout: float = PULL_TIMEOUT_S) -> None:
+    """Fetches `image` as anyone may: with no registry login, so only a public image
+    comes, whatever the node is logged in to. A pod's image is pulled so before each of
+    its generations, and an image the node holds but no registry serves never runs."""
+    with tempfile.TemporaryDirectory(prefix="fleet-docker-") as config:
+        pull_image(name, image, timeout, config=config)
 
 
 # How long connecting to Docker and its first answer may take; a followed log
@@ -1027,7 +1037,7 @@ class ShimReplica(Replica):
         except RuntimeError as error:
             if not pull or image_present(self.spec.app.image):
                 raise self.launch_failed(error) from None
-        pull_image(name, self.spec.app.image)
+        (pull_public if self.spec.app.pods else pull_image)(name, self.spec.app.image)
         try:
             return self.call({"operation": "launch", "request": self.request})
         except ShimRejected:

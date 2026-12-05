@@ -376,8 +376,11 @@ Its spec sets `pods`, and no `replicas` (or 0) and no `gpus` (or 0):
 `command`, `workdir`, `user`, `health_path` and `disk_target`, each checked as the app's
 own is; one it leaves out comes from its revision's template. What it runs is that
 template with its launch over it, its **effective template**, which must give an image
-and a user. Any image its owner names may run: the pod still runs with the app's
-isolation, no extensions or volumes, and its own disk only. Its `user` and `disk_target`
+and a user. Any public image its owner names may run: before each new generation its
+node pulls the image with no registry login, and refuses the start when that pull
+fails, so a pod never runs an image the node holds but no registry gives anyone, or one
+only the node's own login can pull. The pod still runs with the app's isolation, no
+extensions or volumes, and its own disk only. Its `user` and `disk_target`
 are what its disk was made for, so once it has started they can't change (409), whether
 by the pod's launch or by a latest revision.
 
@@ -397,7 +400,7 @@ and is refused (409) otherwise. An app with pods is deleted once they are, and i
 
 | Command | Route | Effect |
 |---|---|---|
-| `fleetctl pod put APP KEY --shape S [--env K=V] [--label K=V] [--image I] [--entrypoint E] [--command JSON] [--workdir W] [--user U] [--health-path P] [--disk-target D] [--reset FIELD]` | `PUT /apps/APP/pods/KEY` with `{shape, env, labels}` and launch fields | Creates a pod, stopped (201), or changes its settings (200), which a running pod takes at once: a new environment, shape or launch starts a new generation. A change keeps what it does not give; a launch field set to `null` (`--reset`) returns to the template's |
+| `fleetctl pod put APP KEY --shape S [--env K=V] [--label K=V] [--image I] [--entrypoint E] [--command JSON] [--workdir W] [--user U] [--health-path P] [--disk-target D] [--reset FIELD]` | `PUT /apps/APP/pods/KEY` with `{shape, env, labels}` and launch fields | Creates a pod, stopped (201), or changes its settings (200), which a running pod takes at once: a new environment, shape or launch starts a new generation. A change keeps what it does not give; a launch field set to `null` (`--reset`) returns to the template's, `env` or `labels` set to `null` clears it, and a `null` shape is refused (400) |
 | `fleetctl pod start APP KEY [--env-once K=V] [--latest]` | `POST /apps/APP/pods/KEY/start` with `{env_once, revision: "latest"}` | Starts it, or starts it anew. 409 while the app is disabled; 503 with the reason when its node has no room |
 | `fleetctl pod stop APP KEY` | `POST /apps/APP/pods/KEY/stop` | Stops its container; its disk and record stay |
 | `fleetctl pod delete APP KEY` | `DELETE /apps/APP/pods/KEY` | Deletes it with its disk; 409 while it runs |
@@ -435,7 +438,10 @@ its container on the shim's isolated network, with its disk mounted at `disk_tar
 an ext4 image file of a hard size, so its writes stop there. Unless the app's entry sets
 `isolation`, a pod runs with a read-only root, a 64 MiB `/tmp`, every capability
 dropped, no new privileges and at most 16384 processes. A stop removes the generation's
-container and keeps the disk; a delete removes the disk too. A pod's container
+container and keeps the disk; a delete removes the disk too. The disk is its only
+writable place besides `/tmp`, so an image keeps its state under `disk_target`, where
+`HOME` and `TMPDIR` point. The disk stays on its node and is copied nowhere: the app's
+owner keeps what must outlive a lost node in its own storage. A pod's container
 starts again when it exits, as a replica's does. Pods count toward the app's `max` from their
 creation, and a running pod holds its shape's `cpus` of its namespace and tag quota
 (`pod:APP.KEY`) from its start until it stops or its start fails.
