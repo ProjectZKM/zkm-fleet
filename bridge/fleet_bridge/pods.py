@@ -48,6 +48,10 @@ def template_of(entry: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in entry.items() if k not in UNREVISED}
 
 
+
+# What a pod's report row carries of its last exit; the shim's status has more (`started_at`).
+EXIT_FIELDS = ("code", "oom_killed", "finished_at")
+
 @dataclass(kw_only=True)
 class Pod(Record):
     app: str
@@ -89,7 +93,8 @@ class Pod(Record):
         """Its report row."""
         return {"app": self.app, "key": self.key, "state": self.state, "revision": self.revision,
                 "generation": self.generation, **({"error": self.error} if self.error else {}),
-                **({"exit": self.exit} if self.exit else {}), "env_once_keys": self.env_once_keys,
+                **({"exit": {k: v for k, v in self.exit.items() if k in EXIT_FIELDS}} if self.exit else {}),
+                "env_once_keys": self.env_once_keys,
                 "updated_at": self.updated_at}
 
     def observe(self, state: str, *, error: str | None = None, exit: dict[str, Any] | None = None) -> bool:
