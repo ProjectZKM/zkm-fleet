@@ -49,18 +49,14 @@ def test_scheduler_health_check_allows_a_slow_start(control_compose):
 
 def test_the_embedded_openshell_gateway_is_reached_only_through_the_https_gateway(control_compose):
     services = control_compose["services"]
-    scheduler, gateway = services["scheduler"], services["gateway"]
+    scheduler = services["scheduler"]
     # The scheduler publishes only its loopback API; the gateway's 17670 stays on the network,
     # under the name its server certificate carries.
     assert [p["published"] for p in scheduler["ports"]] == ["9191"]
     assert scheduler["ports"][0]["host_ip"] == "127.0.0.1"
     assert scheduler["networks"]["fleet"]["aliases"] == ["openshell-gateway"]
-    # The OpenShell gateway trusts forwarded client certificates from this fixed address only.
-    assert gateway["networks"]["fleet"]["ipv4_address"] == "172.28.250.12"
     envoy = yaml.safe_load((ROOT / "deploy/gateway.yaml.in").read_text())
     hcm = envoy["static_resources"]["listeners"][0]["filter_chains"][0]["filters"][0]["typed_config"]
-    assert hcm["forward_client_cert_details"] == "SANITIZE_SET"
-    assert hcm["set_current_client_cert_details"] == {"cert": True}
     routes = hcm["route_config"]["virtual_hosts"][0]["routes"]
     assert {"prefix": "/openshell."} in [r["match"] for r in routes]
     assert next(r for r in routes if r["match"] == {"prefix": "/openshell."})["route"]["cluster"] == "openshell"

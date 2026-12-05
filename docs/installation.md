@@ -31,7 +31,7 @@ installation are kept, so a second prefix (a rehearsal or a test) never
 redirects your existing `fleetctl`. The installer prints the command to switch.
 Scheduler settings are in `etc/fleet.yaml`
 (see [fleet.example.yaml](../deploy/fleet.example.yaml)). Re-running the installer keeps
-the `compose.env` settings it doesn't own, such as `FLEET_GATEWAY_IP` and the
+the `compose.env` settings it doesn't own, such as `GATEWAY_BIND` and the
 `trustee` profile, and applies `deploy/docker-compose.override.yml`.
 
 ## Execution node
@@ -235,11 +235,11 @@ node's shim/driver creates workloads: the gateway has no Docker socket or Fleet
 administrator credentials. It runs only with the `policy_gateway.openshell` settings below.
 
 The gateway listens on port 17670 on the Compose network, where the scheduler also answers
-to `openshell-gateway`. Clients and remote supervisors reach it through the HTTPS gateway on
-port 8905, which sends every `/openshell.*` call there. That gateway verifies a client's
-certificate and passes it on in `x-forwarded-client-cert`; the OpenShell gateway accepts the
-header only from the HTTPS gateway's fixed address (`FLEET_GATEWAY_IP`, 172.28.250.12 by
-default) and verifies the certificate against its client CA again.
+to `openshell-gateway`. Users and agents never call it: they use Fleet's API, and the
+scheduler calls the gateway on their behalf as an operator, with its own client certificate
+on that internal listener. Remote supervisors reach the gateway through the HTTPS gateway on
+port 8905, which sends every `/openshell.*` call there; they authenticate with the bearer
+tokens the gateway mints for their sandboxes.
 
 After the control host install, create `$FLEET_ETC/openshell/` (`mkdir -m 700`) and
 prepare these files in it, none empty and all owned by the `FLEET_UID:FLEET_GID` in
@@ -262,9 +262,8 @@ public_key_path = "/etc/zkm-fleet/openshell/jwt.pub"
 kid_path = "/etc/zkm-fleet/openshell/jwt.kid"
 gateway_id = "fleet"
 [openshell.gateway.mtls_auth]
-enabled = true
+enabled = false
 operator_enabled = true
-trusted_proxies = ["172.28.250.12"]  # FLEET_GATEWAY_IP
 ```
 
 Use the reviewed proof guest and remote proof endpoint in the existing `fleet.yaml`
@@ -297,11 +296,9 @@ Then start the gateway, on a new or an upgraded control host:
 `openshell up` checks the files above and the `policy_gateway.openshell` block, recreates
 the scheduler, and waits for the scheduler's health check and then the gateway's on port
 8081. The scheduler stops if its gateway stops. A site that fronts the scheduler with its
-own proxy instead of the packaged Envoy routes `/openshell.` the same way: verify client
-certificates against Fleet's CA without requiring one, set `x-forwarded-client-cert` to
-`Cert="<URL-encoded PEM>"` for a verified certificate and remove it otherwise, give the
-proxy a fixed address and list it in `trusted_proxies`. Remote supervisors set their
-`grpc_endpoint` to the HTTPS gateway's address. HTTP/2 must be preserved. Nodes need
+own proxy instead of the packaged Envoy routes `/openshell.` the same way, over TLS to
+`openshell-gateway:17670`. Remote supervisors set their `grpc_endpoint` to the HTTPS
+gateway's address. HTTP/2 must be preserved. Nodes need
 outbound connections only. Application streams continue through the independent data
 router.
 

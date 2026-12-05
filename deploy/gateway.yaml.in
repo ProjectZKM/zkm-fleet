@@ -13,10 +13,6 @@ static_resources:
           '@type': type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
           stat_prefix: fleet
           codec_type: AUTO
-          # Replaces any client-sent x-forwarded-client-cert with the certificate this
-          # listener verified, if any; the OpenShell gateway trusts it from this address.
-          forward_client_cert_details: SANITIZE_SET
-          set_current_client_cert_details: { cert: true }
           stream_idle_timeout: 0s
           route_config:
             virtual_hosts:
