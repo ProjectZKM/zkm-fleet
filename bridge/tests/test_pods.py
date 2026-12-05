@@ -61,6 +61,10 @@ def test_observing_records_only_a_change():
     assert m.observe("running") and m.exit == {"code": 1, "oom_killed": False}
     row = m.row()
     assert row["state"] == "running" and row["exit"]["code"] == 1 and "error" not in row
+    # The report carries only the exit fields the node's report has.
+    exit = {"code": 0, "oom_killed": False, "finished_at": "2026-12-05T08:53:02Z", "started_at": "2026-12-05T08:51:10Z"}
+    assert m.observe("stopped", exit=exit) and m.exit == exit
+    assert m.row()["exit"] == {"code": 0, "oom_killed": False, "finished_at": "2026-12-05T08:53:02Z"}
 
 
 def test_the_store_writes_reads_lists_and_deletes_pods(tmp_path):
