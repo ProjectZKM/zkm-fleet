@@ -84,8 +84,20 @@ impl Pod {
     fn up(&self) -> bool {
         self.desired == "running" || matches!(self.state.as_str(), "starting" | "running" | "stopping")
     }
-    fn value(&self, latest: &str) -> Value {
-        json!({"app": self.app, "key": self.key, "namespace": self.namespace, "tag": self.tag, "node": self.node,
+    /// Its runtime instance while it runs ready on a live node: the execution identity
+    /// (allocation `key`, its generation) and services the data router reaches it by.
+    fn instance(&self, i: &WorkloadState) -> Option<Value> {
+        if self.state != "running" {
+            return None;
+        }
+        let worker = i.workers.get(&self.node).filter(|w| !w.ended && w.report.ready && now() - w.seen < 30.0)?;
+        worker.report.runtime_instances.iter()
+            .find(|r| r.ready && r.entry_name == self.app && r.execution.namespace == self.namespace
+                && r.execution.allocation_id == self.key && r.execution.generation == self.generation)
+            .map(|r| json!({"execution": r.execution, "services": r.services}))
+    }
+    fn value(&self, latest: &str, i: &WorkloadState) -> Value {
+        json!({"runtime_instance": self.instance(i),"app": self.app, "key": self.key, "namespace": self.namespace, "tag": self.tag, "node": self.node,
             "shape": self.shape, "env": self.env.keys().collect::<Vec<_>>(), "labels": self.labels,
             "launch": self.launch, "revision": self.revision,
             "latest": self.revision == latest, "desired": self.desired,
@@ -630,14 +642,14 @@ impl WorkloadController {
             return Err(fail(400, format!("invalid pod key {key:?}: lowercase letters, digits and -, at most 63")));
         }
         let body = |limit| async move { to_bytes(request.into_body(), limit).await.map_err(anyhow::Error::from) };
-        let view = |m: &Pod| Json(m.value(&latest)).into_response();
+        let view = |m: &Pod| Json(m.value(&latest, &self.inner.lock())).into_response();
         match (method, key, path.get(1).copied()) {
             (&Method::GET, None, None) => {
                 let label = q.get("label").map(|l| l.split_once('=').unwrap_or((l, "")));
                 let i = self.inner.lock();
                 let pods: Vec<Value> = i.pods.values()
                     .filter(|m| m.app == app.name && label.is_none_or(|(k, v)| m.labels.get(k).is_some_and(|l| l == v)))
-                    .map(|m| m.value(&latest)).collect();
+                    .map(|m| m.value(&latest, &i)).collect();
                 Ok(Json(pods).into_response())
             }
             (&Method::GET, Some(key), None) => Ok(view(&self.pod(&app.name, key)?)),
