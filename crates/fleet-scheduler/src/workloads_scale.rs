@@ -257,7 +257,7 @@ impl WorkloadController {
     /// Settings an update may change on an app. The rest is identity, placement or the
     /// node's own configuration, or has its own operation (scale, enable/disable, priority).
     pub(super) const APP_SETTINGS: [&'static str; 20] = ["image", "env", "command", "user", "workdir", "volumes", "port_base",
-        "shm_gb", "memory_gb", "health_path", "stop_timeout_s", "ready_timeout_s", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "extensions", "members"];
+        "shm_gb", "memory_gb", "health_path", "stop_timeout_s", "ready_timeout_s", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "extensions", "pods"];
     // Apps can access host networking, storage and prover credentials. Changing
     // their executable or environment is as privileged as changing their mounts.
     pub(super) const ADMIN_APP_SETTINGS: [&'static str; 14] = ["image", "env", "command", "user", "workdir", "volumes", "port_base", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "extensions"];
@@ -357,16 +357,16 @@ impl WorkloadController {
                 "port_base" => value.as_u64().is_some_and(|v| v <= u16::MAX as u64),
                 "shm_gb" | "stop_timeout_s" | "container_port" => value.as_u64().is_some(),
                 "memory_gb" | "ready_timeout_s" => value.as_f64().is_some_and(|v| v.is_finite() && v > 0.0),
-                "members" => self.member_app(namespace, app).is_some(),
+                "pods" => self.pod_app(namespace, app).is_some(),
                 _ => return Err(fail(400, format!("{key} cannot be updated; settings: {}", Self::APP_SETTINGS.join(", ")))),
             };
             if !valid {
                 return Err(fail(400, format!("{key}: invalid value")));
             }
         }
-        // A member-mode app's settings are its template's: its next revision, which its members
+        // The settings of an app with pods are its template's: its next revision, which its pods
         // run from their next start with the latest revision. Nothing running changes.
-        if let Some(template) = self.unplaced(namespace, app).filter(|_| node.is_none()).or_else(|| self.member_app(namespace, app)) {
+        if let Some(template) = self.unplaced(namespace, app).filter(|_| node.is_none()).or_else(|| self.pod_app(namespace, app)) {
             return self.update_unplaced(template, set, apply);
         }
         let (key, mut intent) = self.deployment_to_change(namespace, app, node)?;
@@ -414,8 +414,8 @@ impl WorkloadController {
             .cloned()
     }
 
-    /// Settings for an app on no node yet, or a member-mode app, go into its template, which its
-    /// first placement or its members' next revision carries: no node is told. They are checked like a placed app's, against the nodes
+    /// Settings for an app on no node yet, or an app with pods, go into its template, which its
+    /// first placement or its pods' next revision carries: no node is told. They are checked like a placed app's, against the nodes
     /// there are.
     fn update_unplaced(&self, mut template: WorkloadTemplate, set: serde_json::Map<String, Value>, apply: bool) -> anyhow::Result<Value> {
         if set.get("runtime").is_some_and(|r| r != &json!({"executor":"shim","driver":"docker"})) && template.entry().is_prover() {
@@ -430,7 +430,7 @@ impl WorkloadController {
         if set.contains_key("memory_gb") || set.contains_key("runtime") {
             fleet_proto::model::v1::RegisterAppRequest::validate_resources(settings).map_err(|e| fail(400, e.to_string()))?;
         }
-        fleet_proto::model::v1::RegisterAppRequest::validate_members(settings).map_err(|e| fail(400, e.to_string()))?;
+        fleet_proto::model::v1::RegisterAppRequest::validate_pods(settings).map_err(|e| fail(400, e.to_string()))?;
         if !self.inner.lock().workers.values().any(|w| w.report.supports_runtime(Entry(&target))) {
             return Err(fail(409, if set.contains_key("runtime") { "no node supports the selected runtime" }
                 else { "no node supports the selected runtime services" }));
@@ -467,8 +467,8 @@ impl WorkloadController {
         if req.replicas.is_some_and(|r| r == 0 || r > 64) {
             return Err(fail(400, REPLICA_RANGE));
         }
-        if self.member_app(namespace, app).is_some() {
-            return Err(fail(400, "a member-mode app runs members, not replicas: its members' shapes are its resources"));
+        if self.pod_app(namespace, app).is_some() {
+            return Err(fail(400, "an app with pods runs pods, not replicas: its pods' shapes are its resources"));
         }
         let deployments = self.deployments_to_change(namespace, app)?;
         let count = req.replicas.map_or_else(|| deployments.iter().map(|(_, d)| d.entry().replicas()).sum(), u64::from);
@@ -610,11 +610,11 @@ impl WorkloadController {
     /// Whether starting `start`'s entry would run more replicas of a container app than its
     /// count: the app's other deployments, ahead of this one in the order its replicas are kept
     /// in, already run them all on connected nodes. Only an app the scheduler keeps a record of
-    /// has a count, and a member-mode app none: its entry runs on each of its members' nodes; a prover's nodes configure their own replicas, and an entry its node anchors
+    /// has a count, and an app with pods none: its entry runs on each of its pods' nodes; a prover's nodes configure their own replicas, and an entry its node anchors
     /// to the machine (`machine`) is the node's own, so it always runs there.
     pub(super) fn beyond_replica_count(&self, start: &CommandRecord) -> bool {
         let s = start.entry();
-        if !s.is_container() || !s.machine().is_empty() || s.members().is_some() {
+        if !s.is_container() || !s.machine().is_empty() || s.pods().is_some() {
             return false;
         }
         let key = format!("{}-{}", start.worker, s.name());
@@ -930,8 +930,8 @@ impl WorkloadController {
                 return Err(fail(409, format!("an app or batch named {name} exists")));
             }
         }
-        // A member-mode app runs no replicas, so takes no GPU.
-        let (replicas, gpus) = if spec.contains_key("members") { (json!(0), json!(0)) } else { (json!(1), json!(1.0)) };
+        // An app with pods runs no replicas, so takes no GPU.
+        let (replicas, gpus) = if spec.contains_key("pods") { (json!(0), json!(0)) } else { (json!(1), json!(1.0)) };
         let mut entry = json!({"name": name, "kind": request.kind(), "namespace": namespace, "disabled": true,
             "priority": request.priority.unwrap_or(0), "replicas": replicas, "gpus": gpus, "cpus": 1});
         if let Some(tag) = &tag {
@@ -990,9 +990,9 @@ impl WorkloadController {
                 || self.fleet.status().nodes.iter().any(|n| n.app.as_deref() == Some(key.as_str())) {
                 return Ok(());
             }
-            // A member-mode app's entry goes where its members are.
+            // The entry of an app with pods goes where its pods are.
             let Some(mut template) = self.inner.lock().apps.get(app)
-                .filter(|a| a.persistent && !a.removed && a.namespace == namespace && a.entry().members().is_none()).cloned() else {
+                .filter(|a| a.persistent && !a.removed && a.namespace == namespace && a.entry().pods().is_none()).cloned() else {
                 return Ok(());
             };
             let pending = self.inner.lock().commands.open()

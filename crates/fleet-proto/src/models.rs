@@ -219,9 +219,9 @@ impl NodeReport {
                 && e.workload == entry.app() && (e.namespace == entry.namespace() || Some(e.namespace.as_str()) == entry.namespace_reference())
                 && [&e.namespace,&e.workload,&e.allocation_id,&e.lease_id,&e.node_id].iter().all(|v| !v.is_empty() && v.len() <= 256 && !v.chars().any(char::is_control))
                 && seen.insert((&e.namespace,&e.workload,&e.allocation_id,&e.node_id)), "invalid runtime execution identity");
-            // A replica's allocation is its entry's name and index, a member's its key.
+            // A replica's allocation is its entry's name and index, a pod's its key.
             let prefix = format!("{}-",instance.entry_name);
-            anyhow::ensure!(if entry.members().is_some() { crate::workload::valid_member_key(&e.allocation_id) }
+            anyhow::ensure!(if entry.pods().is_some() { crate::workload::valid_pod_key(&e.allocation_id) }
                 else { e.allocation_id.strip_prefix(&prefix).and_then(|s|s.parse::<u64>().ok()).is_some_and(|index| index < entry.replicas()) },
                 "invalid runtime replica");
             let expected: Vec<String> = entry.0["services"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -488,15 +488,15 @@ impl RegisterAppRequest {
     pub const SPEC_SETTINGS: [&'static str; 13] = ["kind", "image", "replicas", "gpus", "cpus", "shm_gb",
         "memory_gb", "env", "volumes", "ready_timeout_s", "stop_timeout_s", "cpu_limit", "memory_limit_gb"];
     /// Settings only a container app's spec (`kind: app`) may give.
-    pub const CONTAINER_SETTINGS: [&'static str; 16] = ["command", "port_base", "health_path", "workdir", "user", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "access_policy_sha256", "health_tcp_banner", "mounts", "extensions", "members"];
+    pub const CONTAINER_SETTINGS: [&'static str; 16] = ["command", "port_base", "health_path", "workdir", "user", "runtime", "services", "container_port", "entrypoint", "ingress", "service_protocol", "access_policy_sha256", "health_tcp_banner", "mounts", "extensions", "pods"];
 
-    /// A member-mode app's `members`: at most `max` members, each with its disk at
-    /// `disk_target` and one of `shapes`. Its members run on shim Docker as `kind: app`,
+    /// An app's `pods`: at most `max` pods, each with its disk at
+    /// `disk_target` and one of `shapes`. Its pods run on shim Docker as `kind: app`,
     /// without GPUs, replicas, extensions or a native policy, on `port_base: 0` with a
     /// `container_port`, as a numeric `user` that owns their disks.
     /// The node checks the same.
-    pub fn validate_members(spec: &serde_json::Map<String, Value>) -> anyhow::Result<()> {
-        let Some(members) = spec.get("members").filter(|m| !m.is_null()) else { return Ok(()) };
+    pub fn validate_pods(spec: &serde_json::Map<String, Value>) -> anyhow::Result<()> {
+        let Some(pods) = spec.get("pods").filter(|m| !m.is_null()) else { return Ok(()) };
         let value = Value::Object(spec.clone());
         let entry = crate::workload::Entry(&value);
         let user = entry.0["user"].as_str().and_then(|u| u.split_once(':'));
@@ -505,29 +505,29 @@ impl RegisterAppRequest {
             && entry.0["port_base"].as_u64() == Some(0) && entry.0["container_port"].as_u64().is_some()
             && entry.0["replicas"].as_u64().is_none_or(|r| r == 0) && entry.gpus().is_none_or(|g| g == 0.0)
             && user.is_some_and(|(uid, gid)| [uid, gid].iter().all(|id| (1..=10).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()))),
-            "members run on shim Docker as kind: app, without GPUs, replicas, extensions or a native policy, on port_base 0 with \
+            "pods run on shim Docker as kind: app, without GPUs, replicas, extensions or a native policy, on port_base 0 with \
             a container_port, as a numeric user uid:gid that owns their disks");
-        let fields = members.as_object().ok_or_else(|| anyhow::anyhow!("members must be an object"))?;
+        let fields = pods.as_object().ok_or_else(|| anyhow::anyhow!("pods must be an object"))?;
         anyhow::ensure!(fields.keys().all(|k| ["max", "disk_target", "shapes"].contains(&k.as_str())),
-            "members takes max, disk_target and shapes");
-        let members = crate::workload::Members(members);
-        let target = members.disk_target();
-        anyhow::ensure!((1..=100_000).contains(&members.max()) && target.len() <= 1024 && target.starts_with('/')
+            "pods takes max, disk_target and shapes");
+        let pods = crate::workload::Pods(pods);
+        let target = pods.disk_target();
+        anyhow::ensure!((1..=100_000).contains(&pods.max()) && target.len() <= 1024 && target.starts_with('/')
             && target[1..].split('/').all(|p| !p.is_empty() && p != "." && p != ".."
                 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.@+-".contains(&b))),
-            "members: max 1 to 100000, and disk_target an absolute container path");
-        anyhow::ensure!(members.shapes().next().is_some(), "members: give at least one shape");
-        for (name, shape) in members.shapes() {
+            "pods: max 1 to 100000, and disk_target an absolute container path");
+        anyhow::ensure!(pods.shapes().next().is_some(), "pods: give at least one shape");
+        for (name, shape) in pods.shapes() {
             let n = name.as_bytes();
             anyhow::ensure!(n.len() <= 32 && (n[0].is_ascii_lowercase() || n[0].is_ascii_digit())
                 && n.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-'),
-                "members: a shape's name is lowercase letters, digits and -, at most 32");
-            let fields = shape.0.as_object().ok_or_else(|| anyhow::anyhow!("members: shape {name} must be an object"))?;
+                "pods: a shape's name is lowercase letters, digits and -, at most 32");
+            let fields = shape.0.as_object().ok_or_else(|| anyhow::anyhow!("pods: shape {name} must be an object"))?;
             anyhow::ensure!(fields.keys().all(|k| ["cpus", "cpu_limit", "memory_gb", "memory_limit_gb", "disk_gb", "bytes_per_inode"].contains(&k.as_str()))
                 && fields.values().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v >= 0.0)),
-                "members: shape {name} takes cpus, cpu_limit, memory_gb, memory_limit_gb, disk_gb and bytes_per_inode, each a number");
+                "pods: shape {name} takes cpus, cpu_limit, memory_gb, memory_limit_gb, disk_gb and bytes_per_inode, each a number");
             anyhow::ensure!(fields.get("bytes_per_inode").is_none_or(|v| v.as_u64().is_some_and(|v| v.is_power_of_two() && (1024..=65536).contains(&v))),
-                "members: shape {name}'s bytes_per_inode is a power of two from 1024 to 65536");
+                "pods: shape {name}'s bytes_per_inode is a power of two from 1024 to 65536");
             let (cpus, limit) = (shape.cpus(), fields.get("cpu_limit").and_then(Value::as_f64));
             let (memory, memory_limit) = (fields.get("memory_gb").and_then(Value::as_f64), shape.memory_limit_gb());
             anyhow::ensure!(cpus <= Self::MAX_CPUS && limit.is_none_or(|l| (Self::MIN_CPU_LIMIT..=Self::MAX_CPUS).contains(&l) && l + 1e-9 >= cpus)
@@ -535,7 +535,7 @@ impl RegisterAppRequest {
                 && (Self::MIN_MEMORY_LIMIT_BYTES..i64::MAX as f64).contains(&(memory_limit * (1u64 << 30) as f64))
                 && memory.is_none_or(|m| m > 0.0 && m <= memory_limit)
                 && shape.disk_gb() > 0.0 && shape.disk_gb() <= 16384.0,
-                "members: shape {name} sets memory_limit_gb (at least 6 MiB) and disk_gb (at most 16384), memory_gb no more \
+                "pods: shape {name} sets memory_limit_gb (at least 6 MiB) and disk_gb (at most 16384), memory_gb no more \
                 than its limit, and cpu_limit, at least its cpus, when it reserves no cpus");
         }
         Ok(())
@@ -800,13 +800,13 @@ impl RegisterAppRequest {
             .or_else(|| set("cpus").is_some_and(|v| v.as_f64().is_none_or(|v| v < 0.0 || !v.is_finite())).then_some("cpus"))
             .or_else(|| ["memory_gb", "ready_timeout_s", "cpu_limit", "memory_limit_gb"].into_iter().find(|k| set(k).is_some_and(positive)))
             .or_else(|| ["command", "volumes"].into_iter().find(|k| set(k).is_some_and(strings)))
-            .or_else(|| set("replicas").is_some_and(|r| r.as_u64().is_none_or(|r| r > 64 || r == 0 && set("members").is_none())).then_some("replicas"))
+            .or_else(|| set("replicas").is_some_and(|r| r.as_u64().is_none_or(|r| r > 64 || r == 0 && set("pods").is_none())).then_some("replicas"))
             .or_else(|| set("gpus").is_some_and(|g| g.as_f64().is_none_or(|g| g < 0.0 || !g.is_finite())).then_some("gpus"))
             .or_else(|| set("env").is_some_and(|e| e.as_object().is_none_or(|e| e.values().any(|v| !v.is_string()))).then_some("env"));
         if let Some(key) = invalid {
             anyhow::bail!("invalid app setting {key}");
         }
-        Self::validate_members(&execution)?;
+        Self::validate_pods(&execution)?;
         Self::validate_resources(&execution)
     }
 }
@@ -1238,7 +1238,7 @@ mod tests {
             assert!(app(json!({"name":"eth","spec":spec,"proof":proof})).is_err(), "a prover has only its health port, on shim Docker: {key}");
         }
         assert!(app(json!({"name":"eth","elf_id":"ab".repeat(32)})).is_err(), "an app is created from its spec");
-        let agents = json!({"image":"agent:1","port_base":0,"container_port":8080,"user":"1000:1000","members":{"max":10,"disk_target":"/home/agent",
+        let agents = json!({"image":"agent:1","port_base":0,"container_port":8080,"user":"1000:1000","pods":{"max":10,"disk_target":"/home/agent",
             "shapes":{"small":{"cpus":0,"cpu_limit":1,"memory_limit_gb":1,"memory_gb":0.5,"disk_gb":5}}}});
         app(json!({"name":"agents","spec":agents})).unwrap();
         let mut none = agents.clone();
@@ -1246,12 +1246,12 @@ mod tests {
         app(json!({"name":"agents","spec":none})).unwrap();
         for (path, value) in [("replicas", json!(1)), ("gpus", json!(1)), ("user", json!("agent")),
             ("runtime", json!({"executor":"shim","driver":"tee"})), ("extensions", json!({"x": {}})), ("port_base", json!(9000)), ("container_port", Value::Null),
-            ("members/max", json!(0)), ("members/disk_target", json!("home")), ("members/disk_target", json!("/a/../b")),
-            ("members/shapes", json!({})), ("members/other", json!(1)), ("members/shapes/Big", json!({"cpus":1,"memory_limit_gb":1,"disk_gb":1})),
-            ("members/shapes/small/cpu_limit", Value::Null), ("members/shapes/small/memory_gb", json!(2)),
-            ("members/shapes/small/disk_gb", json!(0)), ("members/shapes/small/memory_limit_gb", Value::Null),
-            ("members/shapes/small/swap", json!(1)), ("members/shapes/small/bytes_per_inode", json!(3000)),
-            ("members/shapes/small/bytes_per_inode", json!(512)), ("members/shapes/small/bytes_per_inode", json!(131072))] {
+            ("pods/max", json!(0)), ("pods/disk_target", json!("home")), ("pods/disk_target", json!("/a/../b")),
+            ("pods/shapes", json!({})), ("pods/other", json!(1)), ("pods/shapes/Big", json!({"cpus":1,"memory_limit_gb":1,"disk_gb":1})),
+            ("pods/shapes/small/cpu_limit", Value::Null), ("pods/shapes/small/memory_gb", json!(2)),
+            ("pods/shapes/small/disk_gb", json!(0)), ("pods/shapes/small/memory_limit_gb", Value::Null),
+            ("pods/shapes/small/swap", json!(1)), ("pods/shapes/small/bytes_per_inode", json!(3000)),
+            ("pods/shapes/small/bytes_per_inode", json!(512)), ("pods/shapes/small/bytes_per_inode", json!(131072))] {
             let mut spec = agents.clone();
             let (parent, key) = path.rsplit_once('/').map_or(("", path), |(p, k)| (p, k));
             let target = if parent.is_empty() { &mut spec } else { spec.pointer_mut(&format!("/{parent}")).unwrap() };
@@ -1262,19 +1262,19 @@ mod tests {
     }
 
     #[test]
-    fn a_report_carries_its_nodes_memory_disk_and_member_rows_in_json_and_protobuf() {
+    fn a_report_carries_its_nodes_memory_disk_and_pod_rows_in_json_and_protobuf() {
         let source = json!({"version":3,"machine":"m","ready":true,"total_gpus":0,"total_cpus":8,"free_gpus":0,"free_cpus":8,
             "total_memory_bytes":1u64 << 34,"free_memory_bytes":1u64 << 33,"total_disk_bytes":1u64 << 40,"free_disk_bytes":0,
-            "members_full":true,"members":[{"app":"agents","key":"a1","state":"running","revision":"r","generation":2,
+            "pods_full":true,"pods":[{"app":"agents","key":"a1","state":"running","revision":"r","generation":2,
                 "exit":{"code":137,"oom_killed":true,"finished_at":"2026-12-04T00:00:00Z"},"env_once_keys":["TOKEN"],"updated_at":1.5},
                 {"app":"agents","key":"a2","state":"stopped","revision":"r","generation":0,"updated_at":2.0}]});
         let report: NodeReport = serde_json::from_value(source.clone()).unwrap();
         assert_eq!(NodeReport::decode(report.encode_to_vec().as_slice()).unwrap(), report);
-        assert_eq!(serde_json::to_value(&report).unwrap()["members"], source["members"], "no empty fields appear");
-        assert_eq!((report.free_memory_bytes, report.members_full, report.members[0].exit.as_ref().unwrap().oom_killed),
+        assert_eq!(serde_json::to_value(&report).unwrap()["pods"], source["pods"], "no empty fields appear");
+        assert_eq!((report.free_memory_bytes, report.pods_full, report.pods[0].exit.as_ref().unwrap().oom_killed),
             (Some(1 << 33), Some(true), true));
         let mut unknown = source.clone();
-        unknown["members"][0]["pid"] = json!(1);
+        unknown["pods"][0]["pid"] = json!(1);
         assert!(serde_json::from_value::<NodeReport>(unknown).is_err());
     }
 

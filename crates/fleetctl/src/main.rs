@@ -55,9 +55,9 @@ struct ConnectionOptions {
 enum Cmd {
     /// Apps: long-running containers, and the programs provers prove.
     App(AppArgs),
-    /// Members of a member-mode app: keyed workloads of the app, each with its own
+    /// Pods of an app with pods: keyed workloads of the app, each with its own
     /// environment, shape and disk, started and stopped on their own.
-    Member(MemberArgs),
+    Pod(PodArgs),
     /// Finite batch workloads and their jobs.
     Batch(BatchArgs),
     /// Execution records: proofs submitted to proof apps, and batch jobs; fetch proof outputs.
@@ -167,43 +167,43 @@ enum AppCmd {
 }
 
 #[derive(Args)]
-struct MemberArgs {
+struct PodArgs {
     #[command(subcommand)]
-    cmd: MemberCmd,
+    cmd: PodCmd,
     #[command(flatten)]
     conn: ConnectionOptions,
 }
 
 #[derive(Subcommand)]
-enum MemberCmd {
-    /// Create a member, stopped, on the node with the most room for its shape, where its disk
-    /// then stays; or change its settings, which a running member restarts with.
+enum PodCmd {
+    /// Create a pod, stopped, on the node with the most room for its shape, where its disk
+    /// then stays; or change its settings, which a running pod restarts with.
     Put {
         app: String,
         key: String,
-        /// One of the app's shapes; a new member needs one.
+        /// One of the app's shapes; a new pod needs one.
         #[arg(long)] shape: Option<String>,
-        /// K=V; repeat. Replaces the member's whole environment.
+        /// K=V; repeat. Replaces the pod's whole environment.
         #[arg(long)] env: Vec<String>,
-        /// K=V; repeat. Replaces the member's labels.
+        /// K=V; repeat. Replaces the pod's labels.
         #[arg(long)] label: Vec<String>,
     },
-    /// Start a member, or start it again: a new generation of its container on its disk.
+    /// Start a pod, or start it again: a new generation of its container on its disk.
     Start {
         app: String,
         key: String,
         /// K=V; repeat. Environment for this start only; the node keeps only the names.
         #[arg(long)] env_once: Vec<String>,
-        /// Run the app's latest revision instead of the member's own.
+        /// Run the app's latest revision instead of the pod's own.
         #[arg(long)] latest: bool,
     },
-    /// Stop a member's container; its disk and its record stay.
+    /// Stop a pod's container; its disk and its record stay.
     Stop { app: String, key: String },
-    /// Delete a stopped member with its disk.
+    /// Delete a stopped pod with its disk.
     Delete { app: String, key: String },
-    /// One member: its node, revision, state and last exit.
+    /// One pod: its node, revision, state and last exit.
     Get { app: String, key: String },
-    /// An app's members.
+    /// An app's pods.
     List {
         app: String,
         /// Only those with label K=V.
@@ -211,7 +211,7 @@ enum MemberCmd {
     },
 }
 
-const MEMBER_COLS: &[out::TableColumn] = &[
+const POD_COLS: &[out::TableColumn] = &[
     col("KEY", "key"),
     col("SHAPE", "shape"),
     col("NODE", "node"),
@@ -222,13 +222,13 @@ const MEMBER_COLS: &[out::TableColumn] = &[
     col("ERROR", "error"),
 ];
 
-/// Runs a member command.
-fn member(p: &MemberArgs, out: &OutputWriter) -> anyhow::Result<()> {
+/// Runs a pod command.
+fn pod(p: &PodArgs, out: &OutputWriter) -> anyhow::Result<()> {
     use reqwest::Method as M;
     let a = FleetClient::new(&p.conn)?;
-    let path = |app: &str, key: &str| format!("/apps/{app}/members/{key}");
+    let path = |app: &str, key: &str| format!("/apps/{app}/pods/{key}");
     match &p.cmd {
-        MemberCmd::Put { app, key, shape, env, label } => {
+        PodCmd::Put { app, key, shape, env, label } => {
             let mut body = json!({});
             if let Some(shape) = shape { body["shape"] = json!(shape); }
             if !env.is_empty() { body["env"] = env_map(env)?; }
@@ -236,25 +236,25 @@ fn member(p: &MemberArgs, out: &OutputWriter) -> anyhow::Result<()> {
             let v = a.send(a.req(M::PUT, &path(app, key)).json(&body))?;
             out.done(&format!("{app}/{key}: {} on {}", v["state"].as_str().unwrap_or("?"), v["node"].as_str().unwrap_or("?")), v);
         }
-        MemberCmd::Start { app, key, env_once, latest } => {
+        PodCmd::Start { app, key, env_once, latest } => {
             let mut body = json!({"env_once": env_map(env_once)?});
             if *latest { body["revision"] = json!("latest"); }
             let v = a.send(a.req(M::POST, &format!("{}/start", path(app, key))).json(&body))?;
             out.done(&format!("{app}/{key}: starting on {}", v["node"].as_str().unwrap_or("?")), v);
         }
-        MemberCmd::Stop { app, key } => {
+        PodCmd::Stop { app, key } => {
             let v = a.send(a.req(M::POST, &format!("{}/stop", path(app, key))))?;
             out.done(&format!("{app}/{key}: stopping; its disk stays"), v);
         }
-        MemberCmd::Delete { app, key } => {
+        PodCmd::Delete { app, key } => {
             let v = a.send(a.req(M::DELETE, &path(app, key)))?;
             out.done(&format!("{app}/{key}: deleting with its disk"), v);
         }
-        MemberCmd::Get { app, key } => out.record(&a.get(&path(app, key))?),
-        MemberCmd::List { app, label } => {
+        PodCmd::Get { app, key } => out.record(&a.get(&path(app, key))?),
+        PodCmd::List { app, label } => {
             let query: Vec<(&str, String)> = label.iter().map(|l| ("label", l.clone())).collect();
-            let v = a.get_q(&format!("/apps/{app}/members"), &query)?;
-            out.table(v.as_array().map(Vec::as_slice).unwrap_or_default(), MEMBER_COLS, Some(&v));
+            let v = a.get_q(&format!("/apps/{app}/pods"), &query)?;
+            out.table(v.as_array().map(Vec::as_slice).unwrap_or_default(), POD_COLS, Some(&v));
         }
     }
     Ok(())
@@ -700,7 +700,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Init(i) => init(i, &out),
         Cmd::Job(j) => job(j, &out),
         Cmd::App(a) => app(a, &out),
-        Cmd::Member(m) => member(m, &out),
+        Cmd::Pod(m) => pod(m, &out),
         Cmd::Batch(b) => batch(b, &out),
         other => admin(other, &out),
     }
@@ -713,7 +713,7 @@ impl Cmd {
             Cmd::Node(n) => &n.conn,
             Cmd::Token(c) => &c.conn,
             Cmd::Namespace(n) => &n.conn,
-            Cmd::Init(_) | Cmd::Job(_) | Cmd::App(_) | Cmd::Member(_) | Cmd::Batch(_) => unreachable!("not the scheduler's admin API alone"),
+            Cmd::Init(_) | Cmd::Job(_) | Cmd::App(_) | Cmd::Pod(_) | Cmd::Batch(_) => unreachable!("not the scheduler's admin API alone"),
         }
     }
 }
@@ -863,7 +863,7 @@ fn admin(cmd: &Cmd, out: &OutputWriter) -> anyhow::Result<()> {
             a.send(a.req(M::DELETE, &format!("/tokens/{id}")))?;
             out.done(&format!("revoked token {id}"), json!({ "revoked": id }));
         }
-        Cmd::Init(_) | Cmd::Job(_) | Cmd::App(_) | Cmd::Member(_) | Cmd::Batch(_) => unreachable!("not the scheduler's admin API alone"),
+        Cmd::Init(_) | Cmd::Job(_) | Cmd::App(_) | Cmd::Pod(_) | Cmd::Batch(_) => unreachable!("not the scheduler's admin API alone"),
     }
     Ok(())
 }

@@ -104,13 +104,13 @@ transport and executable: the installer refuses to silently convert it to daemon
 mode. Introduce daemon mode on a new node, or explicitly drain and clean up those
 shim allocations first.
 
-### Nodes that run members
+### Nodes that run pods
 
-Members of [member-mode apps](reference.md#members) each get an image-file disk with a
+Pods of [apps with pods](reference.md#pods) each get an image-file disk with a
 hard size, which a small root helper, `trusted-shim-disk` (in the release's `bin/`),
 creates, mounts and deletes under `/var/lib/trusted-shim/disks`. It needs util-linux and
 e2fsprogs. Install it root-owned, let the node's user run exactly it through sudo, and
-name it and the space members' disks may take in `etc/apps.yaml`:
+name it and the space pods' disks may take in `etc/apps.yaml`:
 
 ```bash
 sudo install -o root -g root -m 0755 bin/trusted-shim-disk /usr/local/libexec/trusted-shim-disk
@@ -119,11 +119,11 @@ echo "$USER ALL=(root) NOPASSWD: /usr/local/libexec/trusted-shim-disk" | sudo te
 
 ```yaml
 shim_disk_helper: /usr/local/libexec/trusted-shim-disk
-disk_budget_gb: 2000      # what members' disk images may take, in GiB
+disk_budget_gb: 2000      # what pods' disk images may take, in GiB
 ```
 
 The persistent shim reads `shim_disk_helper` when `zkm-fleet-shim.service` starts. A
-node reports `shim-members-v1`, and takes members, once its shim has the disk helper
+node reports `shim-pods-v1`, and takes pods, once its shim has the disk helper
 and `disk_budget_gb` is above 0.
 
 ### Trustee Attestation Service

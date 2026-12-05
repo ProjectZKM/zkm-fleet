@@ -61,7 +61,7 @@ fn about(c: &CommandRecord, namespace: &str, name: &str) -> bool {
         && (p["batch"]["name"] == name
             || p["app"]["name"] == name && p["app"]["namespace"] == namespace
             || c.created().is_some_and(|e| e.app() == name && e.namespace() == namespace))
-        || c.member().is_some_and(|(app, _)| app == name)
+        || c.pod().is_some_and(|(app, _)| app == name)
 }
 
 /// An outcome of removing a file, gone already counting as done.
@@ -143,10 +143,10 @@ struct WorkloadState {
     workers: BTreeMap<String, NodeSession>,
     deployments: BTreeMap<String, AppDeployment>,
     policy_preparations: BTreeMap<String, trusted_shim::contracts::ExecutionIdentity>,
-    /// Members of member-mode apps, by `{app}.{key}`, and the kept revisions of their apps'
+    /// Pods of apps with pods, by `{app}.{key}`, and the kept revisions of their apps'
     /// templates, by name.
-    members: BTreeMap<String, members::Member>,
-    revisions: BTreeMap<String, members::Revision>,
+    pods: BTreeMap<String, pods::Pod>,
+    revisions: BTreeMap<String, pods::Revision>,
 }
 
 pub struct WorkloadController {
@@ -209,7 +209,7 @@ impl std::ops::Deref for WorkloadRead<'_> {
 impl WorkloadController {
     pub fn new(fleet: Arc<Scheduler>, cluster: String) -> anyhow::Result<Self> {
         let dir = fleet.cfg.data_dir.join("workloads");
-        for name in ["apps", "jobs", "commands", "artifacts", "deployments", "policy-preparations", "members", "revisions"] {
+        for name in ["apps", "jobs", "commands", "artifacts", "deployments", "policy-preparations", "pods", "revisions"] {
             fs::create_dir_all(dir.join(name))?;
         }
         let mut inner = WorkloadState::default();
@@ -227,10 +227,10 @@ impl WorkloadController {
                 .deployments
                 .insert(format!("{}-{}", v.worker, v.entry().name()), v);
         }
-        for v in load::<members::Member>(&dir.join("members"))? {
-            inner.members.insert(members::member_id(&v.app, &v.key), v);
+        for v in load::<pods::Pod>(&dir.join("pods"))? {
+            inner.pods.insert(pods::pod_id(&v.app, &v.key), v);
         }
-        for v in load::<members::Revision>(&dir.join("revisions"))? {
+        for v in load::<pods::Revision>(&dir.join("revisions"))? {
             inner.revisions.insert(fleet_proto::workload::revision(&v.template), v);
         }
         for v in load::<fleet_proto::model::v1::RuntimeExecutionIdentity>(&dir.join("policy-preparations"))? {
@@ -388,7 +388,7 @@ impl WorkloadController {
             t.removed = true;
             self.save("apps", name, &t)?;
             self.inner.lock().apps.insert(name.into(), t);
-            // Its members are gone by now; so go its revisions.
+            // Its pods are gone by now; so go its revisions.
             self.forget_revisions(name, 0)?;
             // Its policy goes with it: an app created under the name later starts with none.
             if self.policy.as_ref().is_some_and(|p| p.openshell.is_some()) {
@@ -774,9 +774,9 @@ impl WorkloadController {
         if !app.persistent {
             return running;
         }
-        let members = i.members.values().filter(|m| m.app == name).count();
-        if members > 0 {
-            running.push(format!("it has {members} member(s): delete them first"));
+        let pods = i.pods.values().filter(|m| m.app == name).count();
+        if pods > 0 {
+            running.push(format!("it has {pods} pod(s): delete them first"));
         }
         // A deleted app's nodes stop it as they remove it.
         if !app.disabled() && !app.removed {
@@ -796,12 +796,12 @@ impl WorkloadController {
     }
 
     /// Whether `namespace` has an app or batch named `name`: one created here, a deleted one
-    /// its nodes are still removing, one with members, a registered proof app, or an entry a
+    /// its nodes are still removing, one with pods, a registered proof app, or an entry a
     /// node configures.
     pub(crate) fn has_workload(&self, namespace: &str, name: &str) -> bool {
         let i = self.inner.lock();
         i.apps.get(name).is_some_and(|a| a.namespace == namespace)
-            || i.members.values().any(|m| m.namespace == namespace && m.app == name)
+            || i.pods.values().any(|m| m.namespace == namespace && m.app == name)
             || i.deployments.values().map(AppDeployment::entry)
                 .any(|e| e.namespace() == namespace && (e.app() == name || e.name() == name))
             || self.fleet.app_known(namespace, name)
@@ -988,8 +988,8 @@ impl WorkloadController {
         {
             return Err(fail(400, "invalid capacity"));
         }
-        // A member row it can't hold is dropped; the rest of the report still counts.
-        report.members.retain(|r| fleet_proto::workload::valid_member_key(&r.key) && crate::fleet::valid_app_name(&r.app)
+        // A pod row it can't hold is dropped; the rest of the report still counts.
+        report.pods.retain(|r| fleet_proto::workload::valid_pod_key(&r.key) && crate::fleet::valid_app_name(&r.app)
             && r.updated_at.is_finite() && r.error.as_ref().is_none_or(|e| e.len() <= 4096) && r.env_once_keys.len() <= 256);
         // Bad local runtime data withdraws that app's authority, but must not
         // suppress command acknowledgments or the other workloads' heartbeat.
@@ -1412,11 +1412,11 @@ impl WorkloadController {
                         }
                     }
                 }
-                if let Some(error) = c.created().filter(|e| e.members().is_some()).and(c.error.as_deref()) {
-                    self.member_entry_failed(worker_id, c.created().map_or("", Entry::name), error)?;
+                if let Some(error) = c.created().filter(|e| e.pods().is_some()).and(c.error.as_deref()) {
+                    self.pod_entry_failed(worker_id, c.created().map_or("", Entry::name), error)?;
                 }
-                if c.is(NodeOperation::SetMember) && self.member_result(&mut c).await? {
-                    // Its member is gone, and the command with it.
+                if c.is(NodeOperation::SetPod) && self.pod_result(&mut c).await? {
+                    // Its pod is gone, and the command with it.
                     self.inner.lock().commands.remove(&c.id);
                     remove_records(&self.dir, &[], &[c.id.clone()])?;
                     acknowledged.push(result.id.clone());
@@ -1437,7 +1437,7 @@ impl WorkloadController {
             }
             acknowledged.push(result.id.clone());
         }
-        self.report_members(worker_id, &report).await?;
+        self.report_pods(worker_id, &report).await?;
         if removals {
             self.forget_deleted()?;
         }
@@ -1475,7 +1475,7 @@ impl WorkloadController {
             .open()
             .filter(|c| c.worker == worker && !c.done && c.admitted && c.is(NodeOperation::SetApp) && c.starts())
             .map(|c| c.entry().total(0.0));
-        let claimed = Resources::sum(pending.chain(starting).chain([Self::member_claims(&i, worker)]));
+        let claimed = Resources::sum(pending.chain(starting).chain([Self::pod_claims(&i, worker)]));
         Some(w.report.free().less(claimed))
     }
     async fn stop_job(&self, mut r: Job, preempt: bool) -> anyhow::Result<Job> {
@@ -1578,7 +1578,7 @@ impl WorkloadController {
     }
     async fn dispatch(&self) -> anyhow::Result<()> {
         self.advance_apps().await?;
-        self.advance_members().await?;
+        self.advance_pods().await?;
         let waiting_job = |r: &Job| {
             r.worker.is_none() && matches!(r.state(), "waiting_quota" | "waiting_dependency") && r.stop.is_none()
         };
@@ -1996,8 +1996,8 @@ impl WorkerService for NodeControlService {
             if let Err(e) = self.0.advance_apps().await {
                 tracing::error!(error=%e, "app changes retained for the next dispatch pass");
             }
-            if let Err(e) = self.0.advance_members().await {
-                tracing::error!(error=%e, "member changes retained for the next dispatch pass");
+            if let Err(e) = self.0.advance_pods().await {
+                tracing::error!(error=%e, "pod changes retained for the next dispatch pass");
             }
         }
         let commands = heartbeat_commands(&self.0.inner.lock(), &r.worker_id);
@@ -2254,7 +2254,7 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
     let action = match parts.as_slice() {
         ["apps", _, action] if matches!(*action, "scale" | "logs" | "settings" | "policy" | "exec" | "approvals") && !batch => Some(*action),
         ["apps", _, "approvals", _] if !batch => Some("approvals"),
-        ["apps", _, "members", ..] if !batch && parts.len() <= 5 => Some("members"),
+        ["apps", _, "pods", ..] if !batch && parts.len() <= 5 => Some("pods"),
         _ => None,
     };
     if let Some(action) = action {
@@ -2270,8 +2270,8 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
         if action == "approvals" {
             return app_approvals(&s, c, &namespace, &app.name, parts.get(3).copied(), &method, request).await;
         }
-        if action == "members" {
-            return s.member_request(&app, &parts[3..], &q, &method, request).await;
+        if action == "pods" {
+            return s.pod_request(&app, &parts[3..], &q, &method, request).await;
         }
         return s.app_action(c, &q, &namespace, &app.name, action, &method, request).await;
     }
@@ -2967,5 +2967,5 @@ mod records;
 #[path = "workloads_policy.rs"]
 mod policy;
 
-#[path = "workloads_members.rs"]
-mod members;
+#[path = "workloads_pods.rs"]
+mod pods;

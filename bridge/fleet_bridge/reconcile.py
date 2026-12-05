@@ -56,9 +56,9 @@ def replica_specs(file: AppsConfig) -> dict[str, AppReplicaSpec]:
 
 
 def need(spec: AppReplicaSpec, *, overcommit: bool = False) -> Need:
-    """What the ledger holds for a replica's or a member's run: its `cpus`, its GPUs, and
+    """What the ledger holds for a replica's or a pod's run: its `cpus`, its GPUs, and
     its memory: the hard limit, or the request without one (or with `overcommit`). A
-    member's disk is a claim of its own."""
+    pod's disk is a claim of its own."""
     app = spec.app
     limit = None if overcommit else app.memory_limit_gb
     memory = limit if limit is not None else app.memory_gb or 0
@@ -71,7 +71,7 @@ def check_anchor(app: AppSpec) -> None:
 
 
 class Supervisor:
-    """Keeps this node's bound replicas and members running.
+    """Keeps this node's bound replicas and pods running.
 
     A replica is registered when it starts and unregistered before its cleanup. Each
     registered one is stepped (shim.Replica.step) every `interval` seconds in a small

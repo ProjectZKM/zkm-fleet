@@ -1,7 +1,7 @@
 """The node's resource ledger: what this machine has, and what each workload holds of it.
 
 Every workload Fleet runs here claims its share before it starts: an app replica, a
-batch job, a member's run, a member's disk. A claim is a file named for its holder,
+batch job, a pod's run, a pod's disk. A claim is a file named for its holder,
 written before the launch and removed only once the holder's container is confirmed
 gone, so the ledger is its directory and nothing else: a restart rebuilds it by
 reading the files. A claim names concrete GPU ids, so a launch is replayed with the
@@ -60,7 +60,7 @@ class Totals:
 @dataclass(frozen=True)
 class Capacity:
     """What the ledger hands out: the machine's CPUs and GPUs, or those apps.yaml
-    names; its memory less a reserve; and the disk budget for members' disks."""
+    names; its memory less a reserve; and the disk budget for pods' disks."""
 
     cpus: float
     gpus: tuple[str, ...]

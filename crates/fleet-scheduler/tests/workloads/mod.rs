@@ -6,7 +6,7 @@ use sha2::Digest;
 
 mod policy;
 mod proof_runtime;
-mod member_lifecycle;
+mod pod_lifecycle;
 
 /// The administrator's token the tests' scheduler has.
 const ADMIN: &str = "adminadminadminadminadminadminadminadminadminadminadminadminadmin1";

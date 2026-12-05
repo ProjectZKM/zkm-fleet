@@ -34,7 +34,7 @@ The numbers in the diagram match these steps.
    connects in to a node, and adding one needs only the control-plane URL and the
    cluster token.
 4. **On the node**, the bridge claims CPUs, GPUs, memory and disk in the node's ledger and
-   runs every app replica, member and batch job in a container of trusted-shim, on its Docker, OpenShell, TEE or
+   runs every app replica, pod and batch job in a container of trusted-shim, on its Docker, OpenShell, TEE or
    TEE-simulation driver. The shim runs as its own service, so a node upgrade leaves
    running containers alone.
 5. **App traffic** reaches an app only through the

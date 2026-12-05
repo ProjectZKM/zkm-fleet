@@ -15,7 +15,7 @@ DOCKER = {"executor": "shim", "driver": "docker"}
 GIB = 2**30
 CAPACITY = Capacity(cpus=48, gpus=tuple(str(i) for i in range(8)), memory_bytes=64 * GIB, disk_bytes=100 * GIB)
 CAPABILITIES = ["shim-docker-v1", "shim-prover-v1", "shim-runtime-v2", "shim-automatic-port-v1", "shim-limits-v1",
-                "shim-cpu-shares-v1", shim.ISOLATION_CAPABILITY, shim.MEMBERS_CAPABILITY, shim.BATCH_CAPABILITY]
+                "shim-cpu-shares-v1", shim.ISOLATION_CAPABILITY, shim.PODS_CAPABILITY, shim.BATCH_CAPABILITY]
 
 def packaged(**entry):
     """A packaged prover's entry."""
@@ -888,7 +888,7 @@ def test_a_new_shim_binary_takes_over_running_replicas(executor):
 def test_adoption_releases_the_claims_nothing_holds(executor):
     app=enable(executor,replicas=1)
     executor.set_app({"app":app,"disabled":False},"start")
-    for holder in ("app:gone-0","member:agents@x","job:no-such-job","disk:agents@nobody","something:else"):
+    for holder in ("app:gone-0","pod:agents@x","job:no-such-job","disk:agents@nobody","something:else"):
         executor.ledger.adopt(Claim(holder=holder,cpus=1))
     restarted=new_executor(executor.apps_file.parent)
     restarted.adopt()
@@ -910,36 +910,36 @@ def test_a_restarted_bridge_adopts_a_job_in_flight(executor,monkeypatch):
     assert restarted.ledger.get(jobs.holder("job-live")).gpus==["5"]
 
 
-# ── members ──────────────────────────────────────────────────────────────────
+# ── pods ──────────────────────────────────────────────────────────────────
 
-from fleet_bridge import members as members_module  # noqa: E402
+from fleet_bridge import pods as pods_module  # noqa: E402
 from fleet_bridge.ledger import disk_image_bytes  # noqa: E402
 
 SMALL = {"cpus": 0, "cpu_limit": 1, "memory_limit_gb": 1, "disk_gb": 1}
 
 
-def member_app(**fields):
+def pod_app(**fields):
     return {"name": "agents", "kind": "app", "runtime": dict(DOCKER), "namespace": "c" * 32, "app": "agents",
             "image": "agent:1", "gpus": 0, "port_base": 0, "container_port": 8080, "user": "1000:1000",
-            "members": {"max": 2, "disk_target": "/home/agent", "shapes": {"small": SMALL}}, **fields}
+            "pods": {"max": 2, "disk_target": "/home/agent", "shapes": {"small": SMALL}}, **fields}
 
 
 @pytest.fixture
 def agents(executor):
-    configure(executor, member_app())
+    configure(executor, pod_app())
     return executor
 
 
-def member_params(executor, desired="running", key="m1", env=None, shape=None, env_once=None, app="agents"):
+def pod_params(executor, desired="running", key="m1", env=None, shape=None, env_once=None, app="agents"):
     entry = next(e for e in yaml.safe_load(executor.apps_file.read_text())["apps"] if e["name"] == app)
-    template = members_module.template_of(entry)
-    return {"member": {"app": app, "key": key}, "revision": members_module.revision_of(template), "template": template,
+    template = pods_module.template_of(entry)
+    return {"pod": {"app": app, "key": key}, "revision": pods_module.revision_of(template), "template": template,
             "env": env or {}, "labels": {}, "extensions": {}, "shape": shape or SMALL, "desired": desired,
             **({"env_once": env_once} if env_once else {})}
 
 
-def set_member(executor, ident, *args, **kwargs):
-    executor.execute({"id": ident, "operation": 8, "parameters": member_params(executor, *args, **kwargs)})
+def set_pod(executor, ident, *args, **kwargs):
+    executor.execute({"id": ident, "operation": 8, "parameters": pod_params(executor, *args, **kwargs)})
     done = node.read_json(executor.journal / f"{ident}.json")
     return done["result"], done["error"]
 
@@ -949,9 +949,9 @@ def step(executor, name):
     executor.supervisor._record(name, replica, replica.step())
 
 
-def test_a_member_start_claims_its_disk_and_run_and_binds_a_generation(agents):
-    assert set_member(agents, "s1", env={"A": "1"}) == ({"member": "m1", "state": "starting", "generation": 1}, None)
-    disk, run = agents.ledger.get("disk:agents@m1"), agents.ledger.get("member:agents@m1")
+def test_a_pod_start_claims_its_disk_and_run_and_binds_a_generation(agents):
+    assert set_pod(agents, "s1", env={"A": "1"}) == ({"pod": "m1", "state": "starting", "generation": 1}, None)
+    disk, run = agents.ledger.get("disk:agents@m1"), agents.ledger.get("pod:agents@m1")
     assert disk.disk_bytes == disk_image_bytes(1, 8192) and (disk.cpus, disk.memory_bytes) == (0, 0)
     assert (run.cpus, run.memory_bytes, run.disk_bytes) == (0, GIB, 0)
     assert agents.supervisor.names() == {"agents@m1"}
@@ -961,125 +961,125 @@ def test_a_member_start_claims_its_disk_and_run_and_binds_a_generation(agents):
     assert options["disks"] == [{"name": "home", "target": "/home/agent", "bytes": disk_image_bytes(1, 8192), "bytes_per_inode": 8192}]
     assert options["network"] == "isolated" and options["isolation"]["read_only_root"]
     assert record.request["environment"]["A"] == "1" and record.request["environment"]["HOME"] == "/home/agent"
-    member = agents.members.read("agents", "m1")
-    assert (member.desired, member.state, member.generation, member.env) == ("running", "starting", 1, {"A": "1"})
+    pod = agents.pods.read("agents", "m1")
+    assert (pod.desired, pod.state, pod.generation, pod.env) == ("running", "starting", 1, {"A": "1"})
 
 
-def test_a_member_started_again_unchanged_is_left_as_it_is(agents):
-    set_member(agents, "s1")
-    assert set_member(agents, "s2") == ({"member": "m1", "state": "starting", "generation": 1}, None)
+def test_a_pod_started_again_unchanged_is_left_as_it_is(agents):
+    set_pod(agents, "s1")
+    assert set_pod(agents, "s2") == ({"pod": "m1", "state": "starting", "generation": 1}, None)
     assert agents.runtimes.read("agents@m1").execution.lease_id == "s1" and not agents.invoked
 
 
-def test_a_changed_member_runs_a_new_generation_on_the_same_disk(agents):
-    set_member(agents, "s1")
-    result, error = set_member(agents, "s2", env={"A": "2"})
+def test_a_changed_pod_runs_a_new_generation_on_the_same_disk(agents):
+    set_pod(agents, "s1")
+    result, error = set_pod(agents, "s2", env={"A": "2"})
     assert error is None and result["generation"] == 2
     assert [c["operation"] for c in agents.invoked] == ["delete"]
-    assert sorted(c.holder for c in agents.ledger.claims()) == ["disk:agents@m1", "member:agents@m1"]
+    assert sorted(c.holder for c in agents.ledger.claims()) == ["disk:agents@m1", "pod:agents@m1"]
     assert agents.runtimes.read("agents@m1").request["environment"]["A"] == "2"
 
 
-def test_a_stopped_member_keeps_its_disk_only(agents):
-    set_member(agents, "s1")
-    assert set_member(agents, "s2", "stopped") == ({"member": "m1", "state": "stopped", "generation": 1}, None)
+def test_a_stopped_pod_keeps_its_disk_only(agents):
+    set_pod(agents, "s1")
+    assert set_pod(agents, "s2", "stopped") == ({"pod": "m1", "state": "stopped", "generation": 1}, None)
     assert not agents.supervisor.names() and agents.runtimes.read("agents@m1").cleaned
     assert [c.holder for c in agents.ledger.claims()] == ["disk:agents@m1"]
-    assert agents.members.read("agents", "m1").desired == "stopped"
+    assert agents.pods.read("agents", "m1").desired == "stopped"
     # Started again, it runs the next generation.
-    assert set_member(agents, "s3")[0]["generation"] == 2
+    assert set_pod(agents, "s3")[0]["generation"] == 2
 
 
-def test_a_deleted_member_loses_its_disk_records_and_claims(agents, tmp_path):
-    set_member(agents, "s1")
+def test_a_deleted_pod_loses_its_disk_records_and_claims(agents, tmp_path):
+    set_pod(agents, "s1")
     log_dir = agents.config().cluster.log_dir
     os.makedirs(log_dir, exist_ok=True)
     for name in ("agents@m1.node.log", "agents@m1.node.log.1", "agents@m10.node.log"):
         open(os.path.join(log_dir, name), "w").close()
-    assert set_member(agents, "d1", "deleted") == ({"member": "m1", "deleted": True}, None)
+    assert set_pod(agents, "d1", "deleted") == ({"pod": "m1", "deleted": True}, None)
     operations = [c["operation"] for c in agents.invoked]
     assert operations == ["delete", "delete_disks"]
     assert agents.invoked[1]["execution"] == agents.runtimes.read("agents@m1").execution
-    assert not list(agents.ledger.claims()) and agents.members.read("agents", "m1") is None
+    assert not list(agents.ledger.claims()) and agents.pods.read("agents", "m1") is None
     assert sorted(os.listdir(log_dir)) == ["agents@m10.node.log"]
-    assert not list(agents.members.revisions.glob("*.json"))
+    assert not list(agents.pods.revisions.glob("*.json"))
     # The report carries its deletion for a while; deleting it again does nothing.
-    assert [r["state"] for r in agents.report()["members"]] == ["deleted"]
-    assert set_member(agents, "d2", "deleted") == ({"member": "m1", "deleted": True}, None)
+    assert [r["state"] for r in agents.report()["pods"]] == ["deleted"]
+    assert set_pod(agents, "d2", "deleted") == ({"pod": "m1", "deleted": True}, None)
     # Made again, it goes on counting generations.
-    assert set_member(agents, "s2")[0]["generation"] == 2
+    assert set_pod(agents, "s2")[0]["generation"] == 2
 
 
 def test_env_once_goes_into_one_generation_and_only_its_names_are_kept(agents):
-    assert "env_once goes with a start only" in set_member(agents, "x1", "stopped", env_once={"TOKEN": "t"})[1]
-    set_member(agents, "s1", env_once={"TOKEN": "secret-1"})
-    member = agents.members.read("agents", "m1")
-    assert member.env_once_keys == ["TOKEN"] and "secret-1" not in str(member.dump())
+    assert "env_once goes with a start only" in set_pod(agents, "x1", "stopped", env_once={"TOKEN": "t"})[1]
+    set_pod(agents, "s1", env_once={"TOKEN": "secret-1"})
+    pod = agents.pods.read("agents", "m1")
+    assert pod.env_once_keys == ["TOKEN"] and "secret-1" not in str(pod.dump())
     assert agents.runtimes.read("agents@m1").request["environment"]["TOKEN"] == "secret-1"
     # Each start with it is a generation of its own.
-    assert set_member(agents, "s2", env_once={"TOKEN": "secret-2"})[0]["generation"] == 2
+    assert set_pod(agents, "s2", env_once={"TOKEN": "secret-2"})[0]["generation"] == 2
 
 
-def test_a_member_command_carried_out_before_a_restart_is_not_repeated(agents):
-    params = member_params(agents, env_once={"TOKEN": "t"})
-    first = agents.set_member(params, "s1")
-    assert agents.set_member(params, "s1") == first
+def test_a_pod_command_carried_out_before_a_restart_is_not_repeated(agents):
+    params = pod_params(agents, env_once={"TOKEN": "t"})
+    first = agents.set_pod(params, "s1")
+    assert agents.set_pod(params, "s1") == first
     assert agents.runtimes.read("agents@m1").execution.generation == 1 and not agents.invoked
 
 
-def test_an_app_holds_at_most_its_members(agents):
-    set_member(agents, "s1", key="m1")
-    set_member(agents, "s2", key="m2", desired="stopped")
-    result, error = set_member(agents, "s3", key="m3")
-    assert "most members (2)" in error and agents.members.read("agents", "m3") is None
+def test_an_app_holds_at_most_its_pods(agents):
+    set_pod(agents, "s1", key="m1")
+    set_pod(agents, "s2", key="m2", desired="stopped")
+    result, error = set_pod(agents, "s3", key="m3")
+    assert "most pods (2)" in error and agents.pods.read("agents", "m3") is None
 
 
-def test_a_members_disk_does_not_shrink(agents):
-    set_member(agents, "s1", shape={**SMALL, "disk_gb": 2})
-    result, error = set_member(agents, "s2", shape=SMALL)
+def test_a_pods_disk_does_not_shrink(agents):
+    set_pod(agents, "s1", shape={**SMALL, "disk_gb": 2})
+    result, error = set_pod(agents, "s2", shape=SMALL)
     assert "does not shrink" in error
     assert agents.ledger.get("disk:agents@m1").disk_bytes == disk_image_bytes(2, 8192)
     # It grows in place.
-    assert set_member(agents, "s3", shape={**SMALL, "disk_gb": 3})[1] is None
+    assert set_pod(agents, "s3", shape={**SMALL, "disk_gb": 3})[1] is None
     assert agents.ledger.get("disk:agents@m1").disk_bytes == disk_image_bytes(3, 8192)
 
 
-def test_a_member_the_node_has_no_room_for_claims_no_run(agents):
-    result, error = set_member(agents, "s1", shape={**SMALL, "memory_limit_gb": 65})
+def test_a_pod_the_node_has_no_room_for_claims_no_run(agents):
+    result, error = set_pod(agents, "s1", shape={**SMALL, "memory_limit_gb": 65})
     assert "no room" in error and "memory" in error
-    assert agents.ledger.get("member:agents@m1") is None and not agents.supervisor.names()
+    assert agents.ledger.get("pod:agents@m1") is None and not agents.supervisor.names()
 
 
-def test_only_a_member_mode_app_has_members(executor):
-    result, error = set_member(executor, "s1", app="proof")
-    assert "not a member-mode app" in error
+def test_only_a_pod_mode_app_has_pods(executor):
+    result, error = set_pod(executor, "s1", app="proof")
+    assert "not an app with pods" in error
 
 
-def test_disabling_a_member_mode_app_stops_its_members(agents):
-    set_member(agents, "s1", key="m1")
-    set_member(agents, "s2", key="m2")
+def test_disabling_a_pod_mode_app_stops_its_pods(agents):
+    set_pod(agents, "s1", key="m1")
+    set_pod(agents, "s2", key="m2")
     entry = yaml.safe_load(agents.apps_file.read_text())["apps"][0]
     assert agents.set_app({"app": entry, "disabled": True})["cleaned"]
     assert not agents.supervisor.names()
     assert sorted(c.holder for c in agents.ledger.claims()) == ["disk:agents@m1", "disk:agents@m2"]
-    assert {m.desired for m in agents.members.all()} == {"stopped"}
+    assert {m.desired for m in agents.pods.all()} == {"stopped"}
 
 
-def test_removing_a_member_mode_app_stops_its_members_and_deleting_it_removes_them(agents):
-    set_member(agents, "s1")
+def test_removing_a_pod_mode_app_stops_its_pods_and_deleting_it_removes_them(agents):
+    set_pod(agents, "s1")
     assert app_message(agents, "remove-1", {"remove": True}, app="agents", ns="c" * 32) == ({"removed": ["agents"]}, None)
     assert not agents.supervisor.names() and [c.holder for c in agents.ledger.claims()] == ["disk:agents@m1"]
-    assert agents.members.read("agents", "m1").state == "stopped"
-    configure(agents, member_app())
+    assert agents.pods.read("agents", "m1").state == "stopped"
+    configure(agents, pod_app())
     result, error = app_message(agents, "remove-2", {"remove": True, "delete": {}}, app="agents", ns="c" * 32)
     assert error is None and result["removed"] == ["agents"]
     assert "delete_disks" in [c["operation"] for c in agents.invoked]
-    assert not list(agents.ledger.claims()) and not list(agents.members.all())
+    assert not list(agents.ledger.claims()) and not list(agents.pods.all())
 
 
-def test_a_member_mode_entry_is_ready_and_started_and_cleaned_once_its_members_stop(agents):
+def test_a_pod_mode_entry_is_ready_and_started_and_cleaned_once_its_pods_stop(agents):
     # The scheduler starts no replicas of it: an enabled entry is as it should be.
-    set_member(agents, "s1")
+    set_pod(agents, "s1")
     [entry] = agents.report()["apps"]
     assert entry["ready"] and entry["started"] and not entry["cleaned"]
     raw = yaml.safe_load(agents.apps_file.read_text())["apps"][0]
@@ -1088,9 +1088,9 @@ def test_a_member_mode_entry_is_ready_and_started_and_cleaned_once_its_members_s
     assert entry["cleaned"]
 
 
-def test_a_member_whose_revision_is_gone_stops_without_its_template(agents):
-    set_member(agents, "s1")
-    gone = {**member_params(agents, "stopped"), "template": None, "shape": None}
+def test_a_pod_whose_revision_is_gone_stops_without_its_template(agents):
+    set_pod(agents, "s1")
+    gone = {**pod_params(agents, "stopped"), "template": None, "shape": None}
     agents.execute({"id": "s2", "operation": 8, "parameters": gone})
     done = node.read_json(agents.journal / "s2.json")
     assert done["error"] is None and done["result"]["state"] == "stopped"
@@ -1100,32 +1100,32 @@ def test_a_member_whose_revision_is_gone_stops_without_its_template(agents):
     assert "needs its revision's template" in node.read_json(agents.journal / "s3.json")["error"]
 
 
-def test_reports_carry_member_rows_and_list_every_member_now_and_then(agents, monkeypatch):
-    set_member(agents, "s1")
+def test_reports_carry_pod_rows_and_list_every_pod_now_and_then(agents, monkeypatch):
+    set_pod(agents, "s1")
     first = agents.report()
-    assert first["members_full"] and [(r["key"], r["state"]) for r in first["members"]] == [("m1", "starting")]
+    assert first["pods_full"] and [(r["key"], r["state"]) for r in first["pods"]] == [("m1", "starting")]
     step(agents, "agents@m1")
     second = agents.report()
-    assert not second["members_full"] and [(r["key"], r["state"]) for r in second["members"]] == [("m1", "running")]
-    # A ready member's execution is a runtime instance of its app's entry.
+    assert not second["pods_full"] and [(r["key"], r["state"]) for r in second["pods"]] == [("m1", "running")]
+    # A ready pod's execution is a runtime instance of its app's entry.
     [instance] = second["runtime_instances"]
     assert instance["entry_name"] == "agents" and instance["execution"]["allocation_id"] == "m1"
     # Unchanged for the window, its row goes; the next full listing carries it again.
-    member = agents.members.read("agents", "m1")
-    member.updated_at -= members_module.CHANGED_WINDOW_S + 1
-    agents.members.write(member)
-    reports = [agents.report() for _ in range(members_module.FULL_LISTING_EVERY)]
-    # One report in FULL_LISTING_EVERY lists every member again; the others carry no row.
-    [third] = [r for r in reports if r["members_full"]]
-    assert all(r["members"] == [] for r in reports if r is not third)
-    assert third["members_full"] and [r["key"] for r in third["members"]] == ["m1"]
+    pod = agents.pods.read("agents", "m1")
+    pod.updated_at -= pods_module.CHANGED_WINDOW_S + 1
+    agents.pods.write(pod)
+    reports = [agents.report() for _ in range(pods_module.FULL_LISTING_EVERY)]
+    # One report in FULL_LISTING_EVERY lists every pod again; the others carry no row.
+    [third] = [r for r in reports if r["pods_full"]]
+    assert all(r["pods"] == [] for r in reports if r is not third)
+    assert third["pods_full"] and [r["key"] for r in third["pods"]] == ["m1"]
 
 
-def test_a_restarted_bridge_adopts_its_running_members(agents):
-    set_member(agents, "s1")
-    set_member(agents, "s2", key="m2")
-    set_member(agents, "s3", key="m2", desired="stopped")
+def test_a_restarted_bridge_adopts_its_running_pods(agents):
+    set_pod(agents, "s1")
+    set_pod(agents, "s2", key="m2")
+    set_pod(agents, "s3", key="m2", desired="stopped")
     restarted = new_executor(agents.apps_file.parent)
     restarted.adopt()
     assert restarted.supervisor.names() == {"agents@m1"}
-    assert sorted(c.holder for c in restarted.ledger.claims()) == ["disk:agents@m1", "disk:agents@m2", "member:agents@m1"]
+    assert sorted(c.holder for c in restarted.ledger.claims()) == ["disk:agents@m1", "disk:agents@m2", "pod:agents@m1"]

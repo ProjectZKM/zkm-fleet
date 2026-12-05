@@ -517,16 +517,16 @@ class ControlPlaneConfig(Record):
     shim_openshell: ShimOpenShellConfig | None = None
     shim_machine_labels: dict[str, str] = field(default_factory=dict)
     shim_tee: ShimTeeConfig | None = None
-    # trusted-shim-disk, installed root-owned and allowed through sudo: members' disks need it.
+    # trusted-shim-disk, installed root-owned and allowed through sudo: pods' disks need it.
     shim_disk_helper: str | None = None
     # The node ledger's capacity. CPUs and GPU ids default to the machine's own.
     node_cpus: float | None = None
     node_gpus: list[str] | None = None
     # Memory the node's own processes keep; the rest is the ledger's.
     reserved_memory_gb: float = 4
-    # What members' disks may take of the node's disk, in GiB; none without it.
+    # What pods' disks may take of the node's disk, in GiB; none without it.
     disk_budget_gb: float = 0
-    # A member counts its memory_gb, its request, instead of its memory_limit_gb.
+    # A pod counts its memory_gb, its request, instead of its memory_limit_gb.
     memory_overcommit: bool = False
 
     def __post_init__(self) -> None:
@@ -705,17 +705,17 @@ class Isolation(Record):
                 "capabilities": sorted(self.capabilities), "pids": self.pids}
 
 
-# What a member gets unless its app's entry sets `isolation`.
-MEMBER_ISOLATION = Isolation(read_only_root=True, tmpfs_mb={"/tmp": 64})
+# What a pod gets unless its app's entry sets `isolation`.
+POD_ISOLATION = Isolation(read_only_root=True, tmpfs_mb={"/tmp": 64})
 
 
-# A member disk's bytes per file slot (ext4 inode) unless its shape sets another.
+# A pod disk's bytes per file slot (ext4 inode) unless its shape sets another.
 DEFAULT_BYTES_PER_INODE = 8192
 
 
 @dataclass(kw_only=True)
-class MemberShape(Record):
-    """What one member of a member-mode app reserves and may use."""
+class PodShape(Record):
+    """What one pod of an app with pods reserves and may use."""
 
     cpus: float = 0
     cpu_limit: float | None = None
@@ -739,26 +739,26 @@ class MemberShape(Record):
                 or self.bytes_per_inode is not None and not (
                     isinstance(self.bytes_per_inode, int) and 1024 <= self.bytes_per_inode <= 65536
                     and self.bytes_per_inode & (self.bytes_per_inode - 1) == 0)):
-            raise ModelError("a member shape sets memory_limit_gb and disk_gb (at most 16 TiB), memory_gb no more "
+            raise ModelError("a pod shape sets memory_limit_gb and disk_gb (at most 16 TiB), memory_gb no more "
                              "than its limit, cpu_limit when it reserves no cpus, and bytes_per_inode, if any, "
                              "a power of two from 1024 to 65536")
 
 
 @dataclass(kw_only=True)
-class MemberMode(Record):
-    """An app run as keyed members, each with its own environment, shape, disk and
+class PodMode(Record):
+    """An app run as keyed pods, each with its own environment, shape, disk and
     lifecycle, instead of as replicas."""
 
     max: int
-    # Where each member's disk is mounted; HOME and TMPDIR point there.
+    # Where each pod's disk is mounted; HOME and TMPDIR point there.
     disk_target: str
-    shapes: dict[str, MemberShape]
+    shapes: dict[str, PodShape]
 
     def __post_init__(self) -> None:
         if not 1 <= self.max <= 100_000 or not self.shapes or not container_path(self.disk_target):
-            raise ModelError("members: max 1..100000, at least one shape, and disk_target a container path")
+            raise ModelError("pods: max 1..100000, at least one shape, and disk_target a container path")
         if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", name) for name in self.shapes):
-            raise ModelError("members: a shape's name is lowercase letters, digits and -")
+            raise ModelError("pods: a shape's name is lowercase letters, digits and -")
 
 
 @dataclass(kw_only=True)
@@ -779,8 +779,8 @@ class AppSpec(Record):
     # An app's `isolated` puts it on the shim's network, where containers can't reach each other.
     network: str | None = None
     isolation: Isolation | None = None
-    # Member mode: keyed members instead of replicas.
-    members: MemberMode | None = None
+    # Pod mode: keyed pods instead of replicas.
+    pods: PodMode | None = None
     entrypoint: str | None = None
     namespace: str = "00000000000000000000000000000000"
     tag: str | None = None
@@ -901,14 +901,14 @@ class AppSpec(Record):
             raise ModelError("network is a prover's host network, or an app's isolated one on shim Docker")
         if self.isolation is not None and (self.runtime.driver != "docker" or self.native_access):
             raise ModelError("isolation applies to shim Docker")
-        if self.members is not None:
+        if self.pods is not None:
             if (self.kind is not AppRuntime.APP or self.runtime.driver != "docker" or self.native_access or self.gpus
                     or self.replicas not in (0, 1) or not re.fullmatch(r"[0-9]{1,10}:[0-9]{1,10}", self.user or "")
                     or self.port_base != 0 or self.container_port is None or self.extensions):
-                raise ModelError(f"{self.name}: members run on shim Docker as kind: app, without GPUs, replicas or "
+                raise ModelError(f"{self.name}: pods run on shim Docker as kind: app, without GPUs, replicas or "
                                  "extensions, with a numeric user uid:gid that owns their disks, and port_base 0 "
                                  "with the container_port they listen on")
-            # A member-mode app runs no replicas.
+            # An app with pods runs no replicas.
             self.replicas = 0
         if type(self.priority) is not int or not -(2**31) <= self.priority < 2**31:
             raise ModelError("priority must be a signed 32-bit integer")
@@ -1015,9 +1015,9 @@ class AppReplicaSpec(Record):
     launch_revision: int = 1
     # The GPU ids the node ledger holds for it.
     gpus: list[str] = field(default_factory=list)
-    # A member's key: its execution's allocation id. A replica's is its name.
-    member: str | None = None
-    # A member's disk, in bytes of its image.
+    # A pod's key: its execution's allocation id. A replica's is its name.
+    pod: str | None = None
+    # A pod's disk, in bytes of its image.
     disk_bytes: int | None = None
 
     @property
@@ -1026,7 +1026,7 @@ class AppReplicaSpec(Record):
 
     @property
     def allocation_id(self) -> str:
-        return self.member or self.name
+        return self.pod or self.name
 
     def node_log_path(self) -> str:
         return os.path.join(self.cluster.log_dir, f"{self.name}.node.log")

@@ -244,24 +244,24 @@ fn app_commands_address_every_app_by_its_name() {
 }
 
 #[test]
-fn member_commands_address_one_member_of_an_app() {
-    let member = r#"{"app":"agents","key":"a1","node":"cpu-box","state":"stopped","desired":"stopped"}"#;
+fn pod_commands_address_one_pod_of_an_app() {
+    let pod = r#"{"app":"agents","key":"a1","node":"cpu-box","state":"stopped","desired":"stopped"}"#;
     for (args, method, path, body, reply) in [
-        (vec!["put", "agents", "a1", "--shape", "small", "--env", "A=1", "--label", "team=x"], "PUT", "/apps/agents/members/a1?",
-            serde_json::json!({"shape":"small","env":{"A":"1"},"labels":{"team":"x"}}), member),
-        (vec!["start", "agents", "a1", "--env-once", "TOKEN=t", "--latest"], "POST", "/apps/agents/members/a1/start?",
-            serde_json::json!({"env_once":{"TOKEN":"t"},"revision":"latest"}), member),
-        (vec!["stop", "agents", "a1"], "POST", "/apps/agents/members/a1/stop?", serde_json::Value::Null, member),
-        (vec!["delete", "agents", "a1"], "DELETE", "/apps/agents/members/a1?", serde_json::Value::Null, member),
-        (vec!["get", "agents", "a1"], "GET", "/apps/agents/members/a1?", serde_json::Value::Null, member),
-        (vec!["list", "agents", "--label", "team=x"], "GET", "/apps/agents/members?namespace=alice&label=team%3Dx", serde_json::Value::Null, "[]"),
+        (vec!["put", "agents", "a1", "--shape", "small", "--env", "A=1", "--label", "team=x"], "PUT", "/apps/agents/pods/a1?",
+            serde_json::json!({"shape":"small","env":{"A":"1"},"labels":{"team":"x"}}), pod),
+        (vec!["start", "agents", "a1", "--env-once", "TOKEN=t", "--latest"], "POST", "/apps/agents/pods/a1/start?",
+            serde_json::json!({"env_once":{"TOKEN":"t"},"revision":"latest"}), pod),
+        (vec!["stop", "agents", "a1"], "POST", "/apps/agents/pods/a1/stop?", serde_json::Value::Null, pod),
+        (vec!["delete", "agents", "a1"], "DELETE", "/apps/agents/pods/a1?", serde_json::Value::Null, pod),
+        (vec!["get", "agents", "a1"], "GET", "/apps/agents/pods/a1?", serde_json::Value::Null, pod),
+        (vec!["list", "agents", "--label", "team=x"], "GET", "/apps/agents/pods?namespace=alice&label=team%3Dx", serde_json::Value::Null, "[]"),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let token = token_file(&format!("member-{}", args[0]));
+        let token = token_file(&format!("pod-{}", args[0]));
         let server = stub(listener, 1, move |_, _| (200, reply.into()));
         let output = cli().args(["--json", "--namespace", "alice", "--url", &url, "--token-file"]).arg(&token)
-            .arg("member").args(&args).output().unwrap();
+            .arg("pod").args(&args).output().unwrap();
         let seen = server.join().unwrap();
         std::fs::remove_file(token).unwrap();
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));

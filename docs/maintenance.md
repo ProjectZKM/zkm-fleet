@@ -128,7 +128,7 @@ ownership. A `--scheduler` that differs from `apps.yaml`'s `scheduler` updates i
 too, and `--cpus` and `--cuda` set `node_cpus` and `node_gpus` there.
 
 
-Apps, members and batch jobs keep running through the agent restart: the restarted
+Apps, pods and batch jobs keep running through the agent restart: the restarted
 bridge takes them up from its records, with the resources its ledger holds for them. The upgrade
 touches neither `etc/` (watchdog.env, apps.yaml, batches.yaml, tokens) nor `work/`;
 leave app endpoints running when their programs are unchanged.
@@ -308,7 +308,7 @@ and send `fleet-node` SIGTERM, waiting for it to exit. Then edit
 node_cpus: 128
 node_gpus: ["0", "1", "2", "3", "4", "5", "6", "7"]
 reserved_memory_gb: 4      # memory the node keeps for itself; the rest is handed out
-disk_budget_gb: 2000       # what members' disks may take; 0 takes no members
+disk_budget_gb: 2000       # what pods' disks may take; 0 takes no pods
 ```
 
 These are the node's total capacity, shared by every allocation, within its hardware.
@@ -402,9 +402,9 @@ has:
 | `libexec/` | Pinned shim and tunnel-helper binaries (`<name>/<sha256>/`) that a running shim executes, and copies of the units the installer wrote; keep every hash `apps.yaml` names |
 | `apps/` | Packaged application binaries and guest ELFs |
 | `etc/` | Machine configuration and private credentials |
-| `work/jobs/` | Local batch job records and output workspaces (`FLEET_JOBS_DIR`); under `.node/`, the ledger's claims, allocation records, members and the command journal |
+| `work/jobs/` | Local batch job records and output workspaces (`FLEET_JOBS_DIR`); under `.node/`, the ledger's claims, allocation records, pods and the command journal |
 | `work/apps/` | App-owned checkpoints, inputs, outputs and reports |
-| `work/logs/` | Process logs and each replica's and member's node log |
+| `work/logs/` | Process logs and each replica's and pod's node log |
 | `work/.maintenance/` | Deployment and resource provisioning receipts |
 | `work/shim/` | The shim's state (`shim_state_dir`): its control socket and allocation and replay journals |
 | `backup/` | The last upgrade's rollback copy; remove it once the upgrade checks out |
