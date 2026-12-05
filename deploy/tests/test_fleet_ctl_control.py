@@ -159,7 +159,7 @@ def test_openshell_up_refuses_unprepared_files_before_touching_anything(control,
 
 @pytest.mark.parametrize("fleet_yaml", [
     "control_addr: 0.0.0.0:51001\n",
-    "policy_gateway:\n  program_elf: /x\n  # openshell:\n  #   compute_socket: /s\n",
+    "policy_gateway:\n  program_elf: /x\n  # openshell:\n  #   embedded_args: [--config, /c]\n",
     "policy_gateway:\n  openshell:\n  program_elf: /x\n",
 ])
 def test_openshell_up_refuses_without_policy_gateway_openshell(control, fleet_yaml):

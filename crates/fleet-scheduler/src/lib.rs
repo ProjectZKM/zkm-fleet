@@ -137,9 +137,8 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     let compute_loop = async move {
         match openshell_cfg {
             // The gateway lives as long as the scheduler: the select below drops it on exit.
-            Some(o) if o.embedded_args.is_some() => openshell::serve_embedded(compute_controller,
-                o.embedded_args.unwrap_or_default(), Box::pin(std::future::pending())).await,
-            Some(o) => openshell::serve(compute_controller, o.compute_socket).await,
+            Some(o) => openshell::serve_embedded(compute_controller, o.embedded_args,
+                Box::pin(std::future::pending())).await,
             None => std::future::pending::<anyhow::Result<()>>().await,
         }
     };

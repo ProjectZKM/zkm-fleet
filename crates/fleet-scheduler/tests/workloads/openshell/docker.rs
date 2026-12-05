@@ -1,4 +1,5 @@
-//! Opt-in stock gateway/driver acceptance. Proof and route-grant authorities are fixtures.
+//! Opt-in Docker acceptance: the stock Docker driver and real supervisors, with the gateway the
+//! scheduler embeds behind the packaged Envoy. Proof and route-grant authorities are fixtures.
 use super::*;
 use std::{path::Path, process::Command};
 
@@ -52,21 +53,7 @@ impl Drop for DockerScope {
     }
 }
 
-/// The gateway under test: the pinned stock binary, or the one the scheduler embeds.
-enum Gateway {
-    Stock(tokio::process::Child),
-    Embedded(gateway::Embedded),
-}
-impl Gateway {
-    async fn stop(&mut self) {
-        match self {
-            Gateway::Stock(process) => process.kill().await.unwrap(),
-            Gateway::Embedded(embedded) => embedded.stop().await,
-        }
-    }
-}
-
-/// `supervisor_port` is where supervisors reach the gateway: its own port, or Envoy's.
+/// Supervisors reach the gateway through Envoy, on `supervisor_port`.
 async fn driver(
     root: &Path,
     socket: &Path,
@@ -114,33 +101,27 @@ async fn driver(
     child
 }
 
+/// Supervisors reach the gateway the scheduler embeds only through the packaged Envoy,
+/// with the tokens it mints for their sandboxes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires stock gateway/driver binaries, supervisor with shim socket helper, pinned images, Docker and openssl"]
-async fn stock_docker_startup_reaches_gateway_readiness_and_cleans_up_offline() {
-    startup(Mode::Http, false).await;
-}
-
-/// The same launch with the gateway the scheduler embeds: supervisors reach it only
-/// through the packaged Envoy, with the tokens it mints for their sandboxes.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires the stock driver binary, supervisor with shim socket helper, pinned images, Docker and openssl"]
-async fn docker_supervisors_reach_the_embedded_gateway_through_envoy() {
-    startup(Mode::Http, true).await;
+#[ignore = "requires the stock Docker driver binary, supervisor with shim socket helper, pinned images, Docker and openssl"]
+async fn docker_startup_reaches_gateway_readiness_through_envoy_and_cleans_up_offline() {
+    startup(Mode::Http).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires stock gateway/driver binaries, supervisor with shim socket helper, pinned images, Docker and openssl"]
-async fn stock_docker_tcp_services_require_banner_and_drain_on_revocation() {
-    startup(Mode::Tcp, false).await;
+#[ignore = "requires the stock Docker driver binary, supervisor with shim socket helper, pinned images, Docker and openssl"]
+async fn docker_tcp_services_require_banner_and_drain_on_revocation() {
+    startup(Mode::Tcp).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires stock gateway/driver binaries, supervisor with shim socket helper, pinned images, Docker and openssl"]
-async fn stock_docker_ingress_logs_exec_and_durable_volume() {
-    startup(Mode::Services, false).await;
+#[ignore = "requires the stock Docker driver binary, supervisor with shim socket helper, pinned images, Docker and openssl"]
+async fn docker_ingress_logs_exec_and_durable_volume() {
+    startup(Mode::Services).await;
 }
 
-async fn startup(mode: Mode, embedded: bool) {
+async fn startup(mode: Mode) {
     let tcp = mode == Mode::Tcp;
     let services_mode = mode == Mode::Services;
     let service_names: Vec<String> = if services_mode {
@@ -196,7 +177,7 @@ async fn startup(mode: Mode, embedded: bool) {
     let mut c = Arc::try_unwrap(c).ok().unwrap();
     let p = Arc::get_mut(c.policy.as_mut().unwrap()).unwrap();
     p.test_network(network.clone());
-    // Exec reaches the stock gateway, which starts after the launch store.
+    // Exec reaches the embedded gateway, which starts after the launch store.
     let late = Arc::new(managed::LateGateway::default());
     let mut launches = crate::openshell::Launches::open(&root.join("launches"), admission.clone()).unwrap();
     if services_mode {
@@ -211,20 +192,8 @@ async fn startup(mode: Mode, embedded: bool) {
         workloads: c.clone(),
     });
     let http = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let compute_socket = root.join("compute.sock");
-    let cc = c.clone();
-    let path = compute_socket.clone();
-    let compute = tokio::spawn(async move { crate::openshell::serve(cc, path).await.unwrap() });
-    socket_ready(&compute_socket).await;
-    let (mut gateway_process, mut gateway, api_port, supervisor_port) = if embedded {
-        let (embedded, client) = gateway::start_embedded(&root, c.clone()).await;
-        let (api, envoy) = (embedded.api_port, embedded.envoy_port);
-        (Gateway::Embedded(embedded), client, api, envoy)
-    } else {
-        let api_port = gateway::port();
-        let (process, client) = gateway::start_at(&root, &compute_socket, api_port, services_mode).await;
-        (Gateway::Stock(process), client, api_port, api_port)
-    };
+    let (mut embedded, mut gateway) = gateway::start_embedded(&root, c.clone(), services_mode).await;
+    let (api_port, supervisor_port) = (embedded.api_port, embedded.envoy_port);
     let gateway_config = crate::config::OpenShellGatewayConfig {
         endpoint: format!("https://127.0.0.1:{api_port}"),
         ca_file: root.join("ca.pem"),
@@ -389,7 +358,7 @@ async fn startup(mode: Mode, embedded: bool) {
         c.deliveries.record(&offer.ticket).unwrap().state,
         "acknowledged"
     );
-    let mut compute_client = compute_client(compute_socket).await;
+    let mut compute_client = Driver::new(c.clone());
     let mut previous = None;
     let (owned_native, host_key) = tokio::time::timeout(Duration::from_secs(90), async {
         loop {
@@ -543,8 +512,7 @@ async fn startup(mode: Mode, embedded: bool) {
         stop.cancel();
         daemon.await.unwrap();
         native.kill().await.unwrap();
-        gateway_process.stop().await;
-        compute.abort();
+        embedded.stop().await;
         http.abort();
         return;
     }
@@ -556,8 +524,7 @@ async fn startup(mode: Mode, embedded: bool) {
         stop.cancel();
         daemon.await.unwrap();
         native.kill().await.unwrap();
-        gateway_process.stop().await;
-        compute.abort();
+        embedded.stop().await;
         http.abort();
         return;
     }
@@ -853,11 +820,10 @@ async fn startup(mode: Mode, embedded: bool) {
     .await
     .expect("lost Fleet owner must revoke joined readiness");
     // Cleanup must not require the gateway or central ledger to be available.
-    gateway_process.stop().await;
+    embedded.stop().await;
     observer.refresh(&c).await;
     assert_eq!(published(), 0);
     observation.abort();
-    compute.abort();
     http.abort();
     // Business bytes still use local supervisor -> native boundary, with the
     // central OpenShell gateway and Fleet HTTP control plane offline.

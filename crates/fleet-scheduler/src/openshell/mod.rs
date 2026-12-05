@@ -940,8 +940,10 @@ impl openshell_server::ComputeDriverFactory for EmbeddedDriver {
     }
 }
 
-/// The driver name an embedded gateway selects (`--compute-driver fleet`).
-pub(crate) const EMBEDDED_DRIVER: &str = "fleet";
+/// The driver name an embedded gateway selects. Fleet's driver stands in for the native
+/// Docker driver: it reports `docker`, a launch's `driver_config` is keyed `docker`, and the
+/// gateway forwards only the block named after its active driver.
+pub(crate) const EMBEDDED_DRIVER: &str = "docker";
 
 /// Runs the OpenShell gateway in this process, with Fleet as its compute driver.
 /// `args` are the gateway's own arguments; it stops when `shutdown` completes.
@@ -962,91 +964,4 @@ pub(crate) async fn serve_embedded(
     openshell_server::cli::run_embedded(args, drivers, shutdown)
         .await
         .map_err(|e| anyhow::anyhow!("embedded OpenShell gateway: {e}"))
-}
-
-pub(crate) async fn serve(c: Arc<WorkloadController>, path: PathBuf) -> anyhow::Result<()> {
-    use fs2::FileExt;
-    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("missing socket parent"))?;
-    let m = std::fs::symlink_metadata(parent)?;
-    anyhow::ensure!(
-        m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.permissions().mode() & 0o077 == 0,
-        "private same-user compute directory required"
-    );
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path.with_extension("lock"))?;
-    let m = lock.metadata()?;
-    anyhow::ensure!(
-        m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.permissions().mode() & 0o077 == 0,
-        "private socket lock required"
-    );
-    lock.try_lock_exclusive()?;
-    if let Ok(m) = std::fs::symlink_metadata(&path) {
-        anyhow::ensure!(
-            m.file_type().is_socket()
-                && m.uid() == unsafe { libc::geteuid() }
-                && m.permissions().mode() & 0o077 == 0,
-            "unsafe existing socket"
-        );
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::UnixStream::connect(&path),
-        )
-        .await
-        {
-            Ok(Err(e))
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                ) =>
-            {
-                std::fs::remove_file(&path)?
-            }
-            _ => anyhow::bail!("compute socket is already in use"),
-        }
-    }
-    let listener = tokio::net::UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    struct SocketGuard(PathBuf, u64, u64, std::fs::File);
-    impl Drop for SocketGuard {
-        fn drop(&mut self) {
-            if std::fs::symlink_metadata(&self.0)
-                .is_ok_and(|m| m.dev() == self.1 && m.ino() == self.2)
-            {
-                let _ = std::fs::remove_file(&self.0);
-            }
-            let _ = self.3.unlock();
-        }
-    }
-    let meta = std::fs::symlink_metadata(&path)?;
-    let _guard = SocketGuard(path.clone(), meta.dev(), meta.ino(), lock);
-    let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
-    use tokio_stream::StreamExt;
-    let incoming = incoming.filter_map(|s| match s {
-        Ok(s)
-            if s.peer_cred()
-                .is_ok_and(|p| p.uid() == unsafe { libc::geteuid() }) =>
-        {
-            Some(Ok(s))
-        }
-        Ok(_) => None,
-        Err(e) => Some(Err(e)),
-    });
-    tonic_native::transport::Server::builder()
-        .add_service(
-            compute_driver_server::ComputeDriverServer::new(Compute(c))
-                .max_decoding_message_size(1024 * 1024)
-                .max_encoding_message_size(4 * 1024 * 1024),
-        )
-        .serve_with_incoming(incoming)
-        .await?;
-    Ok(())
 }

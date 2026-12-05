@@ -859,12 +859,9 @@ policy_gateway:
 ```
 
 The gateway is built from the ZactoAI fork of OpenShell pinned in `Cargo.lock`, which adds
-the embedding entry point ([installation](installation.md#openshell-gateway)). Without `embedded_args`, the scheduler
-instead serves a separate gateway over `compute_socket`, a Unix socket in a directory owned
-by the scheduler's UID with mode 0700; Fleet creates a 0600 socket and accepts only that
-UID, and the gateway runs with `--compute-driver docker --compute-driver-socket` pointing to
-it. Operators deploy the node's native compute driver separately; the scheduler does not
-launch it.
+the embedding entry point ([installation](installation.md#openshell-gateway)); Fleet's
+compute driver runs in the same process. Operators deploy the node's native compute driver
+separately; the scheduler does not launch it.
 The admission acknowledgement must match
 the node's `shim_openshell` settings. This profile supports CPU/memory
 limits, exact-count GPUs, durable volumes, and private HTTP or banner-checked TCP app routes. It
@@ -945,7 +942,7 @@ The startup flow is synchronous through proof verification and native creation:
 6. Shim inspection returns a bounded native observation stripped of configuration,
    credentials, local endpoint addresses and condition messages. Bridge heartbeats
    carry that control metadata while retaining `ready: false` and no services.
-   Fleet returns only fresh, allocation-owned observations to the stock gateway;
+   Fleet returns only fresh, allocation-owned observations to the gateway;
    an observation cannot bypass proof/delivery, cross workspaces, or replace a
    pinned native instance. The gateway still owns supervisor/fence readiness.
 
@@ -1024,7 +1021,7 @@ namespace token:
 For every reservation a node reports for the app, and again for each new
 generation (a restart, a reschedule, a settings update), the scheduler activates
 the policy for that exact execution, prepares the launch from the entry Fleet
-admitted and the devices its node claimed, and submits the create to the stock gateway
+admitted and the devices its node claimed, and submits the create to the gateway
 in the namespace's workspace. Steps 4 to 6 above then run as they do for a
 caller's own submission, with one proof per generation. An attempt that fails is
 tried again, after 2 s doubling to 60 s, for as long as the node reports the
@@ -1068,7 +1065,7 @@ become `awaiting_payload` after restart and require the identical body/ticket wh
 its grant is valid. Dispatched records are never automatically redelivered. Inspect
 the exact shim allocation for an uncertain result. `DELETE` cancels only a queued
 delivery; stop/delete of a running allocation belongs to Fleet's lifecycle API,
-not the stock gateway's lifecycle RPCs in this profile.
+not the gateway's lifecycle RPCs in this profile.
 
 This retains Fleet's trusted cluster-agent/session model; it is not TEE attestation
 or individual cryptographic node enrollment. Production links use HTTPS.
@@ -1104,47 +1101,34 @@ temporary public TLS ingress, with SSH used only for fixture setup/cleanup.
 These transport tests use synthetic grants and loopback applications; they do
 not replace cross-machine Fleet/OpenShell control or real Film/ClawUp acceptance.
 
-The opt-in control integration test launches the pinned, unmodified gateway with
-mTLS and exercises actual Fleet HTTP/UDS, node delivery and the persistent shim.
-Proof and native compute are explicit test doubles; it does not establish workload
-isolation or application readiness:
-
-```sh
-OPENSHELL_GATEWAY_BINARY=/absolute/path/to/pinned/openshell-gateway \
-  cargo test --locked -p fleet-scheduler --lib stock_gateway_startup -- --ignored
-```
-
-The same launch runs through the gateway the scheduler embeds, behind the packaged Envoy
-(`deploy/gateway.yaml.in`, in Docker on the host network). A supervisor's call then goes
-through Envoy with the sandbox token the gateway minted for the launch: that token is
-accepted for its own sandbox only, and a call without it is refused. It needs Docker and
-openssl:
+The opt-in control integration test runs a launch through the gateway the scheduler
+embeds, behind the packaged Envoy (`deploy/gateway.yaml.in`, in Docker on the host
+network), and exercises actual Fleet HTTP, node delivery and the persistent shim. Proof
+and native compute are explicit test doubles; it does not establish workload isolation
+or application readiness. A supervisor's call then goes through Envoy with the sandbox
+token the gateway minted for the launch: that token is accepted for its own sandbox
+only, and a call without it is refused. It needs Docker and openssl:
 
 ```sh
 cargo test --locked -p fleet-scheduler --lib a_supervisor_reaches_the_embedded_gateway_through_envoy -- --ignored
 ```
 
 The Docker acceptance additionally launches the stock Docker driver and real
-workload/supervisor containers. Build both binaries from the pinned OpenShell
-source and supply compatible, preloaded images by immutable ID. Compose the
+workload/supervisor containers. The driver's `grpc_endpoint` names Envoy, so the
+supervisors reach the embedded gateway only through it. Build the driver from the
+pinned OpenShell source (`cargo build --release -p openshell-driver-docker`) and supply compatible, preloaded images by immutable ID. Compose the
 supervisor with trusted-shim's `docker/openshell/Dockerfile.supervisor` and static
 `trusted-shim-socket` helper; the upstream supervisor and driver remain unchanged.
 The workload image must provide Python 3's standard library and numeric UID/GID
 1000 support (the acceptance uses `python:3.12-slim`):
 
 ```sh
-OPENSHELL_GATEWAY_BINARY=/absolute/path/to/pinned/openshell-gateway \
 OPENSHELL_DOCKER_DRIVER_BINARY=/absolute/path/to/pinned/openshell-driver-docker \
 OPENSHELL_TEST_SANDBOX_IMAGE=sha256:... \
 OPENSHELL_TEST_SUPERVISOR_IMAGE=sha256:... \
 OPENSHELL_TEST_WORKLOAD_IMAGE=sha256:... \
-  cargo test --locked -p fleet-scheduler --lib stock_docker_startup -- --ignored --nocapture
+  cargo test --locked -p fleet-scheduler --lib docker_startup -- --ignored --nocapture
 ```
-
-The same Docker launch also runs with the gateway the scheduler embeds:
-`docker_supervisors_reach_the_embedded_gateway_through_envoy` sets the driver's
-`grpc_endpoint` to the packaged Envoy, so the real supervisors join only through it.
-It needs the same variables except `OPENSHELL_GATEWAY_BINARY`.
 
 The test checks proof-before-create, joined gateway readiness, configuration
 activation, hard CPU/memory limits, network isolation, stale-owner rejection and
@@ -1173,13 +1157,13 @@ Containers and volumes are scoped by a unique test namespace. Private diagnostic
 and ephemeral certificates remain in the printed temporary directory, outside the
 repository. Cleanup targets only that namespace, including after test failure.
 
-`stock_docker_ingress_logs_exec_and_durable_volume` runs the same stack with a
+`docker_ingress_logs_exec_and_durable_volume` runs the same stack with a
 permissive admission policy and declares `chat` (single-use ingress) and
 `control`. Through the real router, it checks that a bound request reaches the
 app once, with the caller's own `Authorization`, and that replays, unbound
 grants, other bodies, paths and methods never do. Control returns the app's
 stdout and has no metadata, exec or restart routes. Administrative exec goes
-through the stock gateway as UID 1000, including multi-megabyte stdin, and a
+through the gateway as UID 1000, including multi-megabyte stdin, and a
 caller-chosen `root` is refused. Data the exec writes to the durable volume can
 still be read after the sandbox is deleted. The shim-created volume is removed
 when the test ends.
