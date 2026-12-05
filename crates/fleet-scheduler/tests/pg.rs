@@ -114,7 +114,7 @@ async fn schema_17_through_19_router_rows_remain_writable_after_upgrade() {
         assert!(upgraded.save_router_control(Some(&loaded),&next).await.unwrap());
         assert!(!upgraded.save_router_control(Some(&loaded),&state).await.unwrap(), "stale writers still lose");
         assert_eq!(upgraded.get(&original.id).await.unwrap(),Some(original));
-        assert_eq!(sqlx::query_scalar::<_,i32>("SELECT max(version) FROM fleet_schema").fetch_one(&pool).await.unwrap(),20);
+        assert_eq!(sqlx::query_scalar::<_,i32>("SELECT max(version) FROM fleet_schema").fetch_one(&pool).await.unwrap(),21);
         assert_eq!(PgStore::connect(&db).await.unwrap().router_control(&state.router_id).await.unwrap(),Some(next));
         admin.execute(format!("DROP SCHEMA {schema} CASCADE").as_str()).await.unwrap();
     }
@@ -332,7 +332,7 @@ async fn fresh_schema_requires_complete_job_identity() {
     PgStore::connect(&in_schema(&url, "fresh")).await.unwrap();
     assert_eq!(before, ddl(&admin, "fresh").await, "restart preserves the schema");
     let versions: Vec<i32> = sqlx::query_scalar("SELECT version FROM fresh.fleet_schema").fetch_all(&admin).await.unwrap();
-    assert_eq!(versions, vec![20]);
+    assert_eq!(versions, vec![21]);
 
     let bb = "b".repeat(64);
     for store in [&fresh] {
@@ -384,7 +384,7 @@ async fn fresh_schema_requires_complete_job_identity() {
     for sql in bad {
         assert!(sqlx::query(sql).execute(&admin).await.is_err(), "accepted: {sql}");
     }
-    let c = Token { id: "84".repeat(16), address: "84".repeat(20), label: String::new(), created_ms: 1, revoked_ms: None, apps: None, token_hash: Some("84".repeat(32)), tag: None, namespace: None, permissions: vec!["admin".into()],
+    let c = Token { id: "84".repeat(16), address: "84".repeat(20), label: String::new(), created_ms: 1, revoked_ms: None, token_hash: Some("84".repeat(32)), tag: None, namespace: None, permissions: vec!["admin".into()],
     };
     fresh.add_token(&c).await.unwrap();
 
@@ -431,10 +431,9 @@ async fn fresh_schema_requires_complete_job_identity() {
         ).await.unwrap();
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].id, "owned");
-    let scoped = Token { id: "85".repeat(16), namespace: Some(namespace.id.clone()), tag: None, address: "85".repeat(20), apps: Some(vec!["training".into()].into()), token_hash: Some("ab".repeat(32)), permissions: vec!["read".into()], ..c.clone() };
+    let scoped = Token { id: "85".repeat(16), namespace: Some(namespace.id.clone()), tag: None, address: "85".repeat(20), token_hash: Some("ab".repeat(32)), permissions: vec!["read".into()], ..c.clone() };
     fresh.add_token(&scoped).await.unwrap();
     let restored = fresh.tokens().await.unwrap().into_iter().find(|r| r.address == scoped.address).unwrap();
-    assert_eq!(restored.apps, scoped.apps);
     assert_eq!(restored.token_hash, scoped.token_hash);
     assert!(serde_json::to_value(&restored).unwrap().get("token_hash").is_none());
     assert_eq!(fresh.namespace_job(&namespace.id, None, "local-id").await.unwrap().unwrap().id, "owned");
@@ -533,7 +532,7 @@ async fn postgres_validates_key_value_tags_for_jobs_tokens_and_allocations() {
         tagged.tag = tag.into();
         store.upsert(&tagged).await.unwrap();
         let token = Token { id: format!("{index:032x}"), address: format!("{index:040x}"), label: tag.into(), created_ms: 1, revoked_ms: None,
-            namespace: Some(SYSTEM_NAMESPACE.into()), tag: Some(tag.into()), apps: None, token_hash: None, permissions: Vec::new(),
+            namespace: Some(SYSTEM_NAMESPACE.into()), tag: Some(tag.into()), token_hash: None, permissions: Vec::new(),
         };
         store.add_token(&token).await.unwrap();
         store.reserve(&Allocation { id: format!("allocation-{index}"), namespace: SYSTEM_NAMESPACE.into(), tag: Some(tag.into()), gpus: 1.0, cpus: 4.0,
@@ -580,7 +579,7 @@ async fn schema_14_migrates_to_the_current_schema_and_keeps_its_records() {
     PgStore::connect(&in_schema(&url, "current")).await.unwrap();
     assert_eq!(ddl(&admin, "v14").await, ddl(&admin, "current").await, "a migrated database has the schema a new one has");
     let versions: Vec<i32> = sqlx::query_scalar("SELECT version FROM v14.fleet_schema ORDER BY 1").fetch_all(&admin).await.unwrap();
-    assert_eq!(versions, vec![14, 20]);
+    assert_eq!(versions, vec![14, 21]);
 
     let apps = store.apps().await.unwrap();
     let named = |n: &str| apps.iter().find(|a| a.name == n).unwrap_or_else(|| panic!("no app {n}: {apps:?}"));
@@ -597,7 +596,6 @@ async fn schema_14_migrates_to_the_current_schema_and_keeps_its_records() {
     let token = |id: char| tokens.iter().find(|t| t.id == id.to_string().repeat(32)).unwrap();
     assert_eq!(token('1').permissions, vec!["read", "submit", "manage"]);
     assert_eq!(token('2').permissions, vec!["read", "submit"]);
-    assert_eq!(token('2').apps.as_ref().unwrap().values, vec!["ethproofs", "training"], "a grant names its app; one of no app goes");
     // Only an administrator's token has no namespace from now on.
     assert!(sqlx::query("INSERT INTO v14.fleet_tokens (id, address, created_ms) VALUES (repeat('4', 32), repeat('4', 40), 1)").execute(&admin).await.is_err());
     assert!(sqlx::query("INSERT INTO v14.fleet_tokens (id, address, created_ms, permissions) VALUES (repeat('4', 32), repeat('4', 40), 1, '{admin}')").execute(&admin).await.is_ok());

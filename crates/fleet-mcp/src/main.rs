@@ -568,7 +568,7 @@ impl ServerHandler for FleetMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(rmcp::model::Implementation::new("zkm-fleet", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Initialization and tool discovery are public. To execute a tool, send an Authorization: Bearer user-token header. Tool access is limited by that token's namespace, tag, and app grants.")
+            .with_instructions("Initialization and tool discovery are public. To execute a tool, send an Authorization: Bearer user-token header. Tool access is limited by that token's namespace and tag.")
     }
 }
 

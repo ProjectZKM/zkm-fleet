@@ -59,7 +59,7 @@ seconds), and gives up at once if the scheduler's container exits or restarts.
 `scheduler rollback` restores the backup, except that in `compose.env` it restores only
 the scheduler image, so settings added since (such as the OpenShell image pin and
 profile) stay. It recreates the HTTPS gateway if its configuration changes back. It refuses when
-the database schema changed since the upgrade (as from 0.1 to schema 20), because the
+the database schema changed since the upgrade (as from 0.1 to schema 21), because the
 older scheduler can't start on the migrated database: restore the Postgres and
 `data_dir` backups taken before the upgrade instead. The version is read from the bundled
 Postgres or, when `database_url` points elsewhere, with `psql` from the Compose Postgres

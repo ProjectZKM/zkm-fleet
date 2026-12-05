@@ -279,7 +279,7 @@ async fn a_pod_idle_past_its_apps_idle_stop_s_is_stopped_and_a_route_request_wak
     assert_eq!(pod(&c, "a1").desired, "stopped");
 
     // A token that may only read wakes it (but may not start it), and waking a running pod changes nothing.
-    let reader = user_token(&c, &ns, 7, "scope=default", Some(vec!["agents".into()]), false).await;
+    let reader = user_token(&c, &ns, 7, "scope=default", false).await;
     let wake = |token: String| { let c = c.clone(); let p = path("a1", "/wake"); async move {
         scale_call(c, &token, "POST", &p, json!({})).await.status() } };
     assert_eq!(scale_call(c.clone(), &reader, "POST", &path("a1", "/start"), json!({})).await.status(), StatusCode::FORBIDDEN);

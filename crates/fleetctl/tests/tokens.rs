@@ -82,7 +82,7 @@ fn issues_private_scoped_bundle_and_refuses_overwrite() {
     let env_file = dir.0.join("alice.env");
     let mut issue = cli();
     issue.args(["--json", "token", "issue", "--label", "alice",
-        "--namespace", "alice", "--tag", "scope=research", "--app", "training", "--endpoint", "https://127.0.0.1:51000", "--domain-name", "stage", "--url", &url,
+        "--namespace", "alice", "--tag", "scope=research", "--endpoint", "https://127.0.0.1:51000", "--domain-name", "stage", "--url", &url,
         "--token-file"]).arg(&admin).arg("--server-ca").arg(tls.join("ca.pem")).arg("--out").arg(&env_file);
     let output = issue.output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -91,7 +91,7 @@ fn issues_private_scoped_bundle_and_refuses_overwrite() {
     let token = std::fs::read_to_string(&token_file).unwrap();
     assert_eq!(registered["namespace"], "alice");
     assert_eq!(registered["tag"], "scope=research");
-    assert_eq!(registered["apps"], serde_json::json!(["training"]));
+    assert!(registered.get("apps").is_none(), "a token covers its namespace");
     assert_eq!(registered["token_hash"], hex::encode(sha2::Sha256::digest(token.as_bytes())));
     assert!(!String::from_utf8_lossy(&output.stdout).contains(&token));
     assert!(!String::from_utf8_lossy(&output.stderr).contains(&token));
@@ -111,7 +111,7 @@ fn issues_private_scoped_bundle_and_refuses_overwrite() {
     assert!(refreshed.status.success(), "{}", String::from_utf8_lossy(&refreshed.stderr));
     let replacement = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(replacement["namespace"], "1".repeat(32));
-    for field in ["apps", "permissions", "label", "tag"] { assert_eq!(replacement[field], registered[field]); }
+    for field in ["permissions", "label", "tag"] { assert_eq!(replacement[field], registered[field]); }
     assert_ne!(replacement["id"], registered["id"]);
     assert!(!String::from_utf8_lossy(&refreshed.stdout).contains(registered["address"].as_str().unwrap()));
     assert_ne!(replacement["token_hash"], registered["token_hash"]);
@@ -128,7 +128,7 @@ fn issues_private_scoped_bundle_and_refuses_overwrite() {
     assert!(tag.status.success());
     assert_eq!(String::from_utf8(tag.stdout).unwrap(),"scope=research");
     let untagged_env = dir.0.join("untagged.env");
-    let untagged = cli().args(["token","issue","--namespace","alice","--app","training",
+    let untagged = cli().args(["token","issue","--namespace","alice",
         "--endpoint","http://127.0.0.1:51000","--url",&url,"--token-file"])
         .arg(&admin).arg("--out").arg(&untagged_env).output().unwrap();
     assert!(untagged.status.success(),"{}",String::from_utf8_lossy(&untagged.stderr));
@@ -173,14 +173,13 @@ fn proof_token_bundle_uses_server_tls_without_a_client_certificate() {
             request.extend_from_slice(&buffer[..n]);
         }
         let body: serde_json::Value = serde_json::from_slice(&request[header_end..header_end + length]).unwrap();
-        assert_eq!(body["apps"][0], format!("eth/{}", "ab".repeat(32)));
+        assert!(body.get("apps").is_none());
         let response = r#"{"id":"abababababababababababababababab","namespace":"alice"}"#;
         write!(stream, "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
     });
     let env_file = dir.0.join("alice.env");
     let output = cli().args([
-        "--json", "token", "issue", "--namespace", "alice", "--app",
-        &format!("eth/{}", "ab".repeat(32)), "--endpoint", "https://fleet.example:51000",
+        "--json", "token", "issue", "--namespace", "alice", "--endpoint", "https://fleet.example:51000",
         "--domain-name", "fleet.example", "--server-ca",
     ]).arg(&server_ca).args(["--url", &url, "--token-file"]).arg(&admin)
         .arg("--out").arg(&env_file).output().unwrap();
@@ -297,7 +296,7 @@ fn an_administrator_issues_another_administrators_token() {
     assert!(seen[0].line.starts_with("POST /tokens HTTP/1.1"), "{}", seen[0].line);
     let body = &seen[0].body;
     assert_eq!((body["permissions"].clone(), body["label"].clone()), (serde_json::json!(["admin"]), serde_json::json!("ops")));
-    assert!(body.get("namespace").is_none() && body.get("apps").is_none());
+    assert!(body.get("namespace").is_none());
     let secret = std::fs::read_to_string(&out).unwrap();
     assert_eq!(body["token_hash"], hex::encode(sha2::Sha256::digest(secret.trim().as_bytes())));
     assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);

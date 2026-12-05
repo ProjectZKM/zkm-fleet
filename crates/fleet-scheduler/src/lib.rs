@@ -56,7 +56,7 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         // Nothing outside this process can issue one into memory: it issues its own.
         let path = cfg.data_dir.join("admin.token");
         let (admin, secret) = token::new_admin_token("in-memory scheduler");
-        fleet.add_user_token(&admin.id, &admin.address, &admin.label, None, admin.token_hash.clone(), None, None, admin.permissions.clone()).await?;
+        fleet.add_user_token(&admin.id, &admin.address, &admin.label, admin.token_hash.clone(), None, None, admin.permissions.clone()).await?;
         std::fs::create_dir_all(&cfg.data_dir)?;
         let _ = std::fs::remove_file(&path);
         write_secret(&path, &secret)?;
