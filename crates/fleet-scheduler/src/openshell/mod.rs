@@ -719,8 +719,8 @@ impl Compute {
 
 #[tonic_native::async_trait]
 impl compute_driver_server::ComputeDriver for Compute {
-    type WatchSandboxesStream =
-        tokio_stream::wrappers::ReceiverStream<std::result::Result<WatchSandboxesEvent, Status>>;
+    // Boxed, so the same driver serves the socket and the embedded gateway.
+    type WatchSandboxesStream = openshell_server::DriverWatchStream;
     async fn get_capabilities(
         &self,
         r: Request<GetCapabilitiesRequest>,
@@ -860,9 +860,7 @@ impl compute_driver_server::ComputeDriver for Compute {
                 tokio::select! {_=tx.closed()=>return,_=tokio::time::sleep(Duration::from_secs(1))=>()}
             }
         });
-        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
-            rx,
-        )))
+        Ok(Response::new(Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))))
     }
     async fn ensure_workspace(
         &self,
@@ -926,6 +924,44 @@ impl compute_driver_server::ComputeDriver for Compute {
             "delete through Fleet namespace lifecycle",
         ))
     }
+}
+
+/// The OpenShell gateway's compute driver inside this process: the gateway asks
+/// Fleet for sandboxes directly, with no socket between them.
+struct EmbeddedDriver(Arc<WorkloadController>);
+
+#[tonic_native::async_trait]
+impl openshell_server::ComputeDriverFactory for EmbeddedDriver {
+    async fn build(
+        &self,
+        _context: openshell_server::ComputeDriverBuildContext<'_>,
+    ) -> openshell_core::Result<openshell_server::ComputeDriverInstance> {
+        Ok(openshell_server::ComputeDriverInstance::InProcess(Arc::new(Compute(self.0.clone()))))
+    }
+}
+
+/// The driver name an embedded gateway selects (`--compute-driver fleet`).
+pub(crate) const EMBEDDED_DRIVER: &str = "fleet";
+
+/// Runs the OpenShell gateway in this process, with Fleet as its compute driver.
+/// `args` are the gateway's own arguments; it stops when `shutdown` completes.
+pub(crate) async fn serve_embedded(
+    c: Arc<WorkloadController>,
+    args: Vec<String>,
+    shutdown: openshell_server::ShutdownFuture,
+) -> anyhow::Result<()> {
+    let mut drivers = openshell_server::ComputeDriverRegistry::new();
+    drivers
+        .install(
+            openshell_server::ComputeDriverRegistration::new(EMBEDDED_DRIVER, 0, None, EmbeddedDriver(c))
+                .map_err(|e| anyhow::anyhow!("{e}"))?,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut args = args;
+    args.extend(["--compute-driver".into(), EMBEDDED_DRIVER.into()]);
+    openshell_server::cli::run_embedded(args, drivers, shutdown)
+        .await
+        .map_err(|e| anyhow::anyhow!("embedded OpenShell gateway: {e}"))
 }
 
 pub(crate) async fn serve(c: Arc<WorkloadController>, path: PathBuf) -> anyhow::Result<()> {
