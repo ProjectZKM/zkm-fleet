@@ -31,7 +31,6 @@ uuid.workspace = true
 rand = "0.8"
 reqwest.workspace = true
 base64 = "0.22"
-fs2 = "0.4"
 prost-native = { package = "prost", version = "0.14" }
 tonic-native = { package = "tonic", version = "0.14", features = ["transport", "tls-ring"] }
 # The OpenShell gateway, embedded in this process (ZactoAI fork: run_embedded).
@@ -41,7 +40,6 @@ tokio-stream = { version = "0.1", features = ["net"] }
 trusted-shim = { git = "https://github.com/attestx/trusted-shim", branch = "main", features = ["ziren"] }
 
 [dev-dependencies]
-hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 bincode.workspace = true
 prost.workspace = true

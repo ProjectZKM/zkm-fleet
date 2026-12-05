@@ -238,21 +238,25 @@ async fn try_shim_call(path: &std::path::Path, command: Value) -> anyhow::Result
     anyhow::ensure!(v.get("error").is_none(), "shim request rejected");
     Ok(v["result"].clone())
 }
-async fn compute_client(
-    path: std::path::PathBuf,
-) -> compute_driver_client::ComputeDriverClient<tonic_native::transport::Channel> {
-    let channel = tonic_native::transport::Endpoint::from_static("http://[::]:50051")
-        .connect_with_connector(tower::service_fn(move |_| {
-            let p = path.clone();
-            async move {
-                tokio::net::UnixStream::connect(p)
-                    .await
-                    .map(hyper_util::rt::TokioIo::new)
-            }
-        }))
-        .await
-        .unwrap();
-    compute_driver_client::ComputeDriverClient::new(channel)
+/// Fleet's compute driver, called in process as the embedded gateway calls it.
+#[derive(Clone)]
+struct Driver(Arc<crate::openshell::Compute>);
+impl Driver {
+    fn new(c: Arc<WorkloadController>) -> Self {
+        Self(Arc::new(crate::openshell::Compute(c)))
+    }
+    async fn get_capabilities(&mut self, r: GetCapabilitiesRequest,
+    ) -> std::result::Result<NativeResponse<GetCapabilitiesResponse>, Status> {
+        compute_driver_server::ComputeDriver::get_capabilities(&*self.0, NativeRequest::new(r)).await
+    }
+    async fn create_sandbox(&mut self, r: CreateSandboxRequest,
+    ) -> std::result::Result<NativeResponse<CreateSandboxResponse>, Status> {
+        compute_driver_server::ComputeDriver::create_sandbox(&*self.0, NativeRequest::new(r)).await
+    }
+    async fn get_sandbox(&mut self, r: GetSandboxRequest,
+    ) -> std::result::Result<NativeResponse<GetSandboxResponse>, Status> {
+        compute_driver_server::ComputeDriver::get_sandbox(&*self.0, NativeRequest::new(r)).await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -263,19 +267,13 @@ async fn startup_waits_for_proof_delivers_once_and_returns_only_fresh_owned_obse
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires pinned unmodified OPENSHELL_GATEWAY_BINARY and openssl"]
-async fn stock_gateway_startup_through_fleet_and_persistent_shim() {
-    startup(false, true, "docker").await;
-}
-
 /// The deployment's path for a node's supervisor: the packaged Envoy (port 8905) routes
 /// `/openshell.*` to the gateway the scheduler embeds, and the supervisor authenticates
 /// with the sandbox token the gateway minted for the launch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Docker and openssl"]
 async fn a_supervisor_reaches_the_embedded_gateway_through_envoy() {
-    startup_via(false, true, "docker", true).await;
+    startup(false, true, "docker").await;
 }
 
 mod attachments;
@@ -288,14 +286,9 @@ mod gateway;
 
 mod owner;
 
-async fn startup(forged: bool, stock: bool, driver: &str) {
-    startup_via(forged, stock, driver, false).await
-}
-
-/// `embedded`: the public gateway is the scheduler's embedded one behind Envoy, not the
-/// pinned binary (`stock` must be set too).
-async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
-    assert!(!embedded || stock);
+/// `through_gateway`: the launch goes through the gateway the scheduler embeds, behind
+/// Envoy; otherwise the test calls Fleet's compute driver directly.
+async fn startup(forged: bool, through_gateway: bool, driver: &str) {
     let native_policy = SandboxPolicy {
         version: 1,
         process: Some(protocol::sandbox::v1::ProcessPolicy {
@@ -410,7 +403,7 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
         .status(),
         401
     );
-    if !stock && !forged {
+    if !through_gateway && !forged {
         // Short enough to expire here, long enough to be admitted on a loaded runner.
         let mut short = input.clone(); short["expires_at"] = json!(crate::workloads::now() as u64 + 3);
         assert_eq!(admin(&c,"POST","/policy/openshell/launches",short).await.status(),200);
@@ -437,16 +430,7 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
             .status(),
         409
     );
-    let compute_socket = dir.path().join("compute.sock");
-    let path = compute_socket.clone();
-    let cc = c.clone();
-    let server = tokio::spawn(async move { crate::openshell::serve(cc, path).await.unwrap() });
-    socket_ready(&compute_socket).await;
-    assert!(crate::openshell::serve(c.clone(), compute_socket.clone())
-        .await
-        .is_err());
-    assert!(compute_socket.exists()); // A second listener must not unlink a live socket.
-    let mut client = compute_client(compute_socket.clone()).await;
+    let mut client = Driver::new(c.clone());
     let caps = client
         .get_capabilities(GetCapabilitiesRequest {
             gateway: Some(
@@ -473,24 +457,18 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
         .await
         .is_err());
     assert_eq!(network.submitted.load(Ordering::SeqCst), 0);
-    let mut gateway = if stock && !embedded {
-        Some(gateway::start(dir.path(), &compute_socket).await)
+    let mut embedded = if through_gateway {
+        Some(gateway::start_embedded(&dir.path().join("embedded"), c.clone(), false).await)
     } else {
         None
     };
-    let mut embedded = if embedded {
-        Some(gateway::start_embedded(&dir.path().join("embedded"), c.clone()).await)
-    } else {
-        None
-    };
-    if !stock && !forged {
+    if !through_gateway && !forged {
         network.reject_next.store(true, Ordering::SeqCst);
         assert!(client.create_sandbox(CreateSandboxRequest {sandbox:Some(sandbox.clone())}).await.is_err());
         assert!(c.deliveries.offers("gpu").is_empty());
         assert_eq!(network.submitted.load(Ordering::SeqCst),0);
     }
-    let public_gateway = gateway.as_mut().map(|(_, client)| client)
-        .or(embedded.as_mut().map(|(_, client)| client));
+    let public_gateway = embedded.as_mut().map(|(_, client)| client);
     let mut creation = if let Some(public_client) = public_gateway {
         public_client
             .create_workspace(protocol::CreateWorkspaceRequest {
@@ -577,7 +555,7 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
     assert_eq!(pending.conditions[0].reason, "Starting");
     report.runtime_instances[0].native_observation_base64 = None;
     c.report("gpu", "session", report.clone()).await.unwrap();
-    if !stock {
+    if !through_gateway {
         assert!(client
             .create_sandbox(CreateSandboxRequest {
                 sandbox: Some(sandbox.clone())
@@ -595,8 +573,6 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
             .is_err());
         assert!(c.deliveries.offers("gpu").is_empty());
         assert_eq!(native.creates.load(Ordering::SeqCst), 0);
-        server.abort();
-        let _ = server.await;
     } else {
         let offer = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -639,7 +615,7 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
             .unwrap()
             .unwrap()
             .unwrap();
-        if stock {
+        if through_gateway {
             sandbox = native.input.lock().unwrap().clone().unwrap();
         }
         if let Some((gateway, _)) = &embedded {
@@ -739,9 +715,6 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
             .is_err());
         report.ready = true;
         c.report("gpu", "session", report.clone()).await.unwrap();
-        server.abort();
-        let _ = server.await;
-        assert!(!compute_socket.exists());
         // Reconstruct controller, ledger and launch journal from durable state;
         // the shim and native instance stay alive across the control restart.
         let mut recovered_controller =
@@ -768,12 +741,7 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
             .report("gpu", "session", report)
             .await
             .unwrap();
-        let path = compute_socket.clone();
-        let cc = recovered_controller;
-        let restarted =
-            tokio::spawn(async move { crate::openshell::serve(cc, path).await.unwrap() });
-        socket_ready(&compute_socket).await;
-        let mut recovered = compute_client(compute_socket).await;
+        let mut recovered = Driver::new(recovered_controller);
         recovered
             .create_sandbox(CreateSandboxRequest {
                 sandbox: Some(sandbox),
@@ -781,8 +749,6 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
             .await
             .unwrap();
         assert_eq!(native.creates.load(Ordering::SeqCst), 1);
-        restarted.abort();
-        let _ = restarted.await;
     }
     assert_eq!(network.submitted.load(Ordering::SeqCst), 1);
     for path in std::fs::read_dir(dir.path().join("launches")).unwrap() {
@@ -792,10 +758,6 @@ async fn startup_via(forged: bool, stock: bool, driver: &str, embedded: bool) {
                 && !text.contains("private-host")
                 && !text.contains("private-diagnostic")
         );
-    }
-    if let Some((mut child, _)) = gateway {
-        child.kill().await.unwrap();
-        child.wait().await.unwrap();
     }
     if let Some((mut gateway, _)) = embedded {
         gateway.stop().await;

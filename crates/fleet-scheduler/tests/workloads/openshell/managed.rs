@@ -1,6 +1,6 @@
 //! Native services beside the application route: single-use ingress that
 //! forwards the caller's own credential, logs-only control, administrative exec
-//! through the stock gateway and a durable volume. Real supervisor, router,
+//! through the embedded gateway and a durable volume. Real supervisor, router,
 //! gateway and workload; proof and route-grant authorities are fixtures.
 use super::*;
 use crate::openshell::{ExecGateway, ExecOutput, StockGateway};
@@ -23,7 +23,7 @@ pub(super) fn permissive() -> String {
     .acknowledgement()
 }
 
-/// The stock gateway client, bound once the gateway's certificates exist.
+/// The gateway client, bound once the gateway's certificates exist.
 #[derive(Default)]
 pub(super) struct LateGateway(pub(super) std::sync::OnceLock<StockGateway>);
 #[async_trait::async_trait]
@@ -183,7 +183,7 @@ pub(super) async fn exercise(
         assert!(!route.request("control", method, path).json(&json!({})).send().await.unwrap().status().is_success(), "{path}");
     }
 
-    // Exec runs through the stock gateway as the policy user and can write the
+    // Exec runs through the gateway as the policy user and can write the
     // durable volume. The caller cannot choose another identity.
     let script = format!("id -u; echo durable > {VOLUME_TARGET}/marker; cat {VOLUME_TARGET}/marker");
     let response = exec(&c, name, json!({"command":["sh","-c",script],"timeout_seconds":60})).await;
