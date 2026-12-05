@@ -126,16 +126,12 @@ The persistent shim reads `shim_disk_helper` when `zkm-fleet-shim.service` start
 node reports `shim-pods-v1`, and takes pods, once its shim has the disk helper
 and `disk_budget_gb` is above 0.
 
-A node with `shim_openshell` also takes [policy-bound pods](reference.md#pods): their
-disks are bound into the sandbox by the OpenShell gateway's Docker driver, which needs
-bind mounts enabled in the gateway's configuration:
-
-```toml
-[openshell.drivers.docker]
-enable_bind_mounts = true
-```
-
-The node then reports `shim-openshell-disks-v1` too.
+A node with `shim_openshell` also takes [policy-bound pods](reference.md#pods), and
+reports `shim-openshell-disks-v1` too. Its shim (trusted-shim `b4dc8be` or later) mounts
+each pod's disk and gives it to the OpenShell gateway's Docker driver as a local volume
+backed by the disk, `fleet-disk-<disk id>`, with the labels the node's resource admission
+requires. The driver admits it as it admits a launch's durable volumes, so it needs no
+bind mounts enabled.
 
 ### Trustee Attestation Service
 

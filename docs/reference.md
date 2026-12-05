@@ -419,8 +419,8 @@ and kept nowhere else; the node keeps only its names.
 which an administrator sets as for any app. Its pods are then policy-bound: the scheduler
 launches each through OpenShell under the app's policy, as it does a policy-bound app's
 replicas, with the pod's environment, its shape's limits (`cpu_limit`, or `cpus`
-without one, and `memory_limit_gb`) and its disk, which its node's shim mounts and binds
-at `disk_target`. A pod may give its own payload for an extension its app names,
+without one, and `memory_limit_gb`) and its disk, which its node's shim mounts and passes
+as a volume at `disk_target`. A pod may give its own payload for an extension its app names,
 `"extensions": {"NAME": {...}}` in its `PUT`, which replaces the app's for that pod;
 a payload for an extension the app does not name is refused (400). The app's policy must
 run the pod as its `user`: `process.run_as_user` and `run_as_group` are the pod's numeric
