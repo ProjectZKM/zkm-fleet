@@ -211,9 +211,12 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
         management = "runtime-management-v1" in features
         network = bool(config.shim_network) and modern and upstream
         managed_network = network and management
-        native = ["shim-openshell-access-v1"] if "openshell-access-v1" in features else []
+        native = []
+        # Only a node with OpenShell configured can launch a policy-bound app.
         if config.shim_daemon and config.shim_openshell is not None:
             check_openshell(config, value)
+            if "openshell-access-v1" in features:
+                native.append("shim-openshell-access-v1")
             if "openshell-allocation-v1" in features:
                 native.append("shim-openshell-provisioning-v1")
                 if "openshell-attachments-v1" in features:
