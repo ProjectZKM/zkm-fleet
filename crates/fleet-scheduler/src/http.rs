@@ -74,6 +74,8 @@ pub fn required(method: &Method, path: &str) -> Permission {
         (&Method::PUT, ["routers", _, "access-policy"]) => Permission::Manage,
         (&Method::GET, ["namespaces"] | ["namespaces", _]) => Permission::Read,
         (&Method::GET, ["apps" | "batches", ..]) => Permission::Read,
+        // Whoever may look up a pod's route may wake it.
+        (&Method::POST, ["apps", _, "pods", _, "wake"]) => Permission::Read,
         (&Method::POST, ["apps" | "batches", _, "jobs"]) => Permission::Submit,
         (&Method::POST, ["batches", _, "jobs", _, "cancel"]) => Permission::Submit,
         (_, ["batches", _, "jobs", _, "preempt"]) => Permission::Admin,

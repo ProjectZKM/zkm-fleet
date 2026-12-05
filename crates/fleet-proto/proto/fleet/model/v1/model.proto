@@ -335,6 +335,8 @@ message PodReport {
   repeated string env_once_keys = 8;
   // Unix seconds of its last change on the node.
   required double updated_at = 9;
+  // Unix seconds since which it has answered its health check idle while running.
+  optional double idle_since = 10;
 }
 
 message PodExit {

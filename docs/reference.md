@@ -369,6 +369,11 @@ Its spec sets `pods`, and no `replicas` (or 0) and no `gpus` (or 0):
   `memory_gb` (at most its limit), and `bytes_per_inode` (a power of two from 1024 to
   65536, default 8192): its disk has one file slot per that many bytes, so 8192 gives a
   5 GiB disk about 655000 files. Shape names are lowercase letters, digits and `-`.
+- `idle_stop_s` (60 to 604800, optional) stops a running pod that has answered its
+  health check idle that long. A pod is idle while its health answer is a 200 with
+  the header `Fleet-Idle: true`; any other answer clears it. A stopped pod keeps its
+  disk, and a route request for it starts it again (see below). It needs nodes that
+  report `shim-pods-idle-v1`.
 - It runs on shim Docker as `kind: app`, without mounts, on
   `port_base: 0` with a `container_port`. Its `image` and `user` may be left to its pods,
   each of which then gives its own: the app's owner creates it without an administrator.
@@ -405,6 +410,7 @@ and is refused (409) otherwise. An app with pods is deleted once they are, and i
 | `fleetctl pod put APP KEY --shape S [--env K=V] [--label K=V] [--image I] [--entrypoint E] [--command JSON] [--workdir W] [--user U] [--health-path P] [--disk-target D] [--reset FIELD]` | `PUT /apps/APP/pods/KEY` with `{shape, env, labels}` and launch fields | Creates a pod, stopped (201), or changes its settings (200), which a running pod takes at once: a new environment, shape or launch starts a new generation. A change keeps what it does not give; a launch field set to `null` (`--reset`) returns to the template's, `env` or `labels` set to `null` clears it, and a `null` shape is refused (400) |
 | `fleetctl pod start APP KEY [--env-once K=V] [--latest]` | `POST /apps/APP/pods/KEY/start` with `{env_once, revision: "latest"}` | Starts it, or starts it anew. 409 while the app is disabled; 503 with the reason when its node has no room |
 | `fleetctl pod stop APP KEY` | `POST /apps/APP/pods/KEY/stop` | Stops its container; its disk and record stay |
+| | `POST /apps/APP/pods/KEY/wake` | Starts a stopped pod as a start without settings does, and leaves a running one as it is (202 either way). A token that may read the app may wake its pods: a data router's connection gateway does so for a route requested by allocation (the pod's key) when the pod has none |
 | `fleetctl pod delete APP KEY` | `DELETE /apps/APP/pods/KEY` | Deletes it with its disk; 409 while it runs |
 | `fleetctl pod get APP KEY` | `GET /apps/APP/pods/KEY` | Its record |
 | `fleetctl pod list APP [--label K=V]` | `GET /apps/APP/pods[?label=K=V]` | The app's pods, or those with that label |
@@ -414,7 +420,8 @@ it is the pod's execution's `allocation_id`, under the app's workload. A pod's
 record has `app`, `key`, `namespace`, `tag`, `node`, `shape`, the names of its `env`, `labels`, its own `launch` fields, `revision`, `latest` (whether that is the app's current
 one), `desired` (`running`, `stopped` or `deleted`), `state` (`pending` until its node
 holds it, then as its node reports it), `generation`, `error`, `exit`,
-`env_once_keys`, `created_at` and `runtime_instance`. `env_once` is sent to its node with that one start
+`env_once_keys`, `idle_since` (when it started answering idle, while it does),
+`created_at` and `runtime_instance`. `env_once` is sent to its node with that one start
 and kept nowhere else; the node keeps only its names.
 
 **A policy-bound pod.** An app with pods may set `access_policy_sha256` or `extensions`,
@@ -1436,7 +1443,7 @@ listener behind the HTTPS gateway. Administrators select a namespace with
 |---|---|
 | Apps | `GET` / `POST /apps`, `GET` / `DELETE /apps/NAME`, `PUT /apps/NAME/priority` with `{"priority":N}`, `PUT` / `DELETE /apps/NAME/disabled`, `PUT /apps/NAME/settings`, `GET /apps/NAME/logs`, `POST /apps/NAME/restart`, `GET` / `PUT` / `DELETE /apps/NAME/policy`, `POST /apps/NAME/exec`, `GET /apps/NAME/approvals` and `POST /apps/NAME/approvals/ID` (a native OpenShell app's policy, a command in one of its replicas, and the approvals its policy asks for) |
 | Scaling | `PUT` / `GET /apps/NAME/scale` (the app's replicas over all its nodes; `GET ...?node=NODE` shows one node's part) |
-| Pods | `GET /apps/NAME/pods[?label=K=V]`, `GET` / `PUT` / `DELETE /apps/NAME/pods/KEY`, `POST /apps/NAME/pods/KEY/start`, `POST /apps/NAME/pods/KEY/stop` ([pods](#pods)) |
+| Pods | `GET /apps/NAME/pods[?label=K=V]`, `GET` / `PUT` / `DELETE /apps/NAME/pods/KEY`, `POST /apps/NAME/pods/KEY/start`, `POST /apps/NAME/pods/KEY/stop`, `POST /apps/NAME/pods/KEY/wake` ([pods](#pods)) |
 | Proof app jobs | `GET /apps/NAME/jobs?limit=N&active=true`, `POST /apps/NAME/jobs` (app-storage references), `GET /apps/NAME/jobs/ID`, `GET /apps/NAME/jobs/ID/output/proof.json` and `.../output/public_values.bin` |
 | Batches | `GET` / `POST /batches`, `GET` / `DELETE /batches/NAME`, `PUT /batches/NAME/priority`, `PUT /batches/NAME/settings`, `PUT` / `DELETE /batches/NAME/disabled` |
 | Batch jobs | `GET` / `POST /batches/NAME/jobs`, `GET /batches/NAME/jobs/ID`, `POST /batches/NAME/jobs/ID/cancel`, `POST /batches/NAME/jobs/ID/preempt`, `GET /batches/NAME/jobs/ID/logs` |

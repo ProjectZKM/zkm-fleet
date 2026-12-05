@@ -50,6 +50,9 @@ pub(super) struct Pod {
     pub error: Option<String>,
     pub exit: Option<Value>,
     pub env_once_keys: Vec<String>,
+    /// Since when its node has seen it answer its health check idle while running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_since: Option<f64>,
     /// When its node last changed it.
     pub updated_at: f64,
     pub created_at: f64,
@@ -104,7 +107,7 @@ impl Pod {
             "latest": self.revision == latest, "desired": self.desired,
             "state": if self.state.is_empty() { "pending" } else { &self.state },
             "generation": self.generation, "error": self.error, "exit": self.exit, "env_once_keys": self.env_once_keys,
-            "updated_at": (self.updated_at > 0.0).then_some(self.updated_at), "created_at": self.created_at})
+            "idle_since": self.idle_since, "updated_at": (self.updated_at > 0.0).then_some(self.updated_at), "created_at": self.created_at})
     }
 }
 
@@ -509,6 +512,17 @@ impl WorkloadController {
         let _ops = self.ops.lock().await;
         let pods: Vec<Pod> = self.inner.lock().pods.values().cloned().collect();
         for mut m in pods {
+            // A pod that has answered idle as long as its app allows is stopped; a route
+            // request for it wakes it again.
+            let idle_stop = self.inner.lock().apps.get(&m.app).and_then(|a| a.entry().pods()?.idle_stop_s());
+            if m.desired == "running" && m.state == "running"
+                && m.idle_since.zip(idle_stop).is_some_and(|(since, after)| now() - since >= after as f64) {
+                tracing::info!(pod = %m.id(), "stopping a pod idle for its app's idle_stop_s");
+                m.desired = "stopped".into();
+                m.env_once.clear();
+                m.sent = None;
+                self.save_pod(&m)?;
+            }
             let running = m.desired == "running";
             let disabled = self.inner.lock().apps.get(&m.app).is_none_or(|a| a.disabled());
             if running && disabled {
@@ -679,7 +693,7 @@ impl WorkloadController {
         m.value(latest, m.instance(i, |r| !native || self.native_route_ready(i, r)))
     }
 
-    /// `/apps/{app}/pods[/{key}[/start|/stop]]` of app `app`, an app with pods.
+    /// `/apps/{app}/pods[/{key}[/start|/stop|/wake]]` of app `app`, an app with pods.
     pub(super) async fn pod_request(&self, app: &WorkloadTemplate, path: &[&str], q: &BTreeMap<String, String>,
         method: &Method, request: Request,
     ) -> anyhow::Result<Response> {
@@ -716,8 +730,14 @@ impl WorkloadController {
                 Ok((StatusCode::ACCEPTED, view(&self.start_pod(app, key, start).await?)).into_response())
             }
             (&Method::POST, Some(key), Some("stop")) => Ok((StatusCode::ACCEPTED, view(&self.stop_pod(app, key).await?)).into_response()),
+            // A route requested for a stopped pod: start it as it is; a running one stays as it is.
+            (&Method::POST, Some(key), Some("wake")) => {
+                let m = self.pod(&app.name, key)?;
+                let m = if m.desired == "running" { m } else { self.start_pod(app, key, StartRequest::default()).await? };
+                Ok((StatusCode::ACCEPTED, view(&m)).into_response())
+            }
             (&Method::DELETE, Some(key), None) => Ok((StatusCode::ACCEPTED, view(&self.delete_pod(app, key).await?)).into_response()),
-            _ => Err(fail(405, "pods: GET or a key's GET, PUT, DELETE, POST start or POST stop")),
+            _ => Err(fail(405, "pods: GET or a key's GET, PUT, DELETE, POST start, POST stop or POST wake")),
         }
     }
 }
@@ -729,5 +749,6 @@ fn take_row(m: &mut Pod, row: &PodReport) {
     m.error = row.error.clone().or_else(|| m.error.take().filter(|_| row.state == "failed"));
     m.exit = row.exit.as_ref().map(|e| json!({"code": e.code, "oom_killed": e.oom_killed, "finished_at": e.finished_at}));
     m.env_once_keys = row.env_once_keys.clone();
+    m.idle_since = row.idle_since;
     m.updated_at = row.updated_at;
 }

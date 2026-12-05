@@ -129,7 +129,7 @@ def test_tcp_service_uses_tcp_health_and_requires_new_capability(tmp_path, monke
     connected.return_value.__enter__ = Mock()
     connected.return_value.__exit__ = Mock()
     monkeypatch.setattr(shim.socket, "create_connection", connected)
-    monkeypatch.setattr(shim, "_http_ok", lambda _: pytest.fail("TCP must not send HTTP to SSH"))
+    monkeypatch.setattr(shim, "_http_probe", lambda _: pytest.fail("TCP must not send HTTP to SSH"))
     assert actor.application_ready()
     connected.assert_called_once_with(("127.0.0.1", 12345), timeout=3)
     monkeypatch.setattr(shim.ShimReplica, "call", lambda self, command, timeout=None: {"state":"ready","port":12345})
@@ -2080,3 +2080,25 @@ def test_a_permanently_refused_launch_reports_fatal_without_crash_looping(tmp_pa
     assert health.fatal is None and "shim daemon unavailable" in health.error and not transient.launched
     transient.step()
     assert shim.invoke.call_count == 2
+
+
+def test_a_health_answer_with_fleet_idle_true_marks_a_ready_replica_idle(tmp_path):
+    import http.server, threading
+    answers = iter([("true", 200), ("TRUE", 200), ("no", 200), ("true", 503)])
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            idle, status = next(answers)
+            self.send_response(status)
+            self.send_header(shim.IDLE_HEADER, idle)
+            self.end_headers()
+        def log_message(self, *args):
+            pass
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/"
+        # Idle only on a 200 that says so; a failing answer is neither ready nor idle.
+        assert [shim._http_probe(url) for _ in range(4)] == [(True, True), (True, True), (True, False), (False, False)]
+    finally:
+        server.shutdown()
+        server.server_close()
