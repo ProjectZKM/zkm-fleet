@@ -158,9 +158,8 @@ EOF
   link_home "$ETC/admin.token" "$HOME/.config/zkm-fleet/admin.token"
   link_home "$FLEETCTL" "$HOME/.local/bin/fleetctl"
   IMG=${FLEET_SCHEDULER_IMAGE:-zkm-fleet-scheduler:local}
-  # Rewrite only the keys this installer owns, and keep every other line (FLEET_OPENSHELL_*
-  # and other site settings). Of COMPOSE_PROFILES it manages only mcp; profiles enabled
-  # elsewhere (openshell, trustee) stay.
+  # Rewrite only the keys this installer owns, and keep every other line (site settings).
+  # Of COMPOSE_PROFILES it manages only mcp; profiles enabled elsewhere (trustee) stay.
   PROFILES=()
   if [ -f "$PREFIX/compose.env" ]; then
     IFS=, read -ra OLD_PROFILES <<< "$(sed -n 's/^\(export \)\{0,1\}COMPOSE_PROFILES=//p' "$PREFIX/compose.env" | tail -1 | tr -d "\"' ")"
@@ -208,10 +207,6 @@ EOF
   fi
   echo "[install] control plane ready; fleetctl connects to http://127.0.0.1:9191"
   echo "[install] HTTPS gateway: $PUBLIC_URL; MCP: $PUBLIC_URL/mcp"
-  case ",$(IFS=,; echo "${PROFILES[*]}")," in
-    *,openshell,*) ;;
-    *) echo "[install] OpenShell gateway: off; run $PREFIX/deploy/fleet-ctl.sh openshell up once policy_gateway.openshell is configured";;
-  esac
 else
   cp "$SRC"/deploy/{fleet-watchdog.sh,node-start.sh,shim-start.sh,install-node-services.sh} "$PREFIX/deploy/"
   # The node holds the cluster token, never the administrator or user tokens.

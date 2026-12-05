@@ -8,15 +8,13 @@ import tarfile
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-REPO = "ghcr.io/projectzkm/zkm-fleet-openshell"
-DIGEST = "sha256:" + "ab" * 32
 KEYS = ["server.key", "jwt.key"]
 OPENSHELL_FILES = ["gateway.toml", "server.pem", "server.key", "ca.pem", "jwt.key", "jwt.pub", "jwt.kid"]
 POLICY = """control_addr: 0.0.0.0:51001
 policy_gateway:
   program_elf: /etc/zkm-fleet/policy.elf
   openshell:
-    compute_socket: /run/zkm-fleet/openshell/compute.sock
+    embedded_args: [--config, /etc/zkm-fleet/openshell/gateway.toml]
     admission_policy: test
 """
 
@@ -50,25 +48,17 @@ class Control:
         self.compose_env.write_text(
             f"FLEET_ETC={self.etc}\nFLEET_UID={os.getuid()}\nFLEET_GID={os.getgid()}\n"
             "FLEET_SCHEDULER_IP=172.28.250.10\nCOMPOSE_PROFILES=mcp\n"
-            "FLEET_SCHEDULER_IMAGE=ghcr.io/projectzkm/zkm-fleet-scheduler:0.2.2\n"
-            "FLEET_OPENSHELL_BIND=192.0.2.1\n")
+            "FLEET_SCHEDULER_IMAGE=ghcr.io/projectzkm/zkm-fleet-scheduler:0.2.2\n")
         openshell = self.etc / "openshell"
         openshell.mkdir(mode=0o700)
         for name in OPENSHELL_FILES:
             (openshell / name).write_text(f"{name}\n")
             (openshell / name).chmod(0o600 if name in KEYS else 0o644)
         self.openshell = openshell
-        self.image = f"{REPO}:ce58cf8e"
         # docker: logs every call; FAKE_FAIL names a substring of the one call that fails.
         executable(commands / "docker", f'''echo "$*" >> {self.log}
 if [ -n "${{FAKE_FAIL:-}}" ] && [[ "$*" == *"$FAKE_FAIL"* ]]; then exit 1; fi
 case "$*" in
-  *" config --format json openshell-gateway")  # interpolated from compose.env, as Compose does
-    image=$(sed -n 's/^FLEET_OPENSHELL_IMAGE=//p' {self.compose_env})
-    printf '{{"services":{{"openshell-gateway":{{"image":"%s"}}}}}}\\n' "${{image:-$FAKE_OPENSHELL_IMAGE}}" ;;
-  # FAKE_IMAGE=local: present here without a registry digest; FAKE_IMAGE=missing: not here.
-  "image inspect "*) case "${{FAKE_IMAGE:-}}" in local) exit 0;; missing) exit 1;; esac
-    printf 'other.example/mirror@sha256:{"cd" * 32}\\n{REPO}@{DIGEST}\\n' ;;
   *" exec -T postgres psql "*) cat {self.schema} ;;
   *" config --format json postgres") echo '{{"services":{{"postgres":{{"image":"postgres:16"}}}}}}' ;;
   # An external database: psql from the Postgres image, the URL only in the environment.
@@ -85,8 +75,7 @@ case "$url" in */releases/download/*) exec cp "{self.releases}/${{url##*/}}" "$o
         executable(commands / "sleep", "")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "COMPOSE_"))}
         self.env.update(PATH=f"{commands}:{os.environ['PATH']}", FLEET_PREFIX=str(self.prefix),
-                        FLEET_CTL_ENV=str(tmp_path / "none.env"), FLEET_NODE_SSH="", TMPDIR=str(tmp_path),
-                        FAKE_OPENSHELL_IMAGE=self.image)
+                        FLEET_CTL_ENV=str(tmp_path / "none.env"), FLEET_NODE_SSH="", TMPDIR=str(tmp_path))
 
     def run(self, *args, **env):
         import subprocess
@@ -128,41 +117,24 @@ def compose(control, *rest):
                      "-f", str(control.prefix / "deploy/docker-compose.yml"), *rest])
 
 
-def test_openshell_up_checks_pins_prepares_and_starts_in_order(control):
+READY = "exec -T scheduler curl -sf --max-time 2 http://127.0.0.1:8081/readyz"
+
+
+def test_openshell_up_checks_the_files_then_restarts_the_scheduler_and_waits_for_the_gateway(control):
+    before = control.compose_env.read_text()
     result = control.run("openshell", "up")
     assert result.returncode == 0, result.stderr
-    uid, gid = os.getuid(), os.getgid()
     calls = [c for c in control.calls() if " ps -aq " not in c and not c.startswith("inspect -f")]
-    assert calls == [
-        compose(control, "--profile openshell config --format json openshell-gateway"),
-        f"pull {control.image}",
-        f"image inspect --format {{{{range .RepoDigests}}}}{{{{println .}}}}{{{{end}}}} {control.image}",
-        compose(control, "--profile openshell run --rm --no-deps --user 0:0 --cap-add CHOWN --cap-add FOWNER",
-                "--cap-add DAC_OVERRIDE --entrypoint install openshell-gateway -d -m 700",
-                f"-o {uid} -g {gid} /run/zkm-fleet/openshell /var/lib/openshell"),
-        compose(control, "up -d --no-deps --force-recreate scheduler"),
-        compose(control, "--profile openshell up -d --no-deps --wait openshell-gateway"),
-    ]
-    settings = control.compose_env.read_text().splitlines()
-    assert f"FLEET_OPENSHELL_IMAGE={REPO}@{DIGEST}" in settings
-    assert "COMPOSE_PROFILES=mcp,openshell" in settings
-    assert "FLEET_OPENSHELL_BIND=192.0.2.1" in settings
-    # Running it again changes nothing in compose.env: the image is pinned and the profile is on.
-    before = control.compose_env.read_text()
-    assert control.run("openshell", "up").returncode == 0
+    assert calls == [compose(control, "up -d --no-deps --force-recreate scheduler"), compose(control, READY)]
+    assert "OpenShell gateway is up in the scheduler" in result.stdout
     assert control.compose_env.read_text() == before
 
 
 def test_openshell_up_dry_run_prints_the_steps_and_changes_nothing(control):
-    before = control.compose_env.read_text()
     result = control.run("-n", "openshell", "up")
     assert result.returncode == 0, result.stderr
-    assert control.compose_env.read_text() == before
-    assert [c.split(" --profile openshell ")[-1] for c in control.calls()] == ["config --format json openshell-gateway"]
-    steps = [f"+ docker pull {control.image}",
-             f"+ set FLEET_OPENSHELL_IMAGE={REPO}@sha256:<registry digest of {control.image}>",
-             "run --rm --no-deps --user 0:0", "up -d --no-deps --force-recreate scheduler",
-             "--profile openshell up -d --no-deps --wait openshell-gateway", "+ set COMPOSE_PROFILES=mcp,openshell"]
+    assert control.calls() == []
+    steps = ["up -d --no-deps --force-recreate scheduler", "+ wait for the gateway's readiness"]
     positions = [result.stdout.find(step) for step in steps]
     assert -1 not in positions and positions == sorted(positions), result.stdout
 
@@ -198,38 +170,10 @@ def test_openshell_up_refuses_without_policy_gateway_openshell(control, fleet_ya
     assert control.calls() == []
 
 
-def test_openshell_up_keeps_an_image_pinned_by_digest(control):
-    pinned = f"{REPO}@sha256:" + "ef" * 32
-    result = control.run("openshell", "up", FAKE_OPENSHELL_IMAGE=pinned)
-    assert result.returncode == 0, result.stderr
-    assert not any(c.startswith(("pull ", "image inspect ")) for c in control.calls())
-    assert "FLEET_OPENSHELL_IMAGE" not in control.compose_env.read_text()
-
-
-def test_openshell_up_uses_a_locally_built_gateway_unpinned(control):
-    local = "zkm-fleet-openshell:local"
-    result = control.run("openshell", "up", FAKE_OPENSHELL_IMAGE=local, FAKE_FAIL="pull ", FAKE_IMAGE="local")
-    assert result.returncode == 0, result.stderr
-    assert f"{local} is a local build with no registry digest; using it unpinned" in result.stderr
-    assert "FLEET_OPENSHELL_IMAGE" not in control.compose_env.read_text()
-    assert any("--wait openshell-gateway" in c for c in control.calls())
-    assert "COMPOSE_PROFILES=mcp,openshell" in control.compose_env.read_text()
-
-
-@pytest.mark.parametrize("image, message", [("missing", "is not a local image"), ("", "from its registry")])
-def test_openshell_up_refuses_an_image_it_can_neither_pull_nor_find_locally(control, image, message):
-    before = control.compose_env.read_text()
-    result = control.run("openshell", "up", FAKE_FAIL="pull ", FAKE_IMAGE=image)
-    assert result.returncode != 0 and message in result.stderr, result.stderr
-    assert control.compose_env.read_text() == before
-    assert not any("--force-recreate scheduler" in c for c in control.calls())
-
-
-def test_openshell_up_leaves_the_profile_off_when_the_gateway_fails(control):
-    result = control.run("openshell", "up", FAKE_FAIL="--wait openshell-gateway")
+def test_openshell_up_fails_when_the_gateway_never_becomes_ready(control):
+    result = control.run("openshell", "up", FAKE_FAIL="readyz")
     assert result.returncode != 0
-    assert "OpenShell gateway is not healthy" in result.stderr
-    assert "COMPOSE_PROFILES=mcp\n" in control.compose_env.read_text()
+    assert "not ready on port 8081" in result.stderr, result.stderr
 
 
 def test_upgrade_rerenders_the_live_gateway_config_and_rollback_restores_it(control):
@@ -249,7 +193,7 @@ def test_upgrade_rerenders_the_live_gateway_config_and_rollback_restores_it(cont
 
     # Site settings added after the upgrade survive the rollback; only the image goes back.
     with control.compose_env.open("a") as settings:
-        settings.write(f"FLEET_OPENSHELL_IMAGE={REPO}@{DIGEST}\n")
+        settings.write("FLEET_GATEWAY_IP=172.28.250.20\n")
     control.log.unlink()
     result = control.run("scheduler", "rollback")
     assert result.returncode == 0, result.stderr
@@ -258,7 +202,7 @@ def test_upgrade_rerenders_the_live_gateway_config_and_rollback_restores_it(cont
         compose(control, "up -d --no-deps --force-recreate scheduler mcp gateway")]
     settings = control.compose_env.read_text().splitlines()
     assert "FLEET_SCHEDULER_IMAGE=ghcr.io/projectzkm/zkm-fleet-scheduler:0.2.2" in settings
-    assert f"FLEET_OPENSHELL_IMAGE={REPO}@{DIGEST}" in settings
+    assert "FLEET_GATEWAY_IP=172.28.250.20" in settings
     assert (control.prefix / "bin/fleetctl").read_text().endswith("echo old-fleetctl\n")
 
 

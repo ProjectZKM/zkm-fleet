@@ -20,11 +20,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  openshell-image:
-    uses: ./.github/workflows/openshell-image.yml
-    with:
-      ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-
   build-release:
     name: Build release components
     runs-on: ubuntu-22.04
