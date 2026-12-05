@@ -997,7 +997,7 @@ def test_a_changed_pod_runs_a_new_generation_on_the_same_disk(agents):
     set_pod(agents, "s1")
     result, error = set_pod(agents, "s2", env={"A": "2"})
     assert error is None and result["generation"] == 2
-    assert [c["operation"] for c in agents.invoked] == ["delete"]
+    assert [c["operation"] for c in agents.invoked] == ["delete", "delete"]  # the cleanup, then the shim's confirmation before generation 2
     assert sorted(c.holder for c in agents.ledger.claims()) == ["disk:agents@m1", "pod:agents@m1"]
     assert agents.runtimes.read("agents@m1").request["environment"]["A"] == "2"
 
