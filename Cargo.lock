@@ -5603,7 +5603,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "openshell-bootstrap"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "bytes",
  "miette",
@@ -5620,7 +5620,7 @@ dependencies = [
 [[package]]
 name = "openshell-core"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5659,7 +5659,7 @@ dependencies = [
 [[package]]
 name = "openshell-credential-issuer"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "async-trait",
  "futures",
@@ -5686,7 +5686,7 @@ dependencies = [
 [[package]]
 name = "openshell-crypto"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "aws-lc-rs",
  "jsonwebtoken 10.4.0",
@@ -5705,7 +5705,7 @@ dependencies = [
 [[package]]
 name = "openshell-driver-db-credstore"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5721,7 +5721,7 @@ dependencies = [
 [[package]]
 name = "openshell-driver-kubernetes-secrets"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "clap",
  "futures",
@@ -5742,7 +5742,7 @@ dependencies = [
 [[package]]
 name = "openshell-driver-vault"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "clap",
  "futures",
@@ -5765,7 +5765,7 @@ dependencies = [
 [[package]]
 name = "openshell-extension-core"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "hyper-util",
  "serde",
@@ -5778,7 +5778,7 @@ dependencies = [
 [[package]]
 name = "openshell-gateway-interceptors"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "json-patch 1.4.0",
  "metrics",
@@ -5798,7 +5798,7 @@ dependencies = [
 [[package]]
 name = "openshell-isolation-interface"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "openshell-core",
  "serde",
@@ -5810,7 +5810,7 @@ dependencies = [
 [[package]]
 name = "openshell-ocsf"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "chrono",
  "serde",
@@ -5824,7 +5824,7 @@ dependencies = [
 [[package]]
 name = "openshell-otel"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5856,7 +5856,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "hickory-proto 0.26.4",
  "miette",
@@ -5870,7 +5870,7 @@ dependencies = [
 [[package]]
 name = "openshell-policy-schema"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "miette",
  "noyalib",
@@ -5883,7 +5883,7 @@ dependencies = [
 [[package]]
 name = "openshell-prover"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "glob",
  "include_dir",
@@ -5897,7 +5897,7 @@ dependencies = [
 [[package]]
 name = "openshell-providers"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "glob",
  "noyalib",
@@ -5913,7 +5913,7 @@ dependencies = [
 [[package]]
 name = "openshell-sandbox-backend"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5945,7 +5945,7 @@ dependencies = [
 [[package]]
 name = "openshell-server"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5990,6 +5990,7 @@ dependencies = [
  "openshell-supervisor-middleware-builtins",
  "opentelemetry",
  "opentelemetry_sdk",
+ "percent-encoding",
  "petname",
  "pin-project-lite",
  "prost 0.14.6",
@@ -6032,7 +6033,7 @@ dependencies = [
 [[package]]
 name = "openshell-supervisor-control"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "openshell-core",
  "openshell-otel",
@@ -6050,7 +6051,7 @@ dependencies = [
 [[package]]
 name = "openshell-supervisor-middleware"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "futures",
  "miette",
@@ -6067,7 +6068,7 @@ dependencies = [
 [[package]]
 name = "openshell-supervisor-middleware-builtins"
 version = "0.0.0"
-source = "git+https://github.com/ZactoAI/openshell?rev=240dd74f62853e215b221b06a2f76dac2e28bc34#240dd74f62853e215b221b06a2f76dac2e28bc34"
+source = "git+https://github.com/ZactoAI/openshell?rev=4e8e94f1c8a296121df7331bd05984774f9baeec#4e8e94f1c8a296121df7331bd05984774f9baeec"
 dependencies = [
  "async-trait",
  "miette",
