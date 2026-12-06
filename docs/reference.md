@@ -1028,7 +1028,8 @@ The sandbox can read, write and run only what `native_policy_base64`'s `filesyst
 with none listed, Landlock refuses to run the app's command. OpenShell's default policy
 reads `/bin`, `/usr`, `/lib`, `/proc`, `/etc`, `/var/log` and `/dev/urandom`, and writes
 `/tmp` and `/dev/null`, besides the working directory; start from it and add what the app
-needs.
+needs. The supervisor adds the device files of the GPUs a sandbox gets, so a GPU app's
+policy needs no GPU paths.
 
 For every reservation a node reports for the app, and again for each new
 generation (a restart, a reschedule, a settings update), the scheduler activates
