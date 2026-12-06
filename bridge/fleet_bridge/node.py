@@ -995,8 +995,10 @@ class NodeExecutor:
                                                          ready=True, services=list(configured.services)).dump())
         for app in apps:
             names = [f"{app['name']}-{i}" for i in range(app.get("replicas", 1))]
+            logged = names
             if app.get("pods"):
                 names = []
+                logged = [pod.name for pod in pods if pod.app == app["name"]]
             app.setdefault("namespace", "0" * 32)
             app.setdefault("app", app["name"])
             app.setdefault("priority", 0)
@@ -1005,8 +1007,8 @@ class NodeExecutor:
             app["ready"] = True
             # Started, ready or not: the scheduler starts what is not.
             app["started"] = all(name in running or name in starting for name in names)
-            # Where `fleetctl app logs` reads from: one node log per replica.
-            app["logs"] = [os.path.join(cfg.cluster.log_dir, f"{name}.node.log") for name in names]
+            # Where replica and pod logs are read: one node log per replica or pod.
+            app["logs"] = [os.path.join(cfg.cluster.log_dir, f"{name}.node.log") for name in logged]
             fatal: set[str] = set()
             for name in names:
                 try:

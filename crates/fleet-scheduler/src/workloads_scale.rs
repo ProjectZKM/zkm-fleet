@@ -146,29 +146,48 @@ impl WorkloadController {
         value
     }
 
-    /// Reads the last `lines` lines of the app's log from the node that runs it,
-    /// through that node's heartbeat.
-    pub(super) async fn app_logs(
+    /// Reads replica `replica` (`ENTRY-N`) of `app` from the node that runs it. `node`
+    /// selects one of the app's nodes when several run a replica of that name.
+    pub(super) async fn replica_logs(
         &self,
         c: Option<&Token>,
         namespace: &str,
         app: &str,
+        replica: &str,
         q: &BTreeMap<String, String>,
     ) -> anyhow::Result<Response> {
         let node = q.get("node").map(String::as_str);
-        self.require_deployment_scope(c, namespace, app, node)?;
-        let (_, deployment) = self.app_deployment(namespace, app, node)?;
-        let lines = match q.get("lines") {
-            Some(v) => v.parse::<u32>().map_err(|_| fail(400, "lines must be a number"))?,
-            None => 100,
-        };
-        let bytes = self
-            .fleet
-            .log_relay
-            .request(&deployment.worker, deployment.entry().name(), lines)
-            .await
-            .map_err(|e| fail(fleet_proto::sdk::http_status_code(e.code()), e.message().to_owned()))?;
-        Ok(bytes.into_response())
+        let mut runs = self.app_deployment_list(namespace, app, node).into_iter().filter(|(_, d)| {
+            let entry = d.entry();
+            replica.strip_prefix(entry.name()).and_then(|n| n.strip_prefix('-')).and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n < entry.replicas() && replica == format!("{}-{n}", entry.name()))
+        });
+        let (_, d) = runs.next().ok_or_else(|| fail(404, match node {
+            Some(node) => format!("{app} runs no replica {replica} on {node}"),
+            None => format!("{app} runs no replica {replica}"),
+        }))?;
+        if runs.next().is_some() {
+            return Err(fail(400, format!("{replica} runs on several nodes; select --node NODE")));
+        }
+        if c.is_some_and(|c| d.entry().tag().is_some_and(|tag| c.tag.as_deref() != Some(tag))) {
+            return Err(fail(403, "another tag cannot be selected"));
+        }
+        if d.entry().native_access() {
+            return Err(fail(404, "an OpenShell replica's output stays in its sandbox: read it through its control service"));
+        }
+        let chunk = self.read_log(&d.worker, replica, q).await?;
+        let done = d.disabled && chunk.data.is_empty();
+        Ok(log_reply(chunk, done))
+    }
+
+    /// Reads `target`'s node log on `worker` through that node's heartbeat: its last `lines`
+    /// lines (100 unless given), or what follows `offset`.
+    pub(super) async fn read_log(&self, worker: &str, target: &str, q: &BTreeMap<String, String>) -> anyhow::Result<LogChunk> {
+        let number = |key: &str| q.get(key).map(|v| v.parse::<u64>().map_err(|_| fail(400, format!("{key} must be a number")))).transpose();
+        let lines = u32::try_from(number("lines")?.unwrap_or(100)).unwrap_or(u32::MAX);
+        let offset = number("offset")?;
+        self.fleet.log_relay.request(worker, target, lines, offset).await
+            .map_err(|e| fail(fleet_proto::sdk::http_status_code(e.code()), e.message().to_owned()))
     }
 
     /// The app's replicas and their resources, with each node's part; one node's part when

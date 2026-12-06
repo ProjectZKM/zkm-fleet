@@ -99,8 +99,9 @@ they start again unless the app is now disabled.
 "scale_phase"}` (or `"scale_cleanup"`), only starts or stops an entry's replicas as
 configured: in that sequence, and when a node's replicas stop matching it. Each entry
 on each node is an `AppDeployment` keyed `{node}-{entry name}`, holding the
-reservation `deployment:{key}`. `fleetctl app logs` asks for an entry's log with a
-`LogRequest` naming that `entry`.
+reservation `deployment:{key}`. Replica and pod logs are read on the node with a
+`LogRequest` naming the replica (`ENTRY-N`) or pod (`ENTRY@KEY`): its last `lines`, or
+what follows `offset`.
 
 `NODE_OPERATION_SET_POD` (8) puts one pod in its desired state, with
 `{"pod": {"app": entry name, "key"}, "revision", "template", "env", "labels",
@@ -334,7 +335,7 @@ ports are still published on node loopback. Both need a node that reports
 `shim-isolation-v1`. An app's spec (`POST /apps`) and its settings (`PUT
 /apps/NAME/settings`) take both, for a container app on shim Docker without an access
 policy; the app's owner sets them. A replica or pod started on such a node keeps its Docker log
-rotated at 16 MiB, 3 files. The node log `fleetctl app logs` reads rotates at 64 MiB
+rotated at 16 MiB, 3 files. The node log that replica and pod logs read rotates at 64 MiB
 into `<log>.1` and `<log>.2`.
 
 **Records.** An app record has `name`, `namespace`, `tag`, `tags`, `state`, `detail`,
@@ -566,7 +567,7 @@ so approve only storage dedicated to the namespace.
 (`--type app`) and batch jobs (`--type batch`); `--app NAME` selects one app's or
 batch's jobs. An app's own work in its replicas isn't a job, so a plain app, or a
 proof app whose worker proves on its own GPU server, has none: `fleetctl app` and
-`fleetctl app logs APP` show that work. A job takes its workload's namespace, tag and
+`fleetctl replica logs APP REPLICA` show that work. A job takes its workload's namespace, tag and
 priority, and its dependencies, logs and changes check both namespace and tag.
 
 ### Priority and preemption
@@ -724,8 +725,8 @@ as after a bridge restart or a reboot, needs no image check or registry. The app
 `ready_timeout_s` starts after the launch.
 A Docker `kind: app` entry with GPUs gets `NVIDIA_DRIVER_CAPABILITIES=all` unless
 its `env` sets it. The container's stdout and stderr go
-to `<log_dir>/<replica>.node.log`, which `fleetctl app logs` reads: a thread of the
-bridge streams them from Docker's API. `<replica>.node.log.cursor` beside
+to `<log_dir>/<replica>.node.log` (a pod's to `<log_dir>/<entry>@<key>.node.log`), which
+replica and pod logs read: a thread of the bridge streams them from Docker's API. `<replica>.node.log.cursor` beside
 the log holds the time of the last line written, so a resumed container or a
 restarted bridge continues after it; after a crash, up to a second of output can
 appear twice. The follower's own errors go to the bridge log, and repeated
@@ -1053,7 +1054,7 @@ Native lifecycle stays with Fleet allocations: the compute extension refuses
 gateway stop/start, so "restart" is a replacement generation, and durable `mounts`
 carry state across it. Gateway sandbox logs are supervisor events only; the
 application's own stdout/stderr stay on its node, readable through a declared
-`control` service rather than this API.
+`control` service. Replica logs answer 404 for a native OpenShell replica.
 
 Persist `data_dir/policy/openshell`, the policy ledger and allocation/delivery
 journals together. A durable proof claim precedes submission; after an ambiguous
@@ -1443,9 +1444,9 @@ listener behind the HTTPS gateway. Administrators select a namespace with
 
 | Workload | Routes |
 |---|---|
-| Apps | `GET` / `POST /apps`, `GET` / `DELETE /apps/NAME`, `PUT /apps/NAME/priority` with `{"priority":N}`, `PUT` / `DELETE /apps/NAME/disabled`, `PUT /apps/NAME/settings`, `GET /apps/NAME/logs`, `POST /apps/NAME/restart`, `GET` / `PUT` / `DELETE /apps/NAME/policy`, `POST /apps/NAME/exec`, `GET /apps/NAME/approvals` and `POST /apps/NAME/approvals/ID` (a native OpenShell app's policy, a command in one of its replicas, and the approvals its policy asks for) |
+| Apps | `GET` / `POST /apps`, `GET` / `DELETE /apps/NAME`, `PUT /apps/NAME/priority` with `{"priority":N}`, `PUT` / `DELETE /apps/NAME/disabled`, `PUT /apps/NAME/settings`, `GET /apps/NAME/replicas/REPLICA/logs` ([logs](#logs)), `POST /apps/NAME/restart`, `GET` / `PUT` / `DELETE /apps/NAME/policy`, `POST /apps/NAME/exec`, `GET /apps/NAME/approvals` and `POST /apps/NAME/approvals/ID` (a native OpenShell app's policy, a command in one of its replicas, and the approvals its policy asks for) |
 | Scaling | `PUT` / `GET /apps/NAME/scale` (the app's replicas over all its nodes; `GET ...?node=NODE` shows one node's part) |
-| Pods | `GET /apps/NAME/pods[?label=K=V]`, `GET` / `PUT` / `DELETE /apps/NAME/pods/KEY`, `POST /apps/NAME/pods/KEY/start`, `POST /apps/NAME/pods/KEY/stop`, `POST /apps/NAME/pods/KEY/wake` ([pods](#pods)) |
+| Pods | `GET /apps/NAME/pods[?label=K=V]`, `GET` / `PUT` / `DELETE /apps/NAME/pods/KEY`, `POST /apps/NAME/pods/KEY/start`, `POST /apps/NAME/pods/KEY/stop`, `POST /apps/NAME/pods/KEY/wake` ([pods](#pods)), `GET /apps/NAME/pods/KEY/logs` ([logs](#logs)) |
 | Proof app jobs | `GET /apps/NAME/jobs?limit=N&active=true`, `POST /apps/NAME/jobs` (app-storage references), `GET /apps/NAME/jobs/ID`, `GET /apps/NAME/jobs/ID/output/proof.json` and `.../output/public_values.bin` |
 | Batches | `GET` / `POST /batches`, `GET` / `DELETE /batches/NAME`, `PUT /batches/NAME/priority`, `PUT /batches/NAME/settings`, `PUT` / `DELETE /batches/NAME/disabled` |
 | Batch jobs | `GET` / `POST /batches/NAME/jobs`, `GET /batches/NAME/jobs/ID`, `POST /batches/NAME/jobs/ID/cancel`, `POST /batches/NAME/jobs/ID/preempt`, `GET /batches/NAME/jobs/ID/logs` |
@@ -1464,6 +1465,28 @@ A scoped token reads only its own namespace, by name or ID, and only its own tag
 caps and use; another namespace or tag selector is refused. Token registration takes
 a namespace name or ID, an optional `tag` and its `permissions`; refreshing is a CLI
 operation built on lookup and registration.
+
+### Logs
+
+Logs belong to what runs: a replica, a pod or a batch job. An app's record lists its
+`replicas`, each with its `name` (`ENTRY-N`) and `node`.
+
+| Route | Reads |
+|---|---|
+| `GET /apps/NAME/replicas/REPLICA/logs[?node=NODE]` | The replica's node log, on its node; `node` when several of the app's nodes run a replica of that name |
+| `GET /apps/NAME/pods/KEY/logs` | The pod's node log, on its node |
+| `GET /batches/NAME/jobs/ID/logs` | The job's log, synced to the control host |
+
+Each takes `lines=N` (the last N lines, 100 by default) or `offset=B` (what follows byte
+B) and answers `{"data", "offset", "done"}`: the text, the offset a read of what follows
+starts at, and whether nothing more will follow. `fleetctl replica logs APP REPLICA`,
+`fleetctl pod logs APP KEY` and `fleetctl batch logs ID` print the last lines and, with
+`-f`, follow from `offset` until `done`. A replica or pod log is read in the node's next
+heartbeat, at most 2000 lines or 256 KiB per reply; nothing is stored centrally. An
+offline node, or one that doesn't answer within 15 seconds, is an error. An offset past
+the end of a rotated node log continues in `<log>.1`, then the new log from its start.
+A replica or pod is done once it is stopped and nothing more is in its log; a job once it
+has ended and its log is complete.
 
 ### Independent data-router control
 
@@ -1766,7 +1789,7 @@ without it, only loopback.
 |---|---|
 | `fleet_apps_list`, `fleet_app_get` | `fleetctl app`, `fleetctl app NAME` |
 | `fleet_app_create` | `fleetctl app add`: a `spec` and optional `priority`, plus a prover's `elf_id`, `class`, `anchor`, `backends`, `zkm_version` and `max_queued` |
-| `fleet_app_logs` | `fleetctl app logs` |
+| `fleet_replica_logs`, `fleet_pod_logs` | `fleetctl replica logs`, `fleetctl pod logs` |
 | `fleet_batch_create` | `fleetctl batch add`; non-empty `allow` needs an administrator |
 | `fleet_batches_list`, `fleet_batch_get` | `fleetctl batch`, `fleetctl batch NAME` |
 | `fleet_batch_jobs_list`, `fleet_batch_job_get` | `fleetctl job --type batch` (optional `batch`), `fleetctl job ID` |

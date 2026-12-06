@@ -79,7 +79,11 @@ impl WorkloadController {
         let mut states = std::collections::BTreeSet::new();
         let mut reasons = Vec::new();
         let mut instances = Vec::new();
+        // Each replica by name, on its node: replica logs select one.
+        let mut replica_names = Vec::new();
         for intent in &deployments {
+            let entry = intent.entry();
+            replica_names.extend((0..entry.replicas()).map(|n| json!({"name": format!("{}-{n}", entry.name()), "node": intent.worker})));
             let s = intent
                 .scale
                 .as_ref()
@@ -146,7 +150,7 @@ impl WorkloadController {
         });
         json!({
             "resources":resources,
-            "tags":tags, "images":images, "state":state, "runtime_instances": instances,
+            "tags":tags, "images":images, "state":state, "runtime_instances": instances, "replicas": replica_names,
             "detail":(state == "starting").then(|| reasons.join("; ")),
             "namespace_quota":n.as_ref().map(|n|&n.quota),
             "tag_quota":tag.and_then(|tag|n.as_ref()?.tag_quotas.get(tag)),
@@ -190,6 +194,7 @@ impl WorkloadController {
             "priority": priority, "disabled": disabled, "resources": r["resources"],
             "namespace_quota": r["namespace_quota"], "tag_quota": r["tag_quota"],
             "jobs": jobs,
+            "replicas": r["replicas"],
             "runtime_instances":r["runtime_instances"],
         });
         for (key, value) in sections {

@@ -737,7 +737,14 @@ impl WorkloadController {
                 Ok((StatusCode::ACCEPTED, view(&m)).into_response())
             }
             (&Method::DELETE, Some(key), None) => Ok((StatusCode::ACCEPTED, view(&self.delete_pod(app, key).await?)).into_response()),
-            _ => Err(fail(405, "pods: GET or a key's GET, PUT, DELETE, POST start, POST stop or POST wake")),
+            // Its node log, read on its node: the pod is `ENTRY@KEY` there.
+            (&Method::GET, Some(key), Some("logs")) => {
+                let m = self.pod(&app.name, key)?;
+                let chunk = self.read_log(&m.node, &format!("{}@{key}", app.entry().name()), q).await?;
+                let done = !m.up() && chunk.data.is_empty();
+                Ok(log_reply(chunk, done))
+            }
+            _ => Err(fail(405, "pods: GET or a key's GET, PUT, DELETE, GET logs, POST start, POST stop or POST wake")),
         }
     }
 }

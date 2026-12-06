@@ -478,3 +478,31 @@ async fn a_policy_bound_pod_is_launched_as_its_own_record_says() {
     assert_eq!(call(&c, "POST", &path("a1", "/stop"), json!({})).await.0, StatusCode::ACCEPTED);
     assert!(c.native_reservations().is_empty());
 }
+
+#[tokio::test]
+async fn a_pods_logs_are_read_on_its_node_by_its_name_there() {
+    let (_dir, c, ns) = setup().await;
+    c.report("agents-node", "session", pods_node(&ns)).await.unwrap();
+    c.fleet.log_relay.heartbeat("agents-node", "session");
+    assert_eq!(call(&c, "POST", &format!("/apps?namespace={ns}"), json!({"name":"agents","spec":agents_spec()})).await.0, StatusCode::CREATED);
+    assert_eq!(call(&c, "PUT", &format!("/apps/agents/pods/a1?namespace={ns}"), json!({"shape":"small"})).await.0, StatusCode::CREATED);
+    assert_eq!(call(&c, "GET", &format!("/apps/agents/pods/a2/logs?namespace={ns}"), Value::Null).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&c, "POST", &format!("/apps/agents/pods/a1/logs?namespace={ns}"), Value::Null).await.0, StatusCode::METHOD_NOT_ALLOWED);
+    // A stopped pod's log is done once nothing more is in it.
+    for (data, done) in [(&b"up\n"[..], false), (&b""[..], true)] {
+        let path = format!("/apps/agents/pods/a1/logs?namespace={ns}&offset=3");
+        let reading = { let c = c.clone(); tokio::spawn(async move { call(&c, "GET", &path, Value::Null).await }) };
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(r) = c.fleet.log_relay.heartbeat("agents-node", "session").into_iter().next() { break r; }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!((asked.target.as_str(), asked.offset), ("agents@a1", Some(3)));
+        let chunk = crate::log_relay::LogChunk { data: data.to_vec(), offset: 3 + data.len() as u64 };
+        c.fleet.log_relay.claim(&asked.ticket, "agents-node", "session").unwrap().send(Ok(chunk)).unwrap();
+        let (status, body) = reading.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"data": String::from_utf8_lossy(data), "offset": 3 + data.len(), "done": done}));
+    }
+}

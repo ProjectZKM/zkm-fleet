@@ -1,5 +1,5 @@
-//! Client-triggered reads of an app's log, delivered through ordinary machine
-//! heartbeats. A request lives only as long as the client's call; nothing is stored here.
+//! Client-triggered reads of a replica's or pod's node log, delivered through ordinary
+//! machine heartbeats. A request lives only as long as the client's call; nothing is stored here.
 use axum::{
     body::to_bytes,
     extract::{Path, Request, State},
@@ -18,12 +18,20 @@ use tonic::Status;
 pub const MAX_LOG_BYTES: usize = 256 * 1024;
 pub const MAX_LOG_LINES: u32 = 2000;
 
+/// What a node read of a log: its bytes, and the offset a read of what follows starts at.
+#[derive(Debug, PartialEq)]
+pub struct LogChunk {
+    pub data: Vec<u8>,
+    pub offset: u64,
+}
+type Reply = oneshot::Sender<Result<LogChunk, Status>>;
+
 struct Pending {
     worker: String,
     session: String,
     request: LogRequest,
     delivered: bool,
-    reply: Option<oneshot::Sender<Result<Vec<u8>, Status>>>,
+    reply: Option<Reply>,
 }
 #[derive(Default)]
 struct State_ {
@@ -84,12 +92,14 @@ impl LogRelay {
             .collect()
     }
 
+    /// Reads `target`'s node log on `worker`: its last `lines` lines, or what follows `offset`.
     pub async fn request(
         &self,
         worker: &str,
-        entry: &str,
+        target: &str,
         lines: u32,
-    ) -> Result<Vec<u8>, Status> {
+        offset: Option<u64>,
+    ) -> Result<LogChunk, Status> {
         let _slot = self
             .slots
             .try_acquire()
@@ -118,8 +128,9 @@ impl LogRelay {
                     session,
                     request: LogRequest {
                         ticket,
-                        entry: entry.into(),
+                        target: target.into(),
                         lines: lines.clamp(1, MAX_LOG_LINES),
+                        offset,
                     },
                     delivered: false,
                     reply: Some(tx),
@@ -139,7 +150,7 @@ impl LogRelay {
         ticket: &str,
         worker: &str,
         session: &str,
-    ) -> Result<oneshot::Sender<Result<Vec<u8>, Status>>, StatusCode> {
+    ) -> Result<Reply, StatusCode> {
         let mut inner = self.inner.lock();
         let pending = inner.pending.get_mut(ticket).ok_or(StatusCode::NOT_FOUND)?;
         if pending.worker != worker || pending.session != session {
@@ -169,7 +180,7 @@ async fn receive(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     // Scoped so the borrow of `request` ends before the body is awaited.
-    let (worker, session, error) = {
+    let (worker, session, error, offset) = {
         let header = |name| {
             request
                 .headers()
@@ -182,6 +193,7 @@ async fn receive(
             header("x-fleet-worker"),
             header("x-fleet-session"),
             header("x-fleet-log-error"),
+            header("x-fleet-log-offset"),
         )
     };
     let reply = match s.fleet.log_relay.claim(&ticket, &worker, &session) {
@@ -190,16 +202,20 @@ async fn receive(
     };
     if !error.is_empty() {
         let status = match error.as_str() {
-            "missing" => Status::not_found("this app has no log yet"),
-            "unconfigured" => Status::not_found("this app reports no log file"),
+            "missing" => Status::not_found("it has no log yet"),
+            "unconfigured" => Status::not_found("its node reports no log of it"),
             _ => Status::unavailable("the node could not read the log"),
         };
         let _ = reply.send(Err(status));
         return StatusCode::NO_CONTENT.into_response();
     }
+    let Ok(offset) = offset.parse::<u64>() else {
+        let _ = reply.send(Err(Status::data_loss("the node's log reply has no offset")));
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     match to_bytes(request.into_body(), MAX_LOG_BYTES).await {
         Ok(bytes) => {
-            let _ = reply.send(Ok(bytes.to_vec()));
+            let _ = reply.send(Ok(LogChunk { data: bytes.to_vec(), offset }));
             StatusCode::NO_CONTENT.into_response()
         }
         Err(_) => {
@@ -218,14 +234,14 @@ mod tests {
     async fn requests_reach_only_their_workers_current_session_and_are_delivered_once() {
         let relay = Arc::new(LogRelay::default());
         assert_eq!(
-            relay.request("gpu", "svc", 10).await.unwrap_err().code(),
+            relay.request("gpu", "svc-0", 10, None).await.unwrap_err().code(),
             tonic::Code::Unavailable,
             "an unknown node is offline"
         );
         relay.heartbeat("gpu", "s1");
         let asking = {
             let relay = relay.clone();
-            tokio::spawn(async move { relay.request("gpu", "svc", 5000).await })
+            tokio::spawn(async move { relay.request("gpu", "svc-0", 5000, Some(7)).await })
         };
         let request = loop {
             if let Some(r) = relay.heartbeat("gpu", "s1").into_iter().next() {
@@ -233,14 +249,14 @@ mod tests {
             }
             tokio::task::yield_now().await;
         };
-        assert_eq!((request.entry.as_str(), request.lines), ("svc", MAX_LOG_LINES));
+        assert_eq!((request.target.as_str(), request.lines, request.offset), ("svc-0", MAX_LOG_LINES, Some(7)));
         assert!(relay.heartbeat("gpu", "s1").is_empty(), "delivered once");
         assert_eq!(relay.claim(&request.ticket, "other", "s1").unwrap_err(), StatusCode::FORBIDDEN);
         assert_eq!(relay.claim(&request.ticket, "gpu", "old").unwrap_err(), StatusCode::FORBIDDEN);
         let reply = relay.claim(&request.ticket, "gpu", "s1").unwrap();
         assert_eq!(relay.claim(&request.ticket, "gpu", "s1").unwrap_err(), StatusCode::CONFLICT);
-        reply.send(Ok(b"line\n".to_vec())).unwrap();
-        assert_eq!(asking.await.unwrap().unwrap(), b"line\n".to_vec());
+        reply.send(Ok(LogChunk { data: b"line\n".to_vec(), offset: 12 })).unwrap();
+        assert_eq!(asking.await.unwrap().unwrap(), LogChunk { data: b"line\n".to_vec(), offset: 12 });
         assert!(relay.inner.lock().pending.is_empty(), "nothing outlives the call");
     }
 
@@ -250,7 +266,7 @@ mod tests {
         relay.heartbeat("gpu", "s1");
         let asking = {
             let relay = relay.clone();
-            tokio::spawn(async move { relay.request("gpu", "svc", 10).await })
+            tokio::spawn(async move { relay.request("gpu", "svc-0", 10, None).await })
         };
         while relay.inner.lock().pending.is_empty() {
             tokio::task::yield_now().await;

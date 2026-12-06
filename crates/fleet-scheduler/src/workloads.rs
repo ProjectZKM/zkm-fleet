@@ -104,6 +104,7 @@ use fleet_proto::model::v1::{WorkloadTemplate, Job, CommandRecord, NodeReport, S
 use fleet_proto::workload::{command as message, Batch, Entry, EntryMut, Resources, Submission, SubmissionMut};
 
 use records::{Record, Records};
+use crate::log_relay::LogChunk;
 
 /// A job is open until it is finished, its quota released and no stop is pending.
 impl Record for Job {
@@ -2241,7 +2242,8 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
         ));
     }
     let action = match parts.as_slice() {
-        ["apps", _, action] if matches!(*action, "scale" | "logs" | "settings" | "policy" | "exec" | "approvals") && !batch => Some(*action),
+        ["apps", _, action] if matches!(*action, "scale" | "settings" | "policy" | "exec" | "approvals") && !batch => Some(*action),
+        ["apps", _, "replicas", _, "logs"] if !batch => Some("replicas"),
         ["apps", _, "approvals", _] if !batch => Some("approvals"),
         ["apps", _, "pods", ..] if !batch && parts.len() <= 5 => Some("pods"),
         _ => None,
@@ -2260,6 +2262,12 @@ async fn handle_result(s: Arc<WorkloadController>, request: Request) -> anyhow::
         }
         if action == "pods" {
             return s.pod_request(&app, &parts[3..], &q, &method, request).await;
+        }
+        if action == "replicas" {
+            if method != Method::GET {
+                return Err(fail(405, "GET required"));
+            }
+            return s.replica_logs(c, &namespace, &app.name, parts[3], &q).await;
         }
         return s.app_action(c, &q, &namespace, &app.name, action, &method, request).await;
     }
@@ -2568,17 +2576,11 @@ impl WorkloadController {
         self.proof_app_value(&app, anchored.as_deref(), tag).await
     }
 
-    /// A scale, logs or settings request for `app`'s deployments.
+    /// A scale, policy or settings request for `app`'s deployments.
     #[allow(clippy::too_many_arguments)]
     async fn app_action(&self, c: Option<&Token>, q: &BTreeMap<String, String>, namespace: &str, app: &str,
         action: &str, method: &Method, request: Request,
     ) -> anyhow::Result<Response> {
-        if action == "logs" {
-            if method != Method::GET {
-                return Err(fail(405, "GET required"));
-            }
-            return self.app_logs(c, namespace, app, q).await;
-        }
         if action == "policy" {
             self.require_app_scope(c, namespace, app)?;
             return self.app_policy_request(namespace, app, method, request).await;
@@ -2659,7 +2661,7 @@ impl WorkloadController {
         }
         let (namespace, name) = (app.namespace.clone(), app.name.clone());
         // Changing the app changes every deployment of it: a token's tag must cover them.
-        let changes = !matches!((method, rest), (&Method::GET, _) | (&Method::POST, ["jobs"]) | (_, ["scale" | "logs" | "settings"]));
+        let changes = !matches!((method, rest), (&Method::GET, _) | (&Method::POST, ["jobs"]) | (_, ["scale" | "settings"]));
         if changes {
             if let Some(c) = c {
                 let i = self.inner.lock();
@@ -2716,9 +2718,11 @@ impl WorkloadController {
                 }
                 Ok(Json(self.stored_proof_app(&namespace, &name, tag.as_deref()).await?).into_response())
             }
-            (_, [action]) if matches!(*action, "scale" | "logs" | "settings") => {
+            (_, [action]) if matches!(*action, "scale" | "settings") => {
                 self.app_action(c, q, &namespace, &name, action, method, request).await
             }
+            (&Method::GET, ["replicas", replica, "logs"]) => self.replica_logs(c, &namespace, &name, replica, q).await,
+            (_, ["replicas", _, "logs"]) => Err(fail(405, "GET required")),
             (_, ["jobs", jobs @ ..]) => {
                 crate::proof_api::app_jobs(self, c, q, &app, tag.as_deref(), method, jobs, request).await
             }
@@ -2790,6 +2794,12 @@ async fn app_approvals(s: &Arc<WorkloadController>, c: Option<&Token>, namespace
     Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(value)).into_response())
 }
 
+/// A log read as every log API answers it: its text, the offset a read of what follows
+/// starts at, and whether nothing more will follow.
+pub(super) fn log_reply(chunk: LogChunk, done: bool) -> Response {
+    Json(json!({"data": String::from_utf8_lossy(&chunk.data), "offset": chunk.offset, "done": done})).into_response()
+}
+
 async fn log_response(
     s: &WorkloadController,
     r: &Job,
@@ -2809,10 +2819,7 @@ async fn log_response(
     let mut file = match tokio::fs::File::open(path).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(
-                Json(json!({"data":"","offset":0,"done":terminal(r.state())&&r.logs_ready}))
-                    .into_response(),
-            )
+            return Ok(log_reply(LogChunk { data: vec![], offset: 0 }, terminal(r.state()) && r.logs_ready))
         }
         Err(e) => return Err(e.into()),
     };
@@ -2832,7 +2839,7 @@ async fn log_response(
         let lines = q
             .get("lines")
             .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(50)
+            .unwrap_or(100)
             .min(10000);
         let chunks = data.lines().collect::<Vec<_>>();
         data = chunks[chunks.len().saturating_sub(lines)..].join("\n");
@@ -2840,10 +2847,7 @@ async fn log_response(
             data.push('\n');
         }
     }
-    Ok(Json(
-        json!({"data":data,"offset":end,"done":terminal(r.state())&&r.logs_ready&&end==length}),
-    )
-    .into_response())
+    Ok(log_reply(LogChunk { data: data.into_bytes(), offset: end }, terminal(r.state()) && r.logs_ready && end == length))
 }
 async fn internal_logs(
     s: Arc<WorkloadController>,

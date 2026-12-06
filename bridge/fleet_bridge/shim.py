@@ -836,8 +836,8 @@ def rotate(path: str) -> None:
 
 
 class LogFollower:
-    """Appends a container's stdout and stderr to the replica's node log, the file
-    `fleetctl app logs` reads.
+    """Appends a container's stdout and stderr to the replica's or pod's node log, the
+    file `fleetctl replica logs` and `fleetctl pod logs` read.
 
     A bridge thread streams the container's log from the Docker daemon the shim
     uses, while the container runs. A cursor file beside the log holds the

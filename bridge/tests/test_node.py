@@ -1150,6 +1150,9 @@ def test_reports_carry_pod_rows_and_list_every_pod_now_and_then(agents, monkeypa
     set_pod(agents, "s1")
     first = agents.report()
     assert first["pods_full"] and [(r["key"], r["state"]) for r in first["pods"]] == [("m1", "starting")]
+    # Its node log is where the node reads its logs from; the app runs no replica of its own.
+    [entry] = [a for a in first["apps"] if a["name"] == "agents"]
+    assert entry["logs"] == [os.path.join(agents.config().cluster.log_dir, "agents@m1.node.log")]
     step(agents, "agents@m1")
     second = agents.report()
     assert not second["pods_full"] and [(r["key"], r["state"]) for r in second["pods"]] == [("m1", "running")]

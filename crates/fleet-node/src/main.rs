@@ -292,7 +292,7 @@ async fn main() -> Result<()> {
                         let path = {
                             let s = snapshot.lock().await;
                             s.as_ref()
-                                .and_then(|s| log_path(&s.report, &request.entry))
+                                .and_then(|s| log_path(&s.report, &request.target))
                         };
                         log_reads.spawn(serve_log(
                             http.clone(),
@@ -341,22 +341,23 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// The log file this machine reported for an app entry. Only a path the bridge itself
-/// reported, and only a node log, is ever read.
-fn log_path(report: &Value, entry: &str) -> Option<PathBuf> {
-    let path = report["apps"]
+/// The node log this machine reported for a replica (`ENTRY-N`) or pod (`ENTRY@KEY`). Only
+/// a path the bridge itself reported, and only a node log, is ever read.
+fn log_path(report: &Value, target: &str) -> Option<PathBuf> {
+    let name = format!("{target}.node.log");
+    report["apps"]
         .as_array()?
         .iter()
-        .find(|s| s["name"].as_str() == Some(entry))?["logs"]
-        .get(0)?
-        .as_str()?;
-    let path = PathBuf::from(path);
-    (path.is_absolute()
-        && path.to_string_lossy().ends_with(".node.log")
-        && !path
-            .components()
-            .any(|c| c == std::path::Component::ParentDir))
-    .then_some(path)
+        .flat_map(|app| app["logs"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .map(PathBuf::from)
+        .find(|path| {
+            path.is_absolute()
+                && path.file_name().is_some_and(|f| f == name.as_str())
+                && !path
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+        })
 }
 
 async fn serve_log(
@@ -373,8 +374,11 @@ async fn serve_log(
     }
     let read = match path {
         Some(path) => {
-            let lines = request.lines;
-            tokio::task::spawn_blocking(move || logs::tail(&path, lines))
+            let (lines, offset) = (request.lines, request.offset);
+            tokio::task::spawn_blocking(move || match offset {
+                Some(offset) => logs::since(&path, offset),
+                None => logs::tail(&path, lines),
+            })
                 .await
                 .map_err(|_| "unavailable")
                 .and_then(|r| {
@@ -400,7 +404,7 @@ async fn serve_log(
         .header("x-fleet-session", session)
         .timeout(Duration::from_secs(10));
     reply = match read {
-        Ok(bytes) => reply.body(bytes),
+        Ok((bytes, offset)) => reply.header("x-fleet-log-offset", offset).body(bytes),
         Err(code) => reply.header("x-fleet-log-error", code),
     };
     if let Err(error) = reply.send().await.and_then(|r| r.error_for_status()) {
@@ -574,6 +578,21 @@ async fn sync_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replicas_or_pods_reported_node_log_is_found_by_its_name() {
+        let report = json!({"apps": [
+            {"name": "web", "logs": ["/logs/web-0.node.log", "/logs/web-1.node.log"]},
+            {"name": "box", "logs": ["/logs/box@a1.node.log", "relative/box@b.node.log", "/logs/../box@c.node.log"]},
+            {"name": "bare"},
+        ]});
+        let found = |target| log_path(&report, target);
+        assert_eq!(found("web-1"), Some(PathBuf::from("/logs/web-1.node.log")));
+        assert_eq!(found("box@a1"), Some(PathBuf::from("/logs/box@a1.node.log")));
+        for unreported in ["web-2", "web", "box@b", "box@c", "bare-0"] {
+            assert_eq!(found(unreported), None, "{unreported}");
+        }
+    }
 
     #[test]
     fn outbound_keeps_the_report_and_stamps_staleness_and_release() {

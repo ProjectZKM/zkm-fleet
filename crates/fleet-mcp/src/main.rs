@@ -191,7 +191,7 @@ struct BatchJobLogs {
     #[serde(default = "default_log_lines")]
     lines: usize,
 }
-fn default_log_lines() -> usize { 50 }
+fn default_log_lines() -> usize { 100 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct BatchJobId {
@@ -202,12 +202,22 @@ struct BatchJobId {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
-struct AppLogs {
-    name: String,
+struct ReplicaLogs {
+    app: String,
+    /// The replica, as the app's record lists them.
+    replica: String,
     #[serde(default = "default_log_lines")]
     lines: usize,
-    /// The machine, when the app runs on more than one.
+    /// Its node, when several of the app's nodes run a replica of that name.
     node: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PodLogs {
+    app: String,
+    key: String,
+    #[serde(default = "default_log_lines")]
+    lines: usize,
 }
 
 /// An app's `RegisterAppRequest` (model.proto): its name, container spec and, for a prover,
@@ -273,23 +283,39 @@ impl FleetMcp {
     }
 
     #[tool(
-        name = "fleet_app_logs",
-        description = "Read the last lines of a visible long-running app's log from the node that runs it.",
+        name = "fleet_replica_logs",
+        description = "Read the last lines of a visible app replica's log from the node that runs it.",
         annotations(read_only_hint = true, destructive_hint = false)
     )]
-    async fn app_logs(
+    async fn replica_logs(
         &self,
-        Parameters(input): Parameters<AppLogs>,
+        Parameters(input): Parameters<ReplicaLogs>,
         Extension(parts): Extension<Parts>,
     ) -> Result<Json<Value>, ErrorData> {
         if !(1..=2000).contains(&input.lines) {
             return Err(tool_error("lines must be between 1 and 2000"));
         }
-        let mut args = vec!["app".into(), "logs".into(), input.name, "--lines".into(), input.lines.to_string()];
+        let mut args = vec!["replica".into(), "logs".into(), input.app, input.replica, "--lines".into(), input.lines.to_string()];
         if let Some(node) = input.node {
             args.extend(["--node".into(), node]);
         }
         self.call(parts, args).await
+    }
+
+    #[tool(
+        name = "fleet_pod_logs",
+        description = "Read the last lines of a visible pod's log from the node that runs it.",
+        annotations(read_only_hint = true, destructive_hint = false)
+    )]
+    async fn pod_logs(
+        &self,
+        Parameters(input): Parameters<PodLogs>,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<Json<Value>, ErrorData> {
+        if !(1..=2000).contains(&input.lines) {
+            return Err(tool_error("lines must be between 1 and 2000"));
+        }
+        self.call(parts, vec!["pod".into(), "logs".into(), input.app, input.key, "--lines".into(), input.lines.to_string()]).await
     }
 
     #[tool(

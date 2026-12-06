@@ -371,7 +371,7 @@ the gateway URL, the cluster token and CA trust. Then the node's own traps:
 ### An app is stuck starting, failed, or a job waits on quota
 
 `fleetctl app` DETAIL says why ([operations](operations.md#logs-and-recovery)). Read
-the app's log with `fleetctl app logs APP`, and the node's
+a replica's log with `fleetctl replica logs APP REPLICA`, or on the node
 `work/logs/<app>-0.node.log`.
 
 If the scheduler log repeats `job dispatch retained durable intents`, a scale is
