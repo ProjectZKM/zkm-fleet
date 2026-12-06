@@ -55,6 +55,8 @@ struct ConnectionOptions {
 enum Cmd {
     /// Apps: long-running containers, and the programs provers prove.
     App(AppArgs),
+    /// Replicas of an app: its logs, read on the node that runs it.
+    Replica(ReplicaArgs),
     /// Pods of an app with pods: keyed workloads of the app, each with its own
     /// environment, shape and disk, started and stopped on their own.
     Pod(PodArgs),
@@ -145,14 +147,6 @@ enum AppCmd {
         /// and change nothing.
         #[arg(long)] check: bool,
     },
-    /// Show the last lines of an app's log, read from the node that runs it.
-    Logs {
-        name: String,
-        /// How many of the last lines to show (at most 2000).
-        #[arg(short = 'n', long, default_value_t = 100)] lines: u32,
-        /// Select a machine agent when the app runs on several nodes.
-        #[arg(long)] node: Option<String>,
-    },
     /// Delete an app and everything of it, like batch delete: its configuration and replicas on
     /// its nodes, their logs and its workers' directories; a proof app's job records, with their
     /// inputs and proofs, its anchor, and its ELF unless another app uses it. Its volumes, env
@@ -164,6 +158,73 @@ enum AppCmd {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Args)]
+struct ReplicaArgs {
+    #[command(subcommand)]
+    cmd: ReplicaCmd,
+    #[command(flatten)]
+    conn: ConnectionOptions,
+}
+
+#[derive(Subcommand)]
+enum ReplicaCmd {
+    /// A replica's log, read on its node: the last lines, then with -f what follows.
+    /// `fleetctl app APP` lists its replicas, each on its node.
+    Logs {
+        app: String,
+        replica: String,
+        /// Its node, when several of the app's nodes run a replica of that name.
+        #[arg(long)]
+        node: Option<String>,
+        #[command(flatten)]
+        log: LogArgs,
+    },
+}
+
+/// Which part of a log to show: replica, pod and batch job logs take the same.
+#[derive(Args)]
+struct LogArgs {
+    /// Keep printing what follows until it ends.
+    #[arg(short, long)]
+    follow: bool,
+    /// How many of the last lines to show first.
+    #[arg(short = 'n', long, default_value_t = 100)]
+    lines: u32,
+}
+
+/// Runs a replica command.
+fn replica(r: &ReplicaArgs, out: &OutputWriter) -> anyhow::Result<()> {
+    let a = FleetClient::new(&r.conn)?;
+    match &r.cmd {
+        ReplicaCmd::Logs { app, replica, node, log } => {
+            let node: Vec<(&str, String)> = node.iter().map(|n| ("node", n.clone())).collect();
+            print_logs(&a, &format!("/apps/{app}/replicas/{replica}/logs"), &node, log, out)
+        }
+    }
+}
+
+/// Prints a log: its last lines, then with --follow what follows, until it is done.
+fn print_logs(a: &FleetClient, path: &str, select: &[(&str, String)], log: &LogArgs, out: &OutputWriter) -> anyhow::Result<()> {
+    let read = |at: (&'static str, String)| a.get_q(path, &[select, &[at]].concat());
+    let mut chunk = read(("lines", log.lines.to_string()))?;
+    let mut stdout = std::io::stdout();
+    loop {
+        if out.json {
+            out.line(&chunk);
+        } else {
+            stdout.write_all(chunk["data"].as_str().unwrap_or("").as_bytes())?;
+            stdout.flush()?;
+        }
+        if !log.follow || chunk["done"].as_bool() == Some(true) {
+            return Ok(());
+        }
+        if chunk["data"].as_str().is_none_or(str::is_empty) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        chunk = read(("offset", chunk["offset"].as_u64().unwrap_or(0).to_string()))?;
+    }
 }
 
 #[derive(Args)]
@@ -219,6 +280,13 @@ enum PodCmd {
     Delete { app: String, key: String },
     /// One pod: its node, revision, state and last exit.
     Get { app: String, key: String },
+    /// A pod's log, read on its node: the last lines, then with -f what follows.
+    Logs {
+        app: String,
+        key: String,
+        #[command(flatten)]
+        log: LogArgs,
+    },
     /// An app's pods.
     List {
         app: String,
@@ -276,6 +344,7 @@ fn pod(p: &PodArgs, out: &OutputWriter) -> anyhow::Result<()> {
             out.done(&format!("{app}/{key}: deleting with its disk"), v);
         }
         PodCmd::Get { app, key } => out.record(&a.get(&path(app, key))?),
+        PodCmd::Logs { app, key, log } => print_logs(&a, &format!("{}/logs", path(app, key)), &[], log, out)?,
         PodCmd::List { app, label } => {
             let query: Vec<(&str, String)> = label.iter().map(|l| ("label", l.clone())).collect();
             let v = a.get_q(&format!("/apps/{app}/pods"), &query)?;
@@ -305,7 +374,7 @@ struct ListArgs {
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum JobType {
     /// Proofs submitted to a proof app through the scheduler. An app's own work in its replicas
-    /// is not a job: `fleetctl app` and `fleetctl app logs` show it.
+    /// is not a job: `fleetctl app` and `fleetctl replica logs` show it.
     App,
     /// Commands submitted to a batch.
     Batch,
@@ -572,10 +641,8 @@ enum BatchJobCmd {
         /// The job's batch (found from the id when omitted).
         #[arg(long)]
         batch: Option<String>,
-        #[arg(short, long)]
-        follow: bool,
-        #[arg(short = 'n', long, default_value_t = 50)]
-        lines: usize,
+        #[command(flatten)]
+        log: LogArgs,
     },
     /// Stop a batch job (SIGTERM, SIGKILL its batch's stop_timeout_s later; its cards freed).
     Cancel { id: String, #[arg(long)] batch: Option<String> },
@@ -720,6 +787,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Init(i) => init(i, &out),
         Cmd::Job(j) => job(j, &out),
         Cmd::App(a) => app(a, &out),
+        Cmd::Replica(r) => replica(r, &out),
         Cmd::Pod(m) => pod(m, &out),
         Cmd::Batch(b) => batch(b, &out),
         other => admin(other, &out),
@@ -733,7 +801,7 @@ impl Cmd {
             Cmd::Node(n) => &n.conn,
             Cmd::Token(c) => &c.conn,
             Cmd::Namespace(n) => &n.conn,
-            Cmd::Init(_) | Cmd::Job(_) | Cmd::App(_) | Cmd::Pod(_) | Cmd::Batch(_) => unreachable!("not the scheduler's admin API alone"),
+            Cmd::Init(_) | Cmd::Job(_) | Cmd::App(_) | Cmd::Replica(_) | Cmd::Pod(_) | Cmd::Batch(_) => unreachable!("not the scheduler's admin API alone"),
         }
     }
 }
@@ -885,7 +953,7 @@ fn admin(cmd: &Cmd, out: &OutputWriter) -> anyhow::Result<()> {
             a.send(a.req(M::DELETE, &format!("/tokens/{id}")))?;
             out.done(&format!("revoked token {id}"), json!({ "revoked": id }));
         }
-        Cmd::Init(_) | Cmd::Job(_) | Cmd::App(_) | Cmd::Pod(_) | Cmd::Batch(_) => unreachable!("not the scheduler's admin API alone"),
+        Cmd::Init(_) | Cmd::Job(_) | Cmd::App(_) | Cmd::Replica(_) | Cmd::Pod(_) | Cmd::Batch(_) => unreachable!("not the scheduler's admin API alone"),
     }
     Ok(())
 }
@@ -1185,24 +1253,6 @@ fn set_app_priority(name: &str, priority: i32, conn: &ConnectionOptions, out: &O
     Ok(())
 }
 
-fn app_logs(name: &str, lines: u32, node: Option<&str>, conn: &ConnectionOptions, out: &OutputWriter) -> anyhow::Result<()> {
-    let a = FleetClient::new(conn)?;
-    let mut query = vec![("lines", lines.to_string())];
-    if let Some(node) = node { query.push(("node", node.to_string())); }
-    let response = a.req(reqwest::Method::GET, &format!("/apps/{name}/logs")).query(&query).send()?;
-    let status = response.status();
-    let body = response.bytes()?;
-    if !status.is_success() {
-        bail!("{status}: {}", String::from_utf8_lossy(&body));
-    }
-    if out.json {
-        out.line(&json!({"data": String::from_utf8_lossy(&body)}));
-    } else {
-        std::io::stdout().write_all(&body)?;
-    }
-    Ok(())
-}
-
 /// What `fleetctl app scale` changes, each `None` where its flag is not given.
 struct Scale {
     gpus: Option<f64>,
@@ -1432,7 +1482,6 @@ fn app(p: &AppArgs, out: &OutputWriter) -> anyhow::Result<()> {
         }
         Some(AppCmd::Add { add }) => return add_app(add, &p.conn, out),
         Some(AppCmd::Priority { name, priority }) => return set_app_priority(name, *priority, &p.conn, out),
-        Some(AppCmd::Logs { name, lines, node }) => return app_logs(name, *lines, node.as_deref(), &p.conn, out),
         Some(AppCmd::Scale { name, gpus, cpus, replicas, node, cpu_limit, memory_limit_gb }) => return scale_app(name,
             Scale { gpus: *gpus, cpus: *cpus, replicas: *replicas, cpu_limit: *cpu_limit, memory_limit_gb: *memory_limit_gb },
             node.as_deref(), &p.conn, out),
@@ -1662,26 +1711,9 @@ fn batch_action(cmd: &BatchJobCmd, conn: &ConnectionOptions, out: &OutputWriter)
             let path = batch_job_path(&a, batch.as_deref(), id)?;
             out.record(&a.send(a.req(M::POST, &format!("{path}/preempt")))?)
         }
-        BatchJobCmd::Logs { id, batch, follow, lines } => {
+        BatchJobCmd::Logs { id, batch, log } => {
             let path = batch_job_path(&a, batch.as_deref(), id)?;
-            let mut chunk = a.get(&format!("{path}/logs?lines={lines}"))?;
-            let mut stdout = std::io::stdout();
-            loop {
-                if out.json {
-                    out.line(&chunk);
-                } else {
-                    stdout.write_all(chunk["data"].as_str().unwrap_or("").as_bytes())?;
-                    stdout.flush()?;
-                }
-                if !*follow || chunk["done"].as_bool() == Some(true) {
-                    break;
-                }
-                if chunk["data"].as_str().is_none_or(str::is_empty) {
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-                let offset = chunk["offset"].as_u64().unwrap_or(0);
-                chunk = a.get(&format!("{path}/logs?offset={offset}"))?;
-            }
+            print_logs(&a, &format!("{path}/logs"), &[], log, out)?;
         }
     }
     Ok(())

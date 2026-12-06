@@ -1912,7 +1912,7 @@ async fn an_app_operation_replaces_an_enable_still_waiting_for_capacity() {
 }
 
 #[tokio::test]
-async fn app_logs_are_relayed_from_the_node_and_follow_app_scope() {
+async fn replica_logs_are_relayed_from_the_node_and_follow_app_scope() {
     for proof in [false, true] {
         let (_dir, c, ns) = setup().await;
         let elf = "a".repeat(64);
@@ -1921,7 +1921,8 @@ async fn app_logs_are_relayed_from_the_node_and_follow_app_scope() {
         c.fleet.log_relay.heartbeat("gpu", "session");
         let consumer = user_token(&c, &ns, 2, "scope=default", false).await;
         let foreign_tag = user_token(&c, &ns, 4, "scope=research", true).await;
-        let logs = if proof { format!("/apps/{PROOF}/logs") } else { "/apps/model/logs".into() };
+        let app = if proof { PROOF } else { "model" };
+        let logs = format!("/apps/{app}/replicas/model-0/logs");
         let query = |extra: &str| format!("{logs}?{extra}");
         let status = scale_call(c.clone(), &foreign_tag, "GET", &logs, Value::Null).await.status();
         assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND), "{status}");
@@ -1929,28 +1930,42 @@ async fn app_logs_are_relayed_from_the_node_and_follow_app_scope() {
         assert_eq!(scale_call(c.clone(), &consumer, "POST", &logs, Value::Null).await.status(), StatusCode::FORBIDDEN);
         assert_eq!(scale_call(c.clone(), "admin", "POST", &format!("{logs}?namespace={ns}"), Value::Null).await.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(scale_call(c.clone(), &consumer, "GET", &query("lines=many"), Value::Null).await.status(), StatusCode::BAD_REQUEST);
+        // Its record names its replicas, each on its node.
+        let record = scale_call(c.clone(), "admin", "GET", &format!("/apps/{app}?namespace={ns}"), Value::Null).await;
+        let record: Value = serde_json::from_slice(&axum::body::to_bytes(record.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!(record["replicas"], json!([{"name": "model-0", "node": "gpu"}, {"name": "model-1", "node": "gpu"}]));
+        // Only a replica the app runs: its entry's name and an index below its replicas.
+        for other in ["model-2", "model", "model-01", "other-0"] {
+            let path = format!("/apps/{app}/replicas/{other}/logs");
+            assert_eq!(scale_call(c.clone(), &consumer, "GET", &path, Value::Null).await.status(), StatusCode::NOT_FOUND, "{other}");
+        }
 
-        let (control, token, path) = (c.clone(), consumer.clone(), query("lines=5"));
-        let request = tokio::spawn(async move { scale_call(control, &token, "GET", &path, Value::Null).await });
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            loop {
-                if let Some(r) = c.fleet.log_relay.heartbeat("gpu", "session").into_iter().next() { break r; }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        }).await.unwrap();
-        assert_eq!((asked.entry.as_str(), asked.lines), ("model", 5));
-        c.fleet.log_relay.claim(&asked.ticket, "gpu", "session").unwrap().send(Ok(b"hello\n".to_vec())).unwrap();
-        let response = request.await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(axum::body::to_bytes(response.into_body(), 64).await.unwrap().as_ref(), b"hello\n");
+        for (extra, offset) in [("lines=5", None), ("offset=6", Some(6))] {
+            let (control, token, path) = (c.clone(), consumer.clone(), query(extra));
+            let request = tokio::spawn(async move { scale_call(control, &token, "GET", &path, Value::Null).await });
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    if let Some(r) = c.fleet.log_relay.heartbeat("gpu", "session").into_iter().next() { break r; }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!((asked.target.as_str(), asked.offset), ("model-0", offset));
+            assert_eq!(asked.lines, if offset.is_none() { 5 } else { 100 });
+            let chunk = crate::log_relay::LogChunk { data: b"hello\n".to_vec(), offset: 12 };
+            c.fleet.log_relay.claim(&asked.ticket, "gpu", "session").unwrap().send(Ok(chunk)).unwrap();
+            let response = request.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 256).await.unwrap()).unwrap();
+            assert_eq!(body, json!({"data": "hello\n", "offset": 12, "done": false}));
+        }
     }
 }
 
 #[tokio::test]
-async fn app_logs_of_an_offline_node_are_unavailable() {
+async fn replica_logs_of_an_offline_node_are_unavailable() {
     let (_dir, c, ns) = setup().await;
     c.report("gpu", "session", scale_inventory(&ns, false, false)).await.unwrap();
-    let status = scale_call(c, "admin", "GET", &format!("/apps/model/logs?namespace={ns}"), Value::Null).await.status();
+    let status = scale_call(c, "admin", "GET", &format!("/apps/model/replicas/model-0/logs?namespace={ns}"), Value::Null).await.status();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
 

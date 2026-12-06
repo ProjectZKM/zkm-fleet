@@ -360,6 +360,8 @@ mod tests {
             (Method::DELETE, "/routers/relay-a/routes/r-1", Admin),
             (Method::GET, "/apps/goat/jobs/p-1/output/proof.json", Read),
             (Method::GET, "/batches/training/jobs/j/logs", Read),
+            (Method::GET, "/apps/web/replicas/web-0/logs", Read),
+            (Method::GET, "/apps/agents/pods/m1/logs", Read),
             (Method::POST, "/apps/goat/jobs", Submit),
             (Method::POST, "/batches/training/jobs", Submit),
             (Method::POST, "/batches/training/jobs/j/cancel", Submit),

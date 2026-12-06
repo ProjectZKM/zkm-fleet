@@ -15,7 +15,7 @@ user token works within its namespace and tag, with what its permissions allow
 fleetctl node                   # machines: capacity, READY, heartbeats, the agent's VERSION
 fleetctl node NAME              # one machine's record, with its CPU and GPU architecture
 fleetctl app                    # every app with its state, allocation and node
-fleetctl app logs APP -n 200    # an app's last log lines, read from where it runs
+fleetctl replica logs APP REPLICA -n 200   # a replica's last log lines, read on its node
 fleetctl job -a                 # queued and running batch jobs and submitted proofs
 fleetctl batch                  # batches with their newest jobs
 fleetctl node drain NAME        # hold new placements on a machine (undrain to release)
@@ -178,19 +178,21 @@ the scheduler writes the apps it places. SDK clients use their app's endpoint;
 
 ## Logs and recovery
 
-Read an app's log from anywhere with control-plane access. The scheduler asks the
-app's node in its next heartbeat, so nothing is stored centrally and the answer takes
-a moment:
+Read a replica's or pod's log from anywhere with control-plane access. `fleetctl app
+APP` lists the app's replicas, each on its node. The scheduler asks the node in its next
+heartbeat, so nothing is stored centrally and the answer takes a moment:
 
 ```bash
-fleetctl app logs ethproofs-z4 -n 200         # the last 200 lines (default 100, at most 2000)
-fleetctl app logs APP --node NODE             # when the app runs on several machines
+fleetctl replica logs ethproofs-z4 ethproofs-z4-0 -n 200   # the last 200 lines (default 100, at most 2000)
+fleetctl replica logs APP REPLICA --node NODE              # when several of its nodes run that replica
+fleetctl replica logs APP REPLICA -f                       # then follow what it writes
+fleetctl pod logs APP KEY -f                               # a pod's, the same way
 ```
 
-It needs the same access as `fleetctl app scale APP` and changes nothing. An offline
-node, or one busy for more than 15 seconds, answers with an error. A reply carries at
-most 256 KiB, from the first replica's `<entry>-0.node.log` in the node's log
-directory. MCP clients use `fleet_app_logs`.
+It needs read access to the app and changes nothing. An offline node, or one busy for
+more than 15 seconds, answers with an error. A reply carries at most 256 KiB, from the
+replica's `<entry>-N.node.log` or the pod's `<entry>@<key>.node.log` in the node's log
+directory. MCP clients use `fleet_replica_logs` and `fleet_pod_logs`.
 
 When `fleetctl app` shows an app `starting`, DETAIL says why:
 

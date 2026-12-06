@@ -1931,7 +1931,7 @@ def test_a_replica_follows_its_container_into_the_node_log(tmp_path, monkeypatch
     ensure = Mock()
     monkeypatch.setattr(shim.LogFollower, "ensure", ensure)
     actor = started(bound)
-    # Where `fleetctl app logs` reads a replica's log.
+    # Where `fleetctl replica logs` reads a replica's log.
     assert (actor.logs.container, actor.logs.path) == (container, str(tmp_path / "logs" / "web-0.node.log"))
     # Each ready probe follows it, again once it was resumed.
     assert actor.probe().ready is True and ensure.call_count == 1

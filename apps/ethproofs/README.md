@@ -125,8 +125,8 @@ fleetctl --token-file zkm-owner.token --namespace zkm app scale ethproofs-z4
 ```
 
 Inspect `checkpoint.json` in the state directory for the saved next block. Verify
-proofs and reporting acknowledgments with `fleetctl app logs NAME`, which shows the
-worker's and the GPU server's output. Do not edit the checkpoint
+proofs and reporting acknowledgments with `fleetctl replica logs NAME REPLICA`, which
+shows the worker's and the GPU server's output. Do not edit the checkpoint
 to bypass a failed block.
 
 ## Operate and recover

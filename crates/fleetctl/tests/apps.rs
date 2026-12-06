@@ -324,28 +324,38 @@ fn app_scale_shows_the_reservation_and_the_hard_limits_apart() {
 }
 
 #[test]
-fn app_logs_read_the_control_plane_route_and_print_the_raw_log_or_the_error() {
-    for status in [200u16, 503] {
+fn replica_and_pod_logs_print_the_last_lines_then_follow_what_comes_until_done() {
+    for (args, path, select) in [
+        (&["replica", "logs", "ethproofs", "ethproofs-1", "--node", "gpu-box"][..], "/apps/ethproofs/replicas/ethproofs-1/logs?", "node=gpu-box"),
+        (&["pod", "logs", "agents", "m1"][..], "/apps/agents/pods/m1/logs?", "namespace=alice"),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let token = token_file(&format!("app-logs-{status}"));
-        let server = stub(listener, 1, move |_, _| (status, if status == 200 { "alpha\nbeta\n" } else { "node is offline" }.into()));
+        let token = token_file(&format!("logs-{}", args[0]));
+        let server = stub(listener, 2, move |line, _| (200, if line.contains("offset=6") {
+            r#"{"data":"beta\n","offset":11,"done":true}"# } else { r#"{"data":"alpha\n","offset":6,"done":false}"# }.into()));
         let output = cli().args(["--namespace", "alice", "--url", &url, "--token-file"]).arg(&token)
-            .args(["app", "logs", "ethproofs", "-n", "7", "--node", "gpu-box"]).output().unwrap();
+            .args(args).args(["-n", "7", "-f"]).output().unwrap();
         let seen = server.join().unwrap();
         std::fs::remove_file(token).unwrap();
-        let line = &seen[0].line;
-        assert!(line.starts_with("GET /apps/ethproofs/logs?") && line.contains("namespace=alice")
-            && line.contains("lines=7") && line.contains("node=gpu-box"), "{line}");
-        if status == 200 {
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-            assert_eq!(String::from_utf8_lossy(&output.stdout), "alpha\nbeta\n");
-        } else {
-            assert!(!output.status.success());
-            let error = String::from_utf8_lossy(&output.stderr);
-            assert!(error.contains("503") && error.contains("node is offline"), "{error}");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "alpha\nbeta\n");
+        for (line, at) in seen.iter().map(|s| &s.line).zip(["lines=7", "offset=6"]) {
+            assert!(line.starts_with(&format!("GET {path}")) && line.contains("namespace=alice") && line.contains(select)
+                && line.contains(at), "{line}");
         }
     }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let token = token_file("logs-offline");
+    let server = stub(listener, 1, |_, _| (503, "node is offline".into()));
+    let output = cli().args(["--namespace", "alice", "--url", &url, "--token-file"]).arg(&token)
+        .args(["replica", "logs", "ethproofs", "ethproofs-0"]).output().unwrap();
+    server.join().unwrap();
+    std::fs::remove_file(token).unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("503") && error.contains("node is offline"), "{error}");
 }
 
 #[test]

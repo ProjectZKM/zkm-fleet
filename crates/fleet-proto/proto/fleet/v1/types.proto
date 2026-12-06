@@ -40,11 +40,14 @@ message ProofFetch {
   ArtifactRef reference = 7;
 }
 
-// Asks a node for the last `lines` lines of the log of one of its apps.yaml entries.
+// Asks a node for the node log of one of its replicas or pods: its last `lines` lines, or
+// what follows byte `offset`.
 message LogRequest {
   string ticket = 1;
-  string entry = 2;
+  // The replica (`ENTRY-N`) or pod (`ENTRY@KEY`).
+  string target = 2;
   uint32 lines = 3;
+  optional uint64 offset = 4;
 }
 
 enum NodeOperation {

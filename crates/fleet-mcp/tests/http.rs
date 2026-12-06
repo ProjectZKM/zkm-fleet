@@ -107,7 +107,7 @@ async fn allows_anonymous_discovery_and_authenticates_tool_calls() {
         .unwrap()
         .iter()
         .any(|tool| tool["name"] == "fleet_batch_job_submit"));
-    for name in ["fleet_apps_list", "fleet_app_logs", "fleet_batch_create", "fleet_batches_list", "fleet_batch_get",
+    for name in ["fleet_apps_list", "fleet_replica_logs", "fleet_pod_logs", "fleet_batch_create", "fleet_batches_list", "fleet_batch_get",
         "fleet_batch_jobs_list", "fleet_batch_job_get", "fleet_batch_job_logs", "fleet_batch_job_cancel"] {
         assert!(tools.as_array().unwrap().iter().any(|tool| tool["name"] == name), "missing {name}");
     }
@@ -190,8 +190,10 @@ async fn allows_anonymous_discovery_and_authenticates_tool_calls() {
             "--json batch logs training-job --lines 25"),
         (14, "fleet_batch_job_cancel", json!({"id":"training-job","batch":"training"}),
             "--json batch cancel training-job --batch training"),
-        (13, "fleet_app_logs", json!({"name":"ethproofs/941629f6","lines":30,"node":"gpu-1"}),
-            "--json app logs ethproofs/941629f6 --lines 30 --node gpu-1"),
+        (13, "fleet_replica_logs", json!({"app":"ethproofs","replica":"ethproofs-0","lines":30,"node":"gpu-1"}),
+            "--json replica logs ethproofs ethproofs-0 --lines 30 --node gpu-1"),
+        (15, "fleet_pod_logs", json!({"app":"agents","key":"m1"}),
+            "--json pod logs agents m1 --lines 100"),
     ] {
         let response = client.post(format!("{origin}/mcp"))
             .bearer_auth("scoped-token")
