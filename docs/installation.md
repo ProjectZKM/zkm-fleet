@@ -133,6 +133,89 @@ backed by the disk, `fleet-disk-<disk id>`, with the labels the node's resource 
 requires. The driver admits it as it admits a launch's durable volumes, so it needs no
 bind mounts enabled.
 
+### Nodes that run OpenShell sandboxes
+
+An app with an [OpenShell policy](reference.md#proofs) runs in a sandbox that OpenShell's
+stock Docker compute driver creates on its node; the shim reaches that driver on a private
+socket. The node needs:
+
+- **Linux 6.2 or later.** The sandbox supervisor requires Landlock ABI 3 and starts no
+  sandbox without it. On Ubuntu 22.04 that is the HWE kernel (`linux-generic-hwe-22.04`).
+  Before booting a new kernel, make sure every out-of-tree module gets built for it: an
+  NVIDIA driver installed from NVIDIA's `.run` file has its source in
+  `/usr/src/nvidia-VERSION`; register it with DKMS (`dkms add`, `dkms build` and
+  `dkms install -m nvidia -v VERSION -k KERNEL`). Check `nvidia-smi` after the reboot.
+  Network file systems that apps mount must be in `/etc/fstab` (with `_netdev,nofail`)
+  so they are back before the apps start.
+- **Docker Engine 28 or later**, the driver's minimum. With `"live-restore": true` in
+  `/etc/docker/daemon.json` (`systemctl reload docker` applies it), a Docker upgrade or
+  restart leaves the node's containers running.
+
+Build the driver, `openshell-driver-docker`, from the OpenShell fork and revision pinned in
+Fleet's `Cargo.lock` (`cargo build --locked --release -p openshell-driver-docker`), against
+a glibc no newer than the node's: for a glibc 2.31 node, build in a `rust:*-bullseye`
+container. Install it as `$FLEET_PREFIX/openshell/bin/openshell-driver-docker`, where
+`FLEET_PREFIX` is the node's `--prefix` (`/home/fleet/app/fleet` in the examples below).
+
+The supervisor image is the stock OpenShell supervisor with trusted-shim's socket helper
+added. Build it from trusted-shim's `docker/openshell/Dockerfile.supervisor`, with a static
+`trusted-shim-socket` built at the trusted-shim revision in Fleet's `Cargo.lock` in the
+build context:
+
+```bash
+# in a trusted-shim checkout at that revision
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked \
+  --target x86_64-unknown-linux-gnu --bin trusted-shim-socket
+mkdir ctx && cp docker/openshell/Dockerfile.supervisor ctx/Dockerfile
+cp target/x86_64-unknown-linux-gnu/release/trusted-shim-socket ctx/
+docker build --build-arg SUPERVISOR_IMAGE=quay.io/ai-openshell/supervisor@sha256:DIGEST \
+  -t zkm-fleet/openshell-supervisor:VERSION ctx
+docker pull quay.io/ai-openshell/sandbox@sha256:DIGEST   # the same OpenShell version
+```
+
+The driver names both images by their local image ID (`docker image inspect -f
+'{{.Id}}' IMAGE`), which with Docker's classic image store differs from the registry
+digest. `docker save IMAGE... | ssh OTHER-NODE docker load` copies them to another node
+with the same IDs, so the nodes can share one driver configuration,
+`$FLEET_PREFIX/openshell/driver.toml` (mode 0600):
+
+```toml
+sandbox_label = "fleet"
+grpc_endpoint = "https://fleet.example:8905"          # the control host's HTTPS gateway
+guest_tls_ca = "/home/fleet/app/fleet/openshell/gateway-ca.pem"   # verifies its certificate
+sandbox_runtime_image = "sha256:SANDBOX-IMAGE-ID"
+supervisor_image = "sha256:SUPERVISOR-IMAGE-ID"
+allow_driver_config = true                             # GPUs and durable mounts
+```
+
+Run the driver as the node's user, in its own systemd unit:
+
+```ini
+[Unit]
+Description=OpenShell native Docker driver for Fleet's shim
+After=docker.service
+Requires=docker.service
+
+[Service]
+User=fleet
+Group=fleet
+RuntimeDirectory=openshell
+RuntimeDirectoryMode=0700
+Environment=XDG_STATE_HOME=/home/fleet/app/fleet/openshell/state
+Environment=XDG_CONFIG_HOME=/home/fleet/app/fleet/openshell/config
+ExecStart=/home/fleet/app/fleet/openshell/bin/openshell-driver-docker \
+  --config /home/fleet/app/fleet/openshell/driver.toml --bind-socket /run/openshell/compute.sock
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then add `shim_openshell` to the node's `etc/apps.yaml`, with `supervisor_image` set to the
+same image ID ([reference](reference.md#proofs)), and restart `zkm-fleet-shim` and
+`zkm-fleet-node`. The node then reports the `shim-openshell-*-v1` capabilities.
+
 ### Trustee Attestation Service
 
 The optional `trustee` Compose profile includes the unmodified, digest-pinned
@@ -271,7 +354,7 @@ Use the reviewed proof guest and remote proof endpoint in the existing `fleet.ya
 [runtime reference](reference.md#proofs), with these gateway arguments:
 
 ```yaml
-    embedded_args: [--config, /etc/zkm-fleet/openshell/gateway.toml,
+    embedded_args: [--config, /etc/zkm-fleet/openshell/gateway.toml, --bind-address, 0.0.0.0,
       --port, "17670", --health-port, "8081",
       --db-url, "sqlite:///var/lib/zkm-fleet/openshell-gateway.db?mode=rwc",
       --tls-cert, /etc/zkm-fleet/openshell/server.pem,
@@ -279,6 +362,8 @@ Use the reviewed proof guest and remote proof endpoint in the existing `fleet.ya
       --tls-client-ca, /etc/zkm-fleet/openshell/ca.pem]
 ```
 
+The gateway listens on loopback unless `--bind-address` says otherwise; `0.0.0.0` makes it
+reachable on the Compose network, where the HTTPS gateway and the scheduler call it.
 Set `gateway.endpoint` to `https://openshell-gateway:17670`. Its CA and operator
 certificate/key paths must refer to files under `/etc/zkm-fleet`. Admission policy must
 match the node driver. For native GPUs or durable `mounts`, run the node driver with an

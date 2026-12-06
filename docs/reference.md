@@ -1024,6 +1024,12 @@ namespace token:
 | `cost` | What each start draws from the namespace's policy budget; at least 1 |
 | `state_root` | Optional 64-hex state root; all zeros when omitted |
 
+The sandbox can read, write and run only what `native_policy_base64`'s `filesystem` lists:
+with none listed, Landlock refuses to run the app's command. OpenShell's default policy
+reads `/bin`, `/usr`, `/lib`, `/proc`, `/etc`, `/var/log` and `/dev/urandom`, and writes
+`/tmp` and `/dev/null`, besides the working directory; start from it and add what the app
+needs.
+
 For every reservation a node reports for the app, and again for each new
 generation (a restart, a reschedule, a settings update), the scheduler activates
 the policy for that exact execution, prepares the launch from the entry Fleet
