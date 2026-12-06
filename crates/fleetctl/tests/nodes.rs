@@ -115,9 +115,8 @@ fn node_views_show_total_and_free_cpu_gpu_resources_and_the_hard_limits_apart() 
                     let header = text.lines().next().unwrap();
                     assert!(
                         header.contains("VERSION")
-                            && header.contains("CPUS")
-                            && header.contains("FREE GPUS")
-                            && header.contains("FREE CPUS")
+                            && header.contains("FREE/TOTAL GPUS")
+                            && header.contains("FREE/TOTAL CPUS")
                             && header.contains("RESERVED CPUS")
                             && header.contains("CPU LIMITS"),
                         "{text}"
@@ -127,11 +126,11 @@ fn node_views_show_total_and_free_cpu_gpu_resources_and_the_hard_limits_apart() 
                         .nth(1)
                         .unwrap()
                         .split_whitespace()
-                        .take(10)
+                        .take(8)
                         .collect();
                     assert_eq!(
                         cells,
-                        ["gpu-box", "shim", "v0.1.6", "8", "48", "2", "0", "40", "6.5", "12"],
+                        ["gpu-box", "shim", "v0.1.6", "2/8", "0/48", "40", "6.5", "12"],
                         "{text}"
                     );
                 }

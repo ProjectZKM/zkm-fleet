@@ -808,7 +808,12 @@ fn admin(cmd: &Cmd, out: &OutputWriter) -> anyhow::Result<()> {
             let Some(mut n) = node_rows(&v).into_iter().find(|n| n["name"].as_str() == Some(name.as_str())) else {
                 bail!("no node {name} (fleetctl node lists them)");
             };
-            n.as_object_mut().map(|o| o.remove("state")); // the list's READY column; the record has ready / draining
+            // The list's columns; the record has ready / draining and the free and total counts.
+            if let Some(o) = n.as_object_mut() {
+                for k in ["state", "gpus_free_total", "cpus_free_total"] {
+                    o.remove(k);
+                }
+            }
             out.record(&n);
         }
         Cmd::Node(NodeArgs { cmd: None | Some(NodeCmd::List), .. }) => {
@@ -955,10 +960,8 @@ const NODE_COLS: &[out::TableColumn] = &[
     col("NODE", "name"),
     col("BACKEND", "backend"),
     col("VERSION", "agent_version"),
-    col("GPUS", "gpus"),
-    col("CPUS", "cpus"),
-    col("FREE GPUS", "free_gpus"),
-    col("FREE CPUS", "free_cpus"),
+    col("FREE/TOTAL GPUS", "gpus_free_total"),
+    col("FREE/TOTAL CPUS", "cpus_free_total"),
     // What its enabled apps reserve, and the hard limits of those that set them.
     col("RESERVED CPUS", "reserved_cpus"),
     col("CPU LIMITS", "cpu_limits"),
@@ -985,7 +988,7 @@ fn token_rows(v: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// The status's nodes, with one READY column (drain / yes / no).
+/// The status's nodes, with one READY column (drain / yes / no) and free/total GPUs and CPUs.
 fn node_rows(status: &Value) -> Vec<Value> {
     status["nodes"]
         .as_array()
@@ -993,6 +996,9 @@ fn node_rows(status: &Value) -> Vec<Value> {
         .flatten()
         .map(|n| {
             let mut r = n.clone();
+            for k in ["gpus", "cpus"] {
+                r[format!("{k}_free_total")] = json!(format!("{}/{}", n[format!("free_{k}")], n[k]));
+            }
             r["state"] = json!(if n["draining"].as_bool() == Some(true) {
                 "drain"
             } else if n["ready"].as_bool() == Some(true) {
