@@ -150,6 +150,10 @@ socket. The node needs:
 - **Docker Engine 28 or later**, the driver's minimum. With `"live-restore": true` in
   `/etc/docker/daemon.json` (`systemctl reload docker` applies it), a Docker upgrade or
   restart leaves the node's containers running.
+- **For GPUs, an NVIDIA CDI spec.** The driver hands a sandbox its GPUs as CDI devices
+  (`nvidia.com/gpu=ID`), which Docker 28 and later resolve from `/etc/cdi`. Generate the
+  spec with `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, check it with
+  `nvidia-ctk cdi list`, and generate it again after every NVIDIA driver upgrade.
 
 Build the driver, `openshell-driver-docker`, from the OpenShell fork and revision pinned in
 Fleet's `Cargo.lock` (`cargo build --locked --release -p openshell-driver-docker`), against
