@@ -1065,7 +1065,7 @@ fn node_rows(status: &Value) -> Vec<Value> {
         .map(|n| {
             let mut r = n.clone();
             for k in ["gpus", "cpus"] {
-                r[format!("{k}_free_total")] = json!(format!("{}/{}", n[format!("free_{k}")], n[k]));
+                r[format!("{k}_free_total")] = json!(format!("{}/{}", out::cell(k, &n[format!("free_{k}")]), out::cell(k, &n[k])));
             }
             r["state"] = json!(if n["draining"].as_bool() == Some(true) {
                 "drain"

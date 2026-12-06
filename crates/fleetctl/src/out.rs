@@ -140,7 +140,7 @@ fn is_empty(v: &Value) -> bool {
 
 /// One value as people read it, by what its field is: `*_at` are seconds since the
 /// epoch, `*_ms` milliseconds (a time when that large, else a duration), `bytes` a
-/// size.
+/// size; a whole float reads as an integer (`8`, not `8.0`).
 pub fn cell(key: &str, v: &Value) -> String {
     match v {
         Value::Null => "-".into(),
@@ -157,6 +157,8 @@ pub fn cell(key: &str, v: &Value) -> String {
                 utc(f as i64)
             } else if key == "bytes" {
                 size(f)
+            } else if n.is_f64() {
+                f.to_string()
             } else {
                 n.to_string()
             }

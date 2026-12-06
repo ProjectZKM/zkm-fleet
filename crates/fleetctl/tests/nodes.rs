@@ -16,8 +16,8 @@ fn node_views_show_total_and_free_cpu_gpu_resources_and_the_hard_limits_apart() 
             std::fs::write(&token, "test-admin").unwrap();
             let node = serde_json::json!({
                 "id": "gpu-box", "name": "gpu-box", "backend": "shim",
-                "gpus": 8, "cpus": 48, "free_gpus": 2, "free_cpus": 0,
-                "reserved_cpus": 40, "cpu_limits": 6.5, "memory_limits_gb": 12,
+                "gpus": 8.0, "cpus": 48.0, "free_gpus": 2.0, "free_cpus": 0.5,
+                "reserved_cpus": 40.0, "cpu_limits": 6.5, "memory_limits_gb": 12,
                 "machine": "gpu-machine", "ready": true, "draining": false,
                 "busy": null, "agent_version": "v0.1.6", "heartbeat_age_ms": 1000,
                 "runtime_capabilities": ["shim-docker-v1", "shim-limits-v1"]
@@ -95,7 +95,7 @@ fn node_views_show_total_and_free_cpu_gpu_resources_and_the_hard_limits_apart() 
                         "gpus 8",
                         "cpus 48",
                         "free_gpus 2",
-                        "free_cpus 0",
+                        "free_cpus 0.5",
                         "reserved_cpus 40",
                         "cpu_limits 6.5",
                         "memory_limits_gb 12",
@@ -130,7 +130,7 @@ fn node_views_show_total_and_free_cpu_gpu_resources_and_the_hard_limits_apart() 
                         .collect();
                     assert_eq!(
                         cells,
-                        ["gpu-box", "shim", "v0.1.6", "2/8", "0/48", "40", "6.5", "12"],
+                        ["gpu-box", "shim", "v0.1.6", "2/8", "0.5/48", "40", "6.5", "12"],
                         "{text}"
                     );
                 }
