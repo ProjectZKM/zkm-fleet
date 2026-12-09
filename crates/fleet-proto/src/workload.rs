@@ -537,39 +537,45 @@ impl NodeReport {
                 && r.execution.generation > 0 && (r.ready || r.services.is_empty())))
     }
     pub fn supports_runtime(&self, entry: Entry<'_>) -> bool {
+        self.missing_runtime(entry).is_empty()
+    }
+    /// What this node lacks to run `entry`'s runtime, empty if nothing: each capability it
+    /// doesn't report (`runtime-extension:mandate-v2`), or the one reason no node runs it.
+    pub fn missing_runtime(&self, entry: Entry<'_>) -> Vec<String> {
         let has = |cap: &str| self.runtime_capabilities.iter().any(|v| v == cap);
-        if !entry.runtime_capability().is_none_or(has) { return false; }
-        if entry.pods().is_some() && !has(PODS_CAPABILITY) { return false; }
-        if entry.pods().is_some_and(|p| !p.0["idle_stop_s"].is_null()) && !has(POD_IDLE_CAPABILITY) { return false; }
-        if (!entry.0["isolation"].is_null() || entry.0["network"] == "isolated") && !has(ISOLATION_CAPABILITY) { return false; }
-        if entry.pods().is_some() && entry.native_access() && !has(POD_NATIVE_DISKS_CAPABILITY) { return false; }
+        let mut missing: Vec<String> = Vec::new();
+        let mut need = |cap: &str, needed: bool| if needed && !has(cap) && !missing.iter().any(|m| m == cap) { missing.push(cap.to_owned()) };
+        if let Some(cap) = entry.runtime_capability() { need(cap, true); }
+        need(PODS_CAPABILITY, entry.pods().is_some());
+        need(POD_IDLE_CAPABILITY, entry.pods().is_some_and(|p| !p.0["idle_stop_s"].is_null()));
+        need(ISOLATION_CAPABILITY, !entry.0["isolation"].is_null() || entry.0["network"] == "isolated");
+        need(POD_NATIVE_DISKS_CAPABILITY, entry.pods().is_some() && entry.native_access());
         // A legacy bound record cannot silently become an unbound launch.
-        if !entry.0["mandates"].is_null() { return false; }
+        if !entry.0["mandates"].is_null() { return vec!["a launch for its legacy `mandates` binding".into()]; }
         if let Some(extensions) = entry.0.get("extensions") {
-            if !crate::model::v1::RegisterAppRequest::valid_extensions(extensions)
-                || extensions.as_object().is_some_and(|e| e.keys().any(|key| !has(&format!("runtime-extension:{key}")))) {
-                return false;
+            if !crate::model::v1::RegisterAppRequest::valid_extensions(extensions) {
+                return vec!["a launch for its invalid `extensions`".into()];
+            }
+            for key in extensions.as_object().into_iter().flat_map(|e| e.keys()) {
+                need(&format!("runtime-extension:{key}"), true);
             }
         }
-        if entry.native_access() && (entry.gpus().is_some_and(|g| g > 0.0) || !entry.durable_mounts().is_empty())
-            && !has("shim-openshell-attachments-v1") {
-            return false;
-        }
-        if entry.native_access() && (entry.0["ingress"].as_object().is_some_and(|i| !i.is_empty())
-            || entry.0["services"].as_array().is_some_and(|s| s.iter().any(|v| v == "control")))
-            && !has("shim-openshell-ingress-v1") {
-            return false;
-        }
+        need("shim-openshell-attachments-v1", entry.native_access() && (entry.gpus().is_some_and(|g| g > 0.0) || !entry.durable_mounts().is_empty()));
+        need("shim-openshell-ingress-v1", entry.native_access() && (entry.0["ingress"].as_object().is_some_and(|i| !i.is_empty())
+            || entry.0["services"].as_array().is_some_and(|s| s.iter().any(|v| v == "control"))));
         if entry.0["access_policy_sha256"].is_string() {
             let base = match entry.0["runtime"]["driver"].as_str() {
                 Some("docker") => "shim-docker-v1", Some("tee") => "shim-tee-v1",
-                Some("tee-simulation") => "shim-tee-simulation-v1", _ => return false,
+                Some("tee-simulation") => "shim-tee-simulation-v1",
+                _ => return vec!["a policy-bound launch on its driver".into()],
             };
-            return has("shim-openshell-access-v1") && has(base);
+            need("shim-openshell-access-v1", true);
+            need(base, true);
+            return missing;
         }
-        if entry.0["runtime"]["driver"] == "docker" && !has("shim-docker-v1") { return false; }
-        if !crate::model::v1::RegisterAppRequest::local_container_runtime(entry.0.get("runtime")) { return true; }
-        [
+        need("shim-docker-v1", entry.0["runtime"]["driver"] == "docker");
+        if !crate::model::v1::RegisterAppRequest::local_container_runtime(entry.0.get("runtime")) { return missing; }
+        for (cap, needed) in [
             ("shim-network-v1", entry.0["services"].as_array().is_some_and(|s| !s.is_empty())),
             ("shim-tcp-v1", entry.0["runtime"]["driver"] != "docker" && entry.0["service_protocol"] == "tcp"),
             ("shim-management-v1", entry.0["runtime"]["driver"] != "docker" && (entry.0["ingress"].as_object().is_some_and(|v| !v.is_empty()) || entry.0["services"].as_array().is_some_and(|s| s.iter().any(|v| v == "control")))),
@@ -583,7 +589,10 @@ impl NodeReport {
             (CPU_SHARES_CAPABILITY, entry.unreserved()),
             // Tenants that reserve no CPU share a confidential VM only where its operator allows it.
             (TEE_CPU_OVERCOMMIT_CAPABILITY, entry.unreserved() && matches!(entry.0["runtime"]["driver"].as_str(), Some("tee" | "tee-simulation"))),
-        ].into_iter().all(|(cap, needed)| !needed || has(cap))
+        ] {
+            need(cap, needed);
+        }
+        missing
     }
     /// Whether the node has the CPUs an entry's hard limit gives. A TEE node's CPUs are its
     /// confidential VM's vCPUs, which are fixed when the VM boots: a TEE replica's

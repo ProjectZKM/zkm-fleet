@@ -214,7 +214,11 @@ places it; users never choose the node. Candidates are live, ready, undrained no
 whose total capacity holds the GPUs and CPUs of all its replicas. The scheduler
 prefers a node where they're free now, and among those the one with the fewest free
 GPUs; otherwise it takes the one with the most free GPUs, where the app waits for
-room. With no node big enough, enabling answers 503.
+room. With no node big enough, enabling answers 503. With no node that runs the app's
+runtime at all, it answers 409 naming what the ready nodes lack, such as `none has
+runtime-extension:mandate-v2`, or that its TEE `cpu_limit` exceeds every TEE node's CPUs:
+enabling again doesn't help until a node gains it. A node that runs the runtime but is
+offline or draining counts as room that may come back, so that case stays 503.
 
 The chosen node gets a `create`, which writes the entry into its `apps.yaml`,
 disabled. Once the node reports it, within 120 seconds, the scheduler enables it and
@@ -1918,8 +1922,9 @@ meaning belong to the runtime adapter, not Fleet.
   The bridge forwards these advertised capabilities without a business-specific
   registry. A different version cannot satisfy a requirement.
 - Nonempty extensions require native OpenShell provisioning. They compose with
-  existing service, ingress, attachment and attestation requirements. Missing
-  capabilities wait for a capable node; unsupported adapters fail closed at Shim.
+  existing service, ingress, attachment and attestation requirements. With no node
+  reporting a required capability, enabling answers 409 naming it (see Placement);
+  unsupported adapters fail closed at Shim.
 - The scheduler carries the entire object unchanged into the launch commitment
   and compares it with the admitted spec at gateway preparation. Allocation,
   lease, generation and node identity are bound separately. Payloads are never

@@ -3466,3 +3466,47 @@ fn a_failed_record_write_leaves_no_temporary_file() {
     atomic(&dir.path().join("other.json"), b"{}").unwrap();
     assert_eq!(std::fs::read(dir.path().join("other.json")).unwrap(), b"{}");
 }
+
+fn placement_refusal(c: &WorkloadController, entry: &Value) -> (u16, String) {
+    let error = c.place_app(Entry(entry), &[]).unwrap_err();
+    let rejection = error.downcast_ref::<crate::fleet::RequestRejection>().expect("a request rejection");
+    (rejection.status, rejection.message.clone())
+}
+
+#[tokio::test]
+async fn placement_names_a_missing_capability_apart_from_missing_room() {
+    let (_dir, c, ns) = setup().await;
+    c.report("gpu", "session", inventory(&ns)).await.unwrap();
+    let docker = json!({"executor":"shim","driver":"docker"});
+    // No node runs the runtime: 409, naming what the nodes lack, not the resources.
+    let bound = json!({"name":"agent","namespace":ns,"gpus":0,"cpus":2,"runtime":docker,"extensions":{"mandate-v2":{}}});
+    assert_eq!(placement_refusal(&c, &bound),
+        (409, "no ready node supports this app: none has shim-openshell-provisioning-v1 and runtime-extension:mandate-v2".into()));
+    let isolated = json!({"name":"agent","namespace":ns,"gpus":0,"cpus":2,"runtime":docker,"network":"isolated"});
+    assert_eq!(placement_refusal(&c, &isolated).0, 409);
+    assert!(placement_refusal(&c, &isolated).1.starts_with("no ready node supports this app: none has shim-"));
+    // Nodes that lack different things are each named.
+    let mut provisioning = inventory(&ns);
+    provisioning.runtime_capabilities.push("shim-openshell-provisioning-v1".into());
+    c.report("native", "session", provisioning).await.unwrap();
+    assert_eq!(placement_refusal(&c, &bound), (409, "no ready node supports this app: \
+        gpu lacks shim-openshell-provisioning-v1 and runtime-extension:mandate-v2; native lacks runtime-extension:mandate-v2".into()));
+    // One that runs it but is not ready now may come back: room, 503.
+    let mut capable = inventory(&ns);
+    capable.runtime_capabilities.extend(["shim-openshell-provisioning-v1", "runtime-extension:mandate-v2"].map(String::from));
+    capable.ready = false;
+    c.report("other", "session", capable).await.unwrap();
+    let (status, message) = placement_refusal(&c, &bound);
+    assert_eq!(status, 503, "{message}");
+    // The runtime runs, the room is missing: 503 naming the resources.
+    let huge = json!({"name":"huge","namespace":ns,"gpus":4,"cpus":2,"runtime":docker});
+    let (status, message) = placement_refusal(&c, &huge);
+    assert_eq!(status, 503);
+    assert!(message.starts_with("no ready node has 4 GPUs"), "{message}");
+    // A TEE node runs it, but its confidential VM is too small for the hard CPU limit: 409.
+    let mut tee = inventory(&ns);
+    tee.runtime_capabilities.extend(["shim-tee-v1", fleet_proto::workload::LIMITS_CAPABILITY].map(String::from));
+    c.report("tee", "session", tee).await.unwrap();
+    let wide = json!({"name":"wide","namespace":ns,"gpus":0,"cpus":2,"cpu_limit":64,"runtime":{"executor":"shim","driver":"tee"}});
+    assert_eq!(placement_refusal(&c, &wide), (409, "no ready node supports this app: its cpu_limit 64 exceeds every TEE node's CPUs".into()));
+}

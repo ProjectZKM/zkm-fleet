@@ -1069,12 +1069,33 @@ impl WorkloadController {
     /// fewest free GPUs among those, as a batch-class proof app is placed, so larger requests
     /// keep the larger gaps; otherwise the one with the most free GPUs, where the app waits for
     /// room. Whether it has the room now comes along. `except` are nodes not to pick.
+    /// With no candidate, the error says why: no node runs the app's runtime (409, naming
+    /// what the ready nodes lack: asking again does not help until a node gains it), none
+    /// takes its TEE `cpu_limit` (409), or none has the room (503). A node that runs the
+    /// runtime but is offline, draining or in `except` counts as room that may come back.
     pub(super) fn place_app(&self, entry: Entry<'_>, except: &[String]) -> anyhow::Result<(String, bool)> {
         let need = entry.total(1.0);
-        let large: Vec<String> = self.inner.lock().workers.iter()
-            .filter(|(id, w)| !except.contains(id) && w.report.supports_runtime(entry) && w.report.fits_cpu_limit(entry)
-                && w.report.total().fits(need))
-            .map(|(id, _)| id.clone()).collect();
+        let large: Vec<String> = {
+            let i = self.inner.lock();
+            let runs: Vec<_> = i.workers.iter().filter(|(_, w)| w.report.supports_runtime(entry)).collect();
+            if runs.is_empty() {
+                let lacking: Vec<(&String, String)> = i.workers.iter()
+                    .filter(|(_, w)| w.report.ready && !w.draining && now() - w.seen < 30.0)
+                    .map(|(id, w)| (id, w.report.missing_runtime(entry).join(" and "))).collect();
+                if let Some((_, first)) = lacking.first() {
+                    let why = if lacking.iter().all(|(_, m)| m == first) { format!("none has {first}") } else {
+                        lacking.iter().map(|(id, m)| format!("{id} lacks {m}")).collect::<Vec<_>>().join("; ")
+                    };
+                    return Err(fail(409, format!("no ready node supports this app: {why}")));
+                }
+            } else if !runs.iter().any(|(_, w)| w.report.fits_cpu_limit(entry)) {
+                return Err(fail(409, format!("no ready node supports this app: its cpu_limit {} exceeds every TEE node's CPUs",
+                    entry.cpu_limit().unwrap_or_default())));
+            }
+            runs.into_iter()
+                .filter(|(id, w)| !except.contains(id) && w.report.fits_cpu_limit(entry) && w.report.total().fits(need))
+                .map(|(id, _)| id.clone()).collect()
+        };
         let sizes: Vec<(String, Resources)> = large.into_iter()
             .filter_map(|id| self.capacity(&id).map(|free| (id, free)))
             .collect();
