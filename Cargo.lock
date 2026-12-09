@@ -10414,7 +10414,7 @@ dependencies = [
 [[package]]
 name = "trusted-attestation-types"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#7b23885b8b6c26eea1416a29219d2bf4192ec9a6"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#37f13511e632c8f05be708733998729be374e528"
 dependencies = [
  "anyhow",
  "hex",
@@ -10561,7 +10561,7 @@ dependencies = [
 [[package]]
 name = "trusted-shim"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#7b23885b8b6c26eea1416a29219d2bf4192ec9a6"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#37f13511e632c8f05be708733998729be374e528"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -10585,6 +10585,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rusqlite",
  "russh",
+ "rustls 0.23.45",
  "serde",
  "serde_json",
  "sha2 0.10.9",
