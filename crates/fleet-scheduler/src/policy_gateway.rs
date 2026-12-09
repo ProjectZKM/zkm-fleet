@@ -541,6 +541,7 @@ mod tests {
                 admission_policy: trusted_shim::openshell_gateway::resource_admission::DriverAdmissionConfig::default()
                     .acknowledgement(),
                 gateway: None,
+                extensions: Default::default(),
             }),
             program_elf: elf.clone(),
             program_sha256: hex::encode(Sha256::digest(std::fs::read(elf).unwrap())),

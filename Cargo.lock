@@ -3082,6 +3082,7 @@ dependencies = [
  "rand 0.8.8",
  "rcgen 0.14.10",
  "reqwest 0.12.28",
+ "rustls 0.23.45",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -5184,6 +5185,22 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "const-oid 0.10.3",
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "shake",
+ "signature 3.0.0",
 ]
 
 [[package]]
@@ -10397,7 +10414,7 @@ dependencies = [
 [[package]]
 name = "trusted-attestation-types"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#b4dc8be114694c3882ec50e20ac17e7846653c91"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#7b23885b8b6c26eea1416a29219d2bf4192ec9a6"
 dependencies = [
  "anyhow",
  "hex",
@@ -10429,7 +10446,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=dcb9b26b2f188e75a9063264cc92dfa48e7274b8#dcb9b26b2f188e75a9063264cc92dfa48e7274b8"
+source = "git+https://github.com/attestx/trusted-rail?rev=13ce884dc1ce63e007dc83a9adea590f98b4c7ac#13ce884dc1ce63e007dc83a9adea590f98b4c7ac"
 dependencies = [
  "async-trait",
  "hex",
@@ -10444,7 +10461,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-enforce"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=dcb9b26b2f188e75a9063264cc92dfa48e7274b8#dcb9b26b2f188e75a9063264cc92dfa48e7274b8"
+source = "git+https://github.com/attestx/trusted-rail?rev=13ce884dc1ce63e007dc83a9adea590f98b4c7ac#13ce884dc1ce63e007dc83a9adea590f98b4c7ac"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -10463,15 +10480,17 @@ dependencies = [
 [[package]]
 name = "trusted-rail-execution"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=dcb9b26b2f188e75a9063264cc92dfa48e7274b8#dcb9b26b2f188e75a9063264cc92dfa48e7274b8"
+source = "git+https://github.com/attestx/trusted-rail?rev=13ce884dc1ce63e007dc83a9adea590f98b4c7ac#13ce884dc1ce63e007dc83a9adea590f98b4c7ac"
 dependencies = [
  "async-trait",
  "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
  "hex",
+ "ml-dsa",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "trusted-contracts",
  "trusted-rail",
@@ -10542,7 +10561,7 @@ dependencies = [
 [[package]]
 name = "trusted-shim"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#b4dc8be114694c3882ec50e20ac17e7846653c91"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#7b23885b8b6c26eea1416a29219d2bf4192ec9a6"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",

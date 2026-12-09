@@ -948,6 +948,71 @@ impl openshell_server::ComputeDriverFactory for EmbeddedDriver {
 /// gateway forwards only the block named after its active driver.
 pub(crate) const EMBEDDED_DRIVER: &str = "docker";
 
+/// Runs the OpenShell gateway in this process for as long as the scheduler, with what its
+/// runtime extensions need on this host beside it. A gateway that stops or cannot start (it
+/// fails to start when it cannot describe a middleware it registers) is started again after
+/// a pause; the rest of the scheduler keeps running meanwhile.
+pub(crate) async fn run_gateway(c: Arc<WorkloadController>, cfg: crate::config::OpenShellConfig) {
+    // The shim serves the extensions with tonic's TLS server, which takes rustls's
+    // process-wide provider; this process links more than one, so none is chosen for it.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let _stopped = stop.clone().drop_guard();
+    let mut extensions = Vec::new();
+    let mut pauses = Pauses::GATEWAY;
+    loop {
+        let began = tokio::time::Instant::now();
+        let ended = async {
+            if !cfg.extensions.is_empty()
+                && (extensions.is_empty() || !extensions.iter().all(trusted_shim::openshell::mandates::Server::ready))
+            {
+                extensions.clear();
+                extensions = trusted_shim::openshell_gateway::extensions(cfg.extensions.clone(), stop.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("OpenShell gateway extensions: {e}"))?;
+            }
+            serve_embedded(c.clone(), cfg.embedded_args.clone(), Box::pin(std::future::pending())).await
+        }
+        .await;
+        match ended {
+            Ok(()) => tracing::error!("embedded OpenShell gateway stopped"),
+            Err(e) => tracing::error!("embedded OpenShell gateway: {e:#}"),
+        }
+        let pause = pauses.after(began.elapsed());
+        tracing::warn!(?pause, "starting the embedded OpenShell gateway again");
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// Pauses before restarting something that ended: doubling from `first` up to `longest`,
+/// and `first` again after a run that lasted `settled`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Pauses {
+    first: Duration,
+    longest: Duration,
+    settled: Duration,
+    next: Duration,
+}
+
+impl Pauses {
+    pub(crate) const GATEWAY: Self = Self::new(Duration::from_secs(1), Duration::from_secs(60),
+        Duration::from_secs(300));
+
+    pub(crate) const fn new(first: Duration, longest: Duration, settled: Duration) -> Self {
+        Self { first, longest, settled, next: first }
+    }
+
+    /// The pause after a run that lasted `ran`.
+    pub(crate) fn after(&mut self, ran: Duration) -> Duration {
+        if ran >= self.settled {
+            self.next = self.first;
+        }
+        let pause = self.next;
+        self.next = (self.next * 2).min(self.longest);
+        pause
+    }
+}
+
 /// Runs the OpenShell gateway in this process, with Fleet as its compute driver.
 /// `args` are the gateway's own arguments; it stops when `shutdown` completes.
 pub(crate) async fn serve_embedded(

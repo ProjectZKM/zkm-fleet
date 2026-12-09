@@ -866,6 +866,9 @@ policy_gateway:
       ca_file: /etc/zkm-fleet/openshell-ca.pem
       cert_file: /etc/zkm-fleet/openshell-client.pem
       key_file: /etc/zkm-fleet/openshell-client.key
+    # Optional: what the gateway needs on this host of a runtime extension the nodes run,
+    # keyed like the nodes' shim_openshell.extensions; read by the shim.
+    extensions: {}
 ```
 
 The gateway is built from the ZactoAI fork of OpenShell pinned in `Cargo.lock`, which adds
@@ -1933,6 +1936,10 @@ meaning belong to the runtime adapter, not Fleet.
   keys and opaque object values. Fleet checks matching keys; Shim validates the
   adapter's configuration and advertises capability only when ready. A broken
   optional adapter must not prevent unrelated workloads from running.
+- An adapter whose middleware runs on every node is registered with the gateway on
+  loopback, and the scheduler's `policy_gateway.openshell.extensions`, keyed the same,
+  serves the gateway's half of it beside the gateway
+  ([installation](installation.md#a-middleware-on-every-node-mandate-v2)).
 - Namespace owners can read the binding but cannot create or change it. An
   administrator's update drains and restarts replicas; `{}` removes extensions
   through that same controlled update. Empty maps are omitted when serializing

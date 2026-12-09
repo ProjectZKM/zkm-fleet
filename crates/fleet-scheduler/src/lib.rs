@@ -137,9 +137,8 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     let compute_loop = async move {
         match openshell_cfg {
             // The gateway lives as long as the scheduler: the select below drops it on exit.
-            Some(o) => openshell::serve_embedded(compute_controller, o.embedded_args,
-                Box::pin(std::future::pending())).await,
-            None => std::future::pending::<anyhow::Result<()>>().await,
+            Some(o) => openshell::run_gateway(compute_controller, o).await,
+            None => std::future::pending().await,
         }
     };
     let receipt_loop = async move {
@@ -170,7 +169,7 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         _ = receipt_loop => anyhow::bail!("policy receipt worker stopped"),
         _ = launch_loop => anyhow::bail!("OpenShell launch worker stopped"),
         _ = readiness_loop => anyhow::bail!("OpenShell readiness observer stopped"),
-        r = compute_loop => { r?; anyhow::bail!("OpenShell compute extension stopped"); },
+        _ = compute_loop => anyhow::bail!("OpenShell compute extension stopped"),
     }
     Ok(())
 }

@@ -71,6 +71,11 @@ pub struct OpenShellConfig {
     /// Omission keeps native service publication disabled.
     #[serde(default)]
     pub gateway: Option<OpenShellGatewayConfig>,
+    /// What the gateway needs on this host of each runtime extension the nodes run, keyed
+    /// like a node's `shim_openshell.extensions` (`mandate-v2`: the manifest of the mandate
+    /// middleware every node serves on loopback). The shim reads the payloads.
+    #[serde(default)]
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
