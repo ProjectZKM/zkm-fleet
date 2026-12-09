@@ -2,7 +2,7 @@
 //! Certificates are ephemeral.
 use super::*;
 use std::{path::Path, process::Command};
-fn openssl(root: &Path, args: &[&str]) {
+pub(super) fn openssl(root: &Path, args: &[&str]) {
     let output = Command::new("openssl")
         .current_dir(root)
         .args(args)
@@ -23,7 +23,7 @@ pub(super) fn port() -> u16 {
 
 /// Test CA, server (`localhost`, `openshell-gateway`, 127.0.0.1) and `OU=operator` client
 /// certificates, launch-signing keys and `gateway.toml` (with `extra` appended) in `root`.
-fn credentials(root: &Path, allow_driver_config: bool, extra: &str) {
+pub(super) fn credentials(root: &Path, allow_driver_config: bool, extra: &str) {
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     openssl(

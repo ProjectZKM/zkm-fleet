@@ -804,6 +804,97 @@ async fn supervisor_through_envoy(gateway: &gateway::Embedded, sandbox: &DriverS
         "{other:?}");
 }
 
+#[test]
+fn a_gateway_that_keeps_failing_is_started_again_less_and_less_often() {
+    let s = Duration::from_secs;
+    let mut pauses = crate::openshell::Pauses::GATEWAY;
+    let quick: Vec<_> = (0..8).map(|_| pauses.after(s(0))).collect();
+    assert_eq!(quick, [1, 2, 4, 8, 16, 32, 60, 60].map(s));
+    // A gateway that ran a while before it stopped starts again at once.
+    assert_eq!(pauses.after(s(300)), s(1));
+    assert_eq!(pauses.after(s(299)), s(2));
+}
+
+/// A middleware every node serves on its own loopback (`mandate-v2`) is registered at that
+/// address, so each supervisor reaches its own node's. The gateway, which reaches no node,
+/// describes it when it starts from the shim's manifest server beside it, which
+/// `run_gateway` starts from the scheduler's `extensions`. Without that server the gateway
+/// cannot start, and the scheduler keeps starting it again instead of stopping.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_gateway_describes_a_node_local_middleware_from_beside_it() {
+    let (dir, c, _report, _policy, _request) = policy_setup_with_inventory("openshell", |_| {}).await;
+    let mut c = Arc::try_unwrap(c).ok().unwrap();
+    let p = Arc::get_mut(c.policy.as_mut().unwrap()).unwrap();
+    p.openshell = Some(Arc::new(
+        crate::openshell::Launches::open(&dir.path().join("launches"), admission()).unwrap(),
+    ));
+    let c = Arc::new(c);
+    let root = dir.path().join("embedded");
+    std::fs::create_dir_all(&root).unwrap();
+    let middleware = gateway::port();
+    gateway::credentials(&root, false, &format!(
+        "[openshell.gateway.mtls_auth]\nenabled = false\noperator_enabled = true\n\
+         [[openshell.supervisor.middleware]]\nname = \"attestx/authority-v2\"\n\
+         grpc_endpoint = \"https://127.0.0.1:{middleware}\"\ntls_ca_cert_path = {:?}\n\
+         max_payload_bytes = 262144\ntimeout = \"30s\"\n",
+        root.join("ca.pem")));
+    // The middleware's certificate names IP 127.0.0.1, as on every node; the shim reads only
+    // private files.
+    for (from, to) in [("server.pem", "middleware.pem"), ("server.key", "middleware.key")] {
+        std::fs::copy(root.join(from), root.join(to)).unwrap();
+        std::fs::set_permissions(root.join(to), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    gateway::openssl(&root, &["pkey", "-pubin", "-in", "jwt.pub", "-outform", "DER", "-out", "jwt.der"]);
+    let spki = std::fs::read(root.join("jwt.der")).unwrap();
+    let health = gateway::port();
+    let path = |name: &str| root.join(name).display().to_string();
+    let cfg = |extensions: BTreeMap<String, serde_json::Value>| crate::config::OpenShellConfig {
+        embedded_args: vec![
+            "--bind-address".to_string(), "127.0.0.1".into(),
+            "--port".into(), gateway::port().to_string(),
+            "--health-port".into(), health.to_string(),
+            "--config".into(), path("gateway.toml"),
+            "--db-url".into(), format!("sqlite://{}?mode=rwc", path("gateway.db")),
+            "--tls-cert".into(), path("server.pem"),
+            "--tls-key".into(), path("server.key"),
+            "--tls-client-ca".into(), path("ca.pem"),
+        ],
+        admission_policy: admission(),
+        gateway: None,
+        extensions,
+    };
+    let http = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{health}/healthz");
+    let healthy = || async { http.get(&url).send().await.is_ok_and(|r| r.status() == 200) };
+
+    let without = tokio::spawn(crate::openshell::run_gateway(c.clone(), cfg(BTreeMap::new())));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!without.is_finished(), "the scheduler would stop with its gateway");
+    assert!(!healthy().await, "a gateway that cannot describe its middleware started");
+    without.abort();
+    let _ = without.await;
+
+    let manifest = json!({
+        "listen": format!("127.0.0.1:{middleware}"),
+        "gateway_issuer": "openshell-gateway:shim-acceptance",
+        "gateway_audience": "urn:openshell:extension:middleware:attestx/authority-v2",
+        "gateway_public_key": hex::encode(&spki[spki.len() - 32..]),
+        "tls_cert_file": path("middleware.pem"),
+        "tls_key_file": path("middleware.key"),
+    });
+    let with = tokio::spawn(crate::openshell::run_gateway(c.clone(),
+        cfg(BTreeMap::from([("mandate-v2".to_string(), manifest)]))));
+    let mut up = false;
+    for _ in 0..300 {
+        if healthy().await { up = true; break; }
+        assert!(!with.is_finished());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(up, "the gateway never started with the middleware's manifest beside it");
+    with.abort();
+    let _ = with.await;
+}
+
 /// The OpenShell gateway runs inside the scheduler, with Fleet's driver in-process:
 /// it starts, answers its health check, and stops when the scheduler says so. Its
 /// health listener starts only after the compute runtime is built, which asks the

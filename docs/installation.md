@@ -384,7 +384,9 @@ Then start the gateway, on a new or an upgraded control host:
 
 `openshell up` checks the files above and the `policy_gateway.openshell` block, recreates
 the scheduler, and waits for the scheduler's health check and then the gateway's on port
-8081. The scheduler stops if its gateway stops. A site that fronts the scheduler with its
+8081. If the gateway stops or cannot start, the scheduler logs why and starts it again after
+a pause that doubles from a second to a minute; the rest of the scheduler keeps running. A
+site that fronts the scheduler with its
 own proxy instead of the packaged Envoy routes `/openshell.` the same way, over TLS to
 `openshell-gateway:17670`. Remote supervisors set their `grpc_endpoint` to the HTTPS
 gateway's address. HTTP/2 must be preserved. Nodes need
@@ -396,6 +398,82 @@ Back up the scheduler's `data_dir`, which holds the gateway's SQLite database an
 with the launch-signing keys/PKI and Fleet's policy ledger together during maintenance. Keep
 their current identities on recovery; never restore only one side of a delivered
 allocation. Rail remains a library/proof guest and needs no separate service.
+
+### A middleware on every node (`mandate-v2`)
+
+Some supervisor middleware runs on each node, beside the sandboxes it serves: trusted-shim's
+`attestx/authority-v2`, the `mandate-v2` [runtime extension](reference.md#proofs), finds a
+sandbox's binding in its own node's records. The gateway registers a middleware at one
+address, and both it and every supervisor call that address. So register it on loopback,
+the same port everywhere: a supervisor, which runs on its node's network (the driver's
+default `supervisor_network_mode = "host"`), reaches its own node's shim there, and the
+gateway, which cannot reach the nodes, reaches the scheduler there. The scheduler serves
+only what the gateway asks of it (`Describe` and `ValidateConfig`, the same answers as a
+node's) from its `policy_gateway.openshell.extensions`. The gateway does not start without
+those answers, and the scheduler then keeps starting it again.
+
+1. **TLS.** Make a CA for the middleware and, from it, a certificate for `IP:127.0.0.1`
+   (`subjectAltName=IP:127.0.0.1`, `extendedKeyUsage=serverAuth`). The nodes and the
+   scheduler may share it. The shim reads the certificate and its key only from regular
+   files of mode 0600 owned by root or by the user it runs as.
+2. **The gateway's credential.** The gateway signs what it sends a middleware with its
+   launch-signing key. The middleware checks the issuer `openshell-gateway:` followed by
+   `gateway_id` in `gateway.toml` (`openshell-gateway:fleet` above), the audience
+   `urn:openshell:extension:middleware:attestx/authority-v2`, and the public key in hex:
+   `openssl pkey -pubin -in jwt.pub -outform DER | tail -c 32 | xxd -p -c 64`.
+3. **The scheduler.** Add the registration to `gateway.toml`, and give the scheduler the
+   same port, the gateway's credential and its certificate (under `$FLEET_ETC/openshell/`,
+   owned by `FLEET_UID`), then run `fleet-ctl openshell up`:
+
+   ```toml
+   [[openshell.supervisor.middleware]]
+   name = "attestx/authority-v2"
+   grpc_endpoint = "https://127.0.0.1:17690"
+   tls_ca_cert_path = "/etc/zkm-fleet/openshell/middleware-ca.pem"
+   max_payload_bytes = 262144
+   timeout = "30s"
+   ```
+
+   ```yaml
+   policy_gateway:
+     openshell:
+       # embedded_args, admission_policy and gateway as above.
+       extensions:
+         mandate-v2:
+           listen: 127.0.0.1:17690
+           gateway_issuer: openshell-gateway:fleet
+           gateway_audience: urn:openshell:extension:middleware:attestx/authority-v2
+           gateway_public_key: <64 hex characters>
+           tls_cert_file: /etc/zkm-fleet/openshell/middleware.pem
+           tls_key_file: /etc/zkm-fleet/openshell/middleware.key
+   ```
+
+4. **Each node.** Add `extensions.mandate-v2` to `shim_openshell` in its `etc/apps.yaml`
+   and restart `zkm-fleet-shim` and `zkm-fleet-node`. Besides the scheduler's settings, the
+   shim needs the Authority that decides each request: its URL, a file holding the token
+   it gives this node (the same private-file rules as the key), and the Authority's
+   public keys, `{"ed25519": hex, "ml-dsa-65": hex}`, all of which it must sign with. The
+   shim's README documents these settings:
+
+   ```yaml
+   shim_openshell:
+     # socket, admission_policy, ledger_endpoint and supervisor_image as before.
+     extensions:
+       mandate-v2:
+         listen: 127.0.0.1:17690
+         authority_url: https://authority.example
+         authority_token_file: /home/fleet/app/fleet/mandate/authority.token
+         authority_public_key: {ed25519: <hex>, ml-dsa-65: <hex>}
+         gateway_issuer: openshell-gateway:fleet
+         gateway_audience: urn:openshell:extension:middleware:attestx/authority-v2
+         gateway_public_key: <64 hex characters>
+         tls_cert_file: /home/fleet/app/fleet/mandate/middleware.pem
+         tls_key_file: /home/fleet/app/fleet/mandate/middleware.key
+   ```
+
+   The node reports `runtime-extension:mandate-v2` only while the shim serves the
+   middleware. Configure the scheduler first: a node that reports it takes apps whose
+   policies name `attestx/authority-v2`, which a gateway without the registration refuses.
 
 ## Options
 

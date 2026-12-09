@@ -37,6 +37,8 @@ tonic-native = { package = "tonic", version = "0.14", features = ["transport", "
 openshell-server = { git = "https://github.com/ZactoAI/openshell", rev = "a8b69962fb06991fe27655e8f207aa57cd7f09dc", default-features = false }
 openshell-core = { git = "https://github.com/ZactoAI/openshell", rev = "a8b69962fb06991fe27655e8f207aa57cd7f09dc", default-features = false }
 tokio-stream = { version = "0.1", features = ["net"] }
+tokio-util = "0.7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 trusted-shim = { git = "https://github.com/attestx/trusted-shim", branch = "main", features = ["ziren"] }
 
 [dev-dependencies]
