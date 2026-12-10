@@ -2072,3 +2072,43 @@ async fn a_program_runs_on_the_app_it_was_submitted_to() {
         assert!(!idle.lock().contains(&job_id), "{id} did not run on the other app's prover");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn any_program_endpoint_proves_two_programs_on_one_prover() {
+    use fleet_proof_app::{ProofAppServer, ProofAppStageService};
+    use fleet_proto::stage::v1::{stage_service_client::StageServiceClient, stage_service_server::StageServiceServer, GetStatusRequest};
+    use std::future::IntoFuture;
+    let h = start().await;
+    create_namespace(&h, "alice", None);
+    let any = fleet_proto::ANY_ELF_ID;
+    assert_eq!(register_shared(&h, "alice"), "201");
+    let (key, _, token) = tag_token(&h, "alice", None, 94, any);
+    let proved = add_shared_node(&h, "shared-prover", "alice").await;
+    let storage = tempfile::tempdir().unwrap();
+    let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_url = format!("http://{}", http_listener.local_addr().unwrap());
+    let namespace: serde_json::Value = serde_json::from_str(&admin_curl(&h, &[&format!("{}/namespaces/alice", h.http)])).unwrap();
+    let app = Arc::new(ProofAppServer::new(storage.path().into(), namespace["id"].as_str().unwrap().into(),
+        vec![any.into()], h.http.clone(), http_url).unwrap());
+    tokio::spawn(axum::serve(http_listener, fleet_proof_app::router(app.clone())).into_future());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let channel = Channel::from_shared(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(tonic::transport::Server::builder().add_service(StageServiceServer::new(ProofAppStageService(app)))
+        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+    let mut client = StageServiceClient::new(channel.connect().await.unwrap());
+    for (id, elf) in [("e2e-a", b"program-a".as_slice()), ("e2e-b", b"program-b".as_slice())] {
+        let accepted = client.generate_proof(with_bearer(stage_request(id, elf, &key), &token)).await.unwrap().into_inner();
+        assert_eq!(accepted.status, S::Computing as i32, "{}", accepted.error_message);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            let response = client.get_status(with_bearer(GetStatusRequest { proof_id: id.into() }, &token))
+                .await.unwrap().into_inner();
+            if response.status == S::Success as i32 { break response; }
+            assert!(tokio::time::Instant::now() < deadline, "{id} did not finish");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(!status.proof_with_public_inputs.is_empty());
+        assert_eq!(status.elf_id, artifacts::hash(elf).into_bytes());
+    }
+    assert_eq!(proved.lock().len(), 2, "both programs ran on the one shared prover");
+}
