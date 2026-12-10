@@ -358,7 +358,7 @@ fn launch_request(r: &Reservation, bundle: &PolicyBundle) -> Result<LaunchReques
 }
 
 /// Whether a native policy runs its process as `user`, a pod's numeric `uid:gid`.
-fn runs_as(native_policy_base64: &str, user: &serde_json::Value) -> bool {
+pub(crate) fn runs_as(native_policy_base64: &str, user: &serde_json::Value) -> bool {
     let process = STANDARD.decode(native_policy_base64).ok()
         .and_then(|raw| SandboxPolicy::decode(raw.as_slice()).ok())
         .and_then(|policy| policy.process);

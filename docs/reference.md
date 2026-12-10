@@ -422,7 +422,7 @@ and is refused (409) otherwise. An app with pods is deleted once they are, and i
 A key is lowercase letters, digits and `-`, at most 63, starting with a letter or digit;
 it is the pod's execution's `allocation_id`, under the app's workload. A pod's
 record has `app`, `key`, `namespace`, `tag`, `node`, `shape`, the names of its `env`, `labels`, its own `launch` fields, `revision`, `latest` (whether that is the app's current
-one), `desired` (`running`, `stopped` or `deleted`), `state` (`pending` until its node
+one), `bound` (whether that revision is policy-bound), `desired` (`running`, `stopped` or `deleted`), `state` (`pending` until its node
 holds it, then as its node reports it), `generation`, `error`, `exit`,
 `env_once_keys`, `idle_since` (when it started answering idle, while it does),
 `created_at` and `runtime_instance`. `env_once` is sent to its node with that one start
@@ -441,6 +441,20 @@ uid and gid, which own its disk, or the launch is refused. A policy-bound pod ru
 image's own entrypoint and workdir (400 for `entrypoint` or `workdir`), and takes no
 `env_once` (400): Fleet launches it only as its record says. Its node also reports
 `shim-openshell-disks-v1`.
+
+**An app with pods that becomes policy-bound.** `PUT /apps/NAME/policy` on an app with
+pods makes its next revision: the app's template with the policy's native rules as its
+`access_policy_sha256`. No pod changes then. Each moves to the policy at its next start
+with `revision: latest` (`fleetctl pod start APP KEY --latest`), and one on an older
+revision runs on unbound until then; a new pod is bound from the start. The policy is
+refused (409, naming each problem) unless it runs every pod of the app as that pod's
+`user`, and each node holding them reports what a policy-bound pod needs there, and
+`shim-openshell-disk-adoption-v1` where a pod has a disk from an unbound start. At its
+first policy-bound start, its node hands that disk over from the pod's unbound launch,
+which keys its disks apart from the native driver's, so the pod keeps its data. The
+same policy again makes no new revision. `DELETE /apps/NAME/policy` on such an app is
+refused (409) while any pod is on a policy-bound revision, since its disk is the native
+driver's by then; otherwise the app's next revision is unbound again.
 
 **Reaching a pod.** While a pod runs ready on a live node, its `runtime_instance` is
 `{execution, services}`: the execution identity (`namespace`, `workload` the app,

@@ -1066,6 +1066,38 @@ def test_a_policy_bound_pod_is_reported_as_its_reservation_for_the_scheduler_to_
     assert instance["ready"] and instance["services"] == ["app"]
 
 
+def test_a_pods_first_policy_bound_start_hands_its_disk_over_first(agents, monkeypatch):
+    assert set_pod(agents, "s1")[1] is None
+    unbound = agents.runtimes.read("agents@m1")
+    # Its app becomes policy-bound: the pod moves to that revision at its next start.
+    apps = yaml.safe_load(agents.apps_file.read_text())
+    apps.update(shim_daemon=True, shim_openshell={"socket": "/run/openshell.sock", "admission_policy": "approved",
+                                                   "ledger_endpoint": "http://127.0.0.1:8905"})
+    apps["apps"] = [pod_app(access_policy_sha256="a" * 64, services=["app"])]
+    agents.apps_file.write_text(yaml.safe_dump(apps))
+    bound = [*CAPABILITIES, "shim-openshell-access-v1", "shim-openshell-services-v1", shim.POD_NATIVE_DISKS_CAPABILITY]
+    monkeypatch.setattr(shim, "capabilities", lambda _: bound)
+    monkeypatch.setattr(FakeReplica, "probe", lambda self: self.health(ready=False, allocation_reserved=True))
+    # A node that can't move its disk leaves it running as it was.
+    assert "lacks shim-openshell-disk-adoption-v1" in set_pod(agents, "s2")[1]
+    assert agents.runtimes.read("agents@m1") == unbound and agents.supervisor.names() == {"agents@m1"}
+    bound.append(shim.POD_DISK_ADOPTION_CAPABILITY)
+    invoke = shim.invoke
+    monkeypatch.setattr(shim, "invoke", lambda *a, **kw: agents.invoked.append(a[3]) or {"adopted": ["home"]}
+                        if a[3]["operation"] == "adopt_disks" else invoke(*a, **kw))
+    assert set_pod(agents, "s3") == ({"pod": "m1", "state": "starting", "generation": 2}, None)
+    # The unbound generation is deleted, then its disk goes to the next one, as the pod's user.
+    assert [c["operation"] for c in agents.invoked] == ["delete", "adopt_disks", "delete"]
+    adopt = agents.invoked[1]
+    assert (adopt["disks"], adopt["user"]) == (["home"], "1000:1000")
+    assert adopt["execution"] == replace(unbound.execution, generation=2)
+    assert agents.runtimes.read("agents@m1").request is None, "the scheduler makes its launch"
+    # Later starts are bound already: nothing moves again.
+    agents.invoked.clear()
+    assert set_pod(agents, "s4", env={"A": "1"})[1] is None
+    assert "adopt_disks" not in [c["operation"] for c in agents.invoked]
+
+
 def test_a_pod_command_carried_out_before_a_restart_is_not_repeated(agents):
     params = pod_params(agents, env_once={"TOKEN": "t"})
     first = agents.set_pod(params, "s1")

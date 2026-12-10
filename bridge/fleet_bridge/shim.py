@@ -46,6 +46,8 @@ LOG_LIMIT = {"bytes": 16 * 2**20, "files": 3}
 ISOLATION_CAPABILITY = "shim-isolation-v1"
 # A node that runs policy-bound pods too: its shim mounts their disks for the native driver.
 POD_NATIVE_DISKS_CAPABILITY = "shim-openshell-disks-v1"
+# A node whose shim hands a pod's disk from its unbound launch over to its policy-bound one.
+POD_DISK_ADOPTION_CAPABILITY = "shim-openshell-disk-adoption-v1"
 # A node that runs pods: an isolating shim with image-file disks, and a disk budget.
 PODS_CAPABILITY = "shim-pods-v1"
 # The node reports how long a pod has answered its health check idle (`idle_since`).
@@ -224,6 +226,8 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
                 # A policy-bound pod's disk, which the shim's helper mounts and the native driver binds.
                 if "openshell-disks-v1" in features and config.disk_budget_gb > 0:
                     native.append(POD_NATIVE_DISKS_CAPABILITY)
+                    if "openshell-disk-adoption-v1" in features:
+                        native.append(POD_DISK_ADOPTION_CAPABILITY)
                 if config.shim_network and upstream and "openshell-service-health-v1" in features:
                     native.append("shim-openshell-services-v1")
                     if "openshell-tcp-services-v1" in features:
@@ -775,6 +779,21 @@ def pull_image(name: str, image: str, timeout: float = PULL_TIMEOUT_S, *, config
     if result.returncode != 0:
         detail = (result.stderr.strip() or result.stdout.strip())[-500:]
         raise RuntimeError(f"{name}: could not pull image {image}: {detail or f'docker pull exited with {result.returncode}'}")
+
+
+def adopt_disks(record: Allocation, *, user: str | None) -> list[str]:
+    """Hands the disk of pod allocation `record`, an unbound launch the node has cleaned up,
+    over to the allocation's next generation, its first policy-bound launch, as `user`: the
+    shim keys the native driver's disks apart from Docker's. The disk keeps its data and its
+    owner, so `user` must be the one it was made for. Adopting again moves nothing."""
+    execution = replace(record.execution, generation=record.execution.generation + 1)
+    result = invoke(record.binary, record.state_dir, socket.gethostname(),
+                    {"operation": "adopt_disks", "execution": execution, "disks": ["home"], "user": user or ""},
+                    daemon=record.daemon)
+    adopted = result.get("adopted")
+    if not isinstance(adopted, list):
+        raise RuntimeError("shim did not confirm the disk handover")
+    return adopted
 
 
 def pull_public(name: str, image: str, timeout: float = PULL_TIMEOUT_S) -> None:
