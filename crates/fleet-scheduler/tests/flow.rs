@@ -2112,3 +2112,22 @@ async fn any_program_endpoint_proves_two_programs_on_one_prover() {
     }
     assert_eq!(proved.lock().len(), 2, "both programs ran on the one shared prover");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_id_is_not_resubmitted_to_another_app() {
+    // Review finding: one program can now be in two apps; a client resending a proof id to
+    // the other app would poll a job that is not there.
+    let h = start().await;
+    create_namespace(&h, "alice", None);
+    let any = fleet_proto::ANY_ELF_ID;
+    let (shared, own) = (app_in("alice", any), app_in("alice", &artifacts::hash(b"program-a")));
+    assert_eq!(register_shared(&h, "alice"), "201");
+    let (key, _, token) = tag_token(&h, "alice", None, 95, any);
+    tag_token(&h, "alice", None, 96, &artifacts::hash(b"program-a"));
+    add_shared_node(&h, "shared-prover", "alice").await;
+    let req = request_with(&h, "moved-1", b"program-a", stdin(), &key);
+    assert_eq!(submit(&h, &token, &own, &req).await.0, S::Computing as i32);
+    let (status, message) = submit(&h, &token, &shared, &req).await;
+    assert_eq!(status, S::InvalidParameter as i32, "{message}");
+    assert_eq!(submit(&h, &token, &own, &req).await.0, S::Computing as i32, "a retry to the same app is still accepted");
+}

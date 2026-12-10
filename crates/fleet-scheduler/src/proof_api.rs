@@ -133,6 +133,11 @@ async fn submit(fleet: &Scheduler, req: SubmitProofRequest, caller: &Token, app:
         if job.namespace != namespace || job.tag != tag.as_deref().unwrap_or("") {
             return refuse(StageStatus::InvalidParameter, "permission denied");
         }
+        // A program may be in two apps (its own and the shared one): the job is the app's it
+        // was submitted to, where its client polls.
+        if job.app != app {
+            return refuse(StageStatus::InvalidParameter, &format!("proof_id already exists in app {}", job.app));
+        }
         return Ok(());
     }
     // The app the job is for, once known (or the registered one it was submitted to): a

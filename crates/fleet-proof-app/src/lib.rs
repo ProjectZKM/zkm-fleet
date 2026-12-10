@@ -92,7 +92,11 @@ pub fn check_args(args: &ProofAppArgs) -> anyhow::Result<Vec<String>> {
 impl ProofAppServer {
     /// Whether the endpoint proves program `elf_id`.
     fn accepts(&self, elf_id: &str) -> bool {
-        elf_id != fleet_proto::ANY_ELF_ID && (self.any_program() || self.elf_ids.contains(elf_id))
+        // Only a SHA-256 names a program: the id is also a file name under `elf/`.
+        let program = elf_id.len() == 64
+            && elf_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && elf_id != fleet_proto::ANY_ELF_ID;
+        program && (self.any_program() || self.elf_ids.contains(elf_id))
     }
 
     /// Whether the endpoint proves every program through the shared prover app.
@@ -771,5 +775,28 @@ mod tests {
         // `serve` refuses `--elf-id 000…0`: the mode is chosen with the flag.
         let zero = ProofAppArgs::try_parse_from(base.iter().chain(&["--elf-id", fleet_proto::ANY_ELF_ID])).unwrap();
         assert!(check_args(&zero).is_err());
+    }
+
+    #[test]
+    fn any_program_endpoint_takes_only_program_ids() {
+        // Review finding: an id is a file name under elf/, so only a SHA-256 may name one.
+        let storage = tempfile::tempdir().unwrap();
+        let app = any_app(storage.path());
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(outside.path(), b"not this endpoint's").unwrap();
+        for id in [
+            outside.path().to_str().unwrap().to_string(),
+            "../../etc/hostname".to_string(),
+            "not-a-hash".to_string(),
+        ] {
+            let request = stage::GenerateProofRequest {
+                proof_id: "job".into(),
+                elf_id: Some(id.clone()),
+                ..Default::default()
+            };
+            let error = app.select_elf(&request).unwrap_err().to_string();
+            assert!(error.contains("does not belong"), "{id}: {error}");
+            assert!(!app.accepts(&id), "{id}");
+        }
     }
 }
