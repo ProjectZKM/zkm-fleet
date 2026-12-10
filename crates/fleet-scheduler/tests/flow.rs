@@ -709,6 +709,29 @@ async fn add_node_app_session(h: &Harness, name: &str, gpus: u32, fail_first: bo
     failure_code: tonic::Code, namespace: &str, elf: &[u8],
 )
     -> (Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>, String) {
+    add_node_app_session_id(h, name, gpus, fail_first, delay_ms, failure_code, namespace, &artifacts::hash(elf)).await
+}
+
+/// A prover of the namespace's shared app (elf_id ANY_ELF_ID).
+async fn add_shared_node(h: &Harness, name: &str, namespace: &str) -> Arc<Mutex<Vec<String>>> {
+    add_node_app_session_id(h, name, 1, false, 150, tonic::Code::Internal, namespace, fleet_proto::ANY_ELF_ID).await.1
+}
+
+/// Registers the namespace's shared app as it is deployed: anchor none, so placement
+/// prefers a replica with the program's keys. The HTTP status.
+fn register_shared(h: &Harness, namespace: &str) -> String {
+    let body = serde_json::json!({"name": app_in(namespace, fleet_proto::ANY_ELF_ID), "spec": {"image": "ziren-gpu:test"},
+        "proof": {"elf_id": fleet_proto::ANY_ELF_ID, "anchor": "none"}});
+    admin_curl(h, &["-o", "/dev/null", "-w", "%{http_code}", "-X", "POST", "-H", "content-type: application/json",
+        "-d", &body.to_string(), &format!("{}/apps?namespace={namespace}", h.http)])
+}
+
+/// A fake prover of the namespace's app of program `elf_id`, as `add_node_app_session`.
+#[allow(clippy::too_many_arguments)]
+async fn add_node_app_session_id(h: &Harness, name: &str, gpus: u32, fail_first: bool, delay_ms: u64,
+    failure_code: tonic::Code, namespace: &str, elf_id: &str,
+)
+    -> (Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>, String) {
     let calls = Arc::new(AtomicUsize::new(0));
     let jobs = Arc::new(Mutex::new(vec![]));
     let svc = FakeNode {
@@ -731,7 +754,7 @@ async fn add_node_app_session(h: &Harness, name: &str, gpus: u32, fail_first: bo
     };
     let mut ctl = ControlServiceClient::with_interceptor(channel.clone(), auth);
     let body = admin_curl(h, &[&format!("{}/namespaces/{namespace}", h.http)]);
-    let elf_id = artifacts::hash(elf);
+    let elf_id = elf_id.to_string();
     let app = app_in(namespace, &elf_id);
     let namespace = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].as_str().unwrap().to_string();
     let id = ctl
@@ -1992,4 +2015,60 @@ async fn an_agent_that_ends_its_session_hands_its_worker_to_the_next_at_once() {
     agent.heartbeat(heartbeat("new")).await.unwrap();
     assert_eq!(agent.heartbeat(heartbeat("old")).await.unwrap_err().code(), tonic::Code::FailedPrecondition,
         "the ended session doesn't come back while the new one is active");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_prover_app_proves_any_program() {
+    let h = start().await;
+    create_namespace(&h, "alice", None);
+    let any = fleet_proto::ANY_ELF_ID;
+    let shared = app_in("alice", any);
+    assert_eq!(register_shared(&h, "alice"), "201");
+    let (key, _, token) = tag_token(&h, "alice", None, 91, any);
+    let proved = add_shared_node(&h, "shared-prover", "alice").await;
+    for (id, elf) in [("a-1", b"program-a".as_slice()), ("b-1", b"program-b".as_slice())] {
+        let req = request_with(&h, id, elf, stdin(), &key);
+        assert_eq!(submit(&h, &token, &shared, &req).await.0, S::Computing as i32);
+        let job = wait_done(&h, &token, &shared, id).await;
+        assert_eq!(job["state"], "succeeded", "{job}");
+        assert_eq!(job["elf_id"], artifacts::hash(elf));
+        assert_eq!(job["app"], shared.as_str());
+        assert!(proved.lock().contains(&job["id"].as_str().unwrap().to_string()));
+    }
+    // A proof id is one program.
+    let reused = request_with(&h, "a-1", b"program-b", stdin(), &key);
+    assert_eq!(submit(&h, &token, &shared, &reused).await.0, S::InvalidParameter as i32);
+    // The reserved id is no program. The ELF reference claims it too, so the hash check
+    // passes and only the refusal of the reserved id stops it.
+    let mut zero = request_with(&h, "zero-1", b"program-a", stdin(), &key);
+    zero.elf_id = any.into();
+    zero.inputs.elf.as_mut().unwrap().sha256 = any.into();
+    let (status, message) = submit(&h, &token, &shared, &zero).await;
+    assert_eq!(status, S::InvalidParameter as i32);
+    assert!(message.contains("the id of no program"), "{message}");
+    // One shared app per namespace.
+    let body = serde_json::json!({"name": "alice-second", "spec": {"image": "ziren-gpu:test"}, "proof": {"elf_id": any}});
+    assert_eq!(admin_curl(&h, &["-o", "/dev/null", "-w", "%{http_code}", "-X", "POST", "-H", "content-type: application/json",
+        "-d", &body.to_string(), &format!("{}/apps?namespace=alice", h.http)]), "409");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_runs_on_the_app_it_was_submitted_to() {
+    let h = start().await;
+    create_namespace(&h, "alice", None);
+    let any = fleet_proto::ANY_ELF_ID;
+    let (shared, own) = (app_in("alice", any), app_in("alice", &artifacts::hash(b"program-a")));
+    assert_eq!(register_shared(&h, "alice"), "201");
+    let (key, _, token) = tag_token(&h, "alice", None, 92, any);
+    tag_token(&h, "alice", None, 93, &artifacts::hash(b"program-a")); // registers the program's own app
+    let on_shared = add_shared_node(&h, "shared-prover", "alice").await;
+    let (_, on_own) = add_node_for_app(&h, "own-prover", 1, false, "alice", b"program-a").await;
+    for (id, app, ran, idle) in [("s-1", &shared, &on_shared, &on_own), ("o-1", &own, &on_own, &on_shared)] {
+        let req = request_with(&h, id, b"program-a", stdin(), &key);
+        assert_eq!(submit(&h, &token, app, &req).await.0, S::Computing as i32);
+        let job = wait_done(&h, &token, app, id).await;
+        let job_id = job["id"].as_str().unwrap().to_string();
+        assert!(ran.lock().contains(&job_id), "{id} ran on its app's prover");
+        assert!(!idle.lock().contains(&job_id), "{id} did not run on the other app's prover");
+    }
 }

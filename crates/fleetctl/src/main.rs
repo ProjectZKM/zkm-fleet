@@ -1451,11 +1451,17 @@ fn delete_app(name: &str, yes: bool, conn: &ConnectionOptions, out: &OutputWrite
     let nodes = "its configuration and replicas on its nodes, their logs and its workers' directories";
     if !yes {
         if proof {
+            let elf_id = app["proof"]["elf_id"].as_str().unwrap_or("");
+            // A shared prover app's elf_id (fleet_proto::ANY_ELF_ID) names no program.
+            let elf = if elf_id == "0".repeat(64) {
+                "its jobs' ELFs unless another app uses them".to_string()
+            } else {
+                format!("its ELF {elf_id} unless another app uses it")
+            };
             bail!(
                 "would delete app {name}: {total} job record(s) with their inputs and proofs, {nodes}, its anchor, \
-                 and its ELF {} unless another app uses it. Its volumes, env files, storage roots and image stay \
-                 ({active} job(s) queued or running: refused while any is). Pass --yes to delete",
-                app["proof"]["elf_id"].as_str().unwrap_or("")
+                 and {elf}. Its volumes, env files, storage roots and image stay \
+                 ({active} job(s) queued or running: refused while any is). Pass --yes to delete"
             );
         }
         bail!(

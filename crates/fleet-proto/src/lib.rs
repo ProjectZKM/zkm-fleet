@@ -12,6 +12,11 @@ pub mod workload;
 
 pub use fleet::model;
 
+/// The `elf_id` that labels a shared prover app and its provers. The scheduler uses it to
+/// find them: the app accepts any program, and its provers take any of its jobs. Never a
+/// program's id: jobs carry the ELF's real SHA-256.
+pub const ANY_ELF_ID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
 /// Preserve Fleet's TLS backend when another library also enables AWS-LC.
 /// Tonic 0.12 uses Rustls's global builder, which cannot choose automatically
 /// with both providers enabled. An embedder's explicit choice takes precedence.

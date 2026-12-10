@@ -209,6 +209,19 @@ the others and their jobs intact. In the API:
 `POST /apps?namespace=alice` with
 `{"name":"eth","spec":{"image":"IMAGE","gpus":1},"proof":{"elf_id":"FULL_ELF_SHA256"}}`.
 
+**Shared prover app.** An app whose `elf_id` is 64 zeros proves any program submitted to
+it. The value only labels the app and its provers; it is never a program's ID, and a job
+naming it is refused. A namespace has at most one.
+
+- A job runs on the app it is submitted to. A program with its own app can also be sent
+  to the shared one, and each app's jobs stay on its own provers.
+- Register it with `--anchor none`: any free replica can take a job, and one that already
+  has the program's keys goes first, which skips the key setup.
+- Each replica keeps the keys of its last `FLEET_PK_CACHE` programs (default 8). Set it,
+  and `memory_gb`, for the number of programs you expect.
+- Any token of the namespace with `submit` can prove any ELF on it, so give such tokens
+  only to trusted callers.
+
 **Placement.** An app is created disabled and on no node. Its first `app enable`
 places it; users never choose the node. Candidates are live, ready, undrained nodes
 whose total capacity holds the GPUs and CPUs of all its replicas. The scheduler
@@ -321,7 +334,8 @@ them. A node with an older bridge removes only the configuration.
 
 **Node entries.** Every `apps.yaml` entry has an `app`. A `ziren-gpu` entry binds its
 server to the one app it serves with `namespace`, `app: NAME` and
-`elf_id: FULL_ELF_SHA256`; a `ziren-cpu` entry does the same, with `elf_id` optional.
+`elf_id: FULL_ELF_SHA256` (64 zeros for a shared prover app); a `ziren-cpu` entry does
+the same, with `elf_id` optional.
 Don't bind one Ziren server to several apps. An entry the scheduler creates takes the
 app's name. Any other entry (`kind: app`) is its own app, takes no `elf_id`, and its
 `app` defaults to the entry name. Provers and workers get `FLEET_APP`,
@@ -1292,7 +1306,8 @@ takes it from its GPU response, leaving out preparation, queueing and reporting.
 
 A proof job comes from a namespace token (`Authorization: Bearer`) with `submit`, and
 is signed by that token's key: the signature must recover to the token's address. The
-scheduler finds the job's app by namespace and ELF ID. `GetStatus` needs a token of
+job's app is the one it is submitted to: the program's app, or the namespace's shared
+prover app. `GetStatus` needs a token of
 that namespace with `read` or `submit` before it waits or shows anything; the SDK can
 still poll a refusal of its own signer.
 

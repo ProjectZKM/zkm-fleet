@@ -349,7 +349,7 @@ impl FleetMcp {
 
     #[tool(
         name = "fleet_app_create",
-        description = "Create an app (a long-running container, such as a model server, or with elf_id a prover of that program) in the authenticated namespace; the scheduler validates its settings. It starts disabled; enabling it places it on a node and admits it against the namespace's quota. A namespace token with manage permission may create one; user, volumes and proof_storage_root require administrator credentials.",
+        description = "Create an app (a long-running container, such as a model server, or with elf_id a prover of that program; elf_id 64 zeros makes a shared prover of any program) in the authenticated namespace; the scheduler validates its settings. It starts disabled; enabling it places it on a node and admits it against the namespace's quota. A namespace token with manage permission may create one; user, volumes and proof_storage_root require administrator credentials.",
         annotations(read_only_hint = false, destructive_hint = false)
     )]
     async fn app_create(
