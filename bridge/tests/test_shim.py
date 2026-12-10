@@ -959,6 +959,12 @@ def test_a_node_offers_policy_bound_access_only_with_openshell_configured(tmp_pa
              "features": ["openshell-provisioning-v1", "openshell-access-v1"]}
     monkeypatch.setattr(shim, "daemon_call", lambda *a, **k: value)
     assert "shim-openshell-access-v1" in shim.capabilities(native)
+    # A pod's disk moves to its policy-bound launch where the shim mounts disks for that launch.
+    value["features"] += ["openshell-allocation-v1", "openshell-disks-v1", "openshell-disk-adoption-v1"]
+    assert shim.POD_DISK_ADOPTION_CAPABILITY not in shim.capabilities(native), "no disk budget"
+    data["disk_budget_gb"] = 10
+    offered = shim.capabilities(reconcile.load_apps(data).cluster)
+    assert {shim.POD_NATIVE_DISKS_CAPABILITY, shim.POD_DISK_ADOPTION_CAPABILITY} <= set(offered)
     # The same shim on a node without OpenShell: nothing would deliver the launch.
     plain = config(tmp_path)
     plain["shim_daemon"] = True

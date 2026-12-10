@@ -303,6 +303,7 @@ const POD_COLS: &[out::TableColumn] = &[
     col("STATE", "state"),
     col("GENERATION", "generation"),
     col("LATEST", "latest"),
+    col("BOUND", "bound"),
     col("ERROR", "error"),
 ];
 

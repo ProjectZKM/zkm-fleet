@@ -6,7 +6,7 @@
 use super::*;
 use fleet_proto::model::v1::PodReport;
 use fleet_proto::workload::{disk_image_bytes, pod_effective, pod_extensions_allowed, pod_launchable, pod_template, revision,
-    valid_pod_key, validate_pod_launch, Resources, Shape, POD_LAUNCH};
+    valid_pod_key, validate_pod_launch, Resources, Shape, POD_DISK_ADOPTION_CAPABILITY, POD_LAUNCH};
 use serde::Deserialize;
 
 /// The most environment variables and labels a pod has.
@@ -272,6 +272,70 @@ impl WorkloadController {
             gone(fs::remove_file(self.dir.join("revisions").join(format!("{name}.json"))))?;
         }
         Ok(())
+    }
+
+    /// The template app `app`'s pods run once `policy` is its policy: its own, admitting the
+    /// policy's native rules on a driver other than OpenShell's. A pod moves to it at its next
+    /// start with `revision: latest`. Refused unless each pod runs as the policy's user, who
+    /// owns its disk, and each node holding them launches it policy-bound and, for a pod whose
+    /// disk an unbound launch made, hands that disk over to the bound one.
+    pub(super) fn bound_template(&self, app: &WorkloadTemplate, policy: &fleet_proto::model::v1::AppPolicy) -> anyhow::Result<Value> {
+        let mut target = app.spec.0.clone();
+        if target["runtime"]["driver"] != "openshell" {
+            target["access_policy_sha256"] = json!(crate::openshell::native_rules_hash(policy)
+                .map_err(|_| fail(400, "invalid policy: native_policy_base64 is not a SandboxPolicy"))?);
+        }
+        let template = pod_template(&target);
+        let i = self.inner.lock();
+        let pods: Vec<&Pod> = i.pods.values()
+            .filter(|m| m.app == app.name && m.namespace == app.namespace && m.desired != "deleted").collect();
+        let mut problems = Vec::new();
+        for m in &pods {
+            let user = &pod_effective(&template, &m.launch)["user"];
+            if !crate::openshell::runs_as(&policy.native_policy_base64, user) {
+                problems.push(format!("pod {} runs as {user}, which its policy's run_as_user and run_as_group must be: its disk is theirs", m.key));
+            }
+        }
+        let nodes: std::collections::BTreeSet<&str> = pods.iter().map(|m| m.node.as_str()).collect();
+        for node in nodes {
+            let Some(w) = i.workers.get(node).filter(|w| !w.ended) else {
+                problems.push(format!("{node}, which holds its pods, is not connected"));
+                continue;
+            };
+            let mut missing = w.report.missing_runtime(Entry(&target));
+            let moves = pods.iter().any(|m| m.node == node && m.disk_owner.is_some() && !i.revisions.get(&m.revision)
+                .is_some_and(|r| Entry(&pod_effective(&r.template, &m.launch)).native_access()));
+            if moves && !w.report.runtime_capabilities.iter().any(|c| c == POD_DISK_ADOPTION_CAPABILITY) {
+                missing.push(POD_DISK_ADOPTION_CAPABILITY.into());
+            }
+            if !missing.is_empty() {
+                problems.push(format!("{node}, which holds its pods, lacks {}", missing.join(" and ")));
+            }
+        }
+        if !problems.is_empty() {
+            return Err(fail(409, format!("the app's pods can't run under this policy: {}", problems.join("; "))));
+        }
+        Ok(target)
+    }
+
+    /// Makes `spec` app `app`'s template, the revision its pods move to at their next start.
+    pub(super) fn set_pod_template(&self, mut app: WorkloadTemplate, spec: Value) -> anyhow::Result<()> {
+        if app.spec.0 != spec {
+            app.spec = spec.into();
+            self.save("apps", &app.name, &app)?;
+            self.inner.lock().apps.insert(app.name.clone(), app);
+        }
+        Ok(())
+    }
+
+    /// The keys of app `app`'s pods on a policy-bound revision: their disks may be the
+    /// native driver's by now.
+    pub(super) fn pods_bound(&self, app: &WorkloadTemplate) -> Vec<String> {
+        let i = self.inner.lock();
+        i.pods.values()
+            .filter(|m| m.app == app.name && m.namespace == app.namespace && m.desired != "deleted")
+            .filter(|m| i.revisions.get(&m.revision).is_some_and(|r| Entry(&pod_effective(&r.template, &m.launch)).native_access()))
+            .map(|m| m.key.clone()).collect()
     }
 
     /// The template of revision `name`, if it is kept.
@@ -690,7 +754,10 @@ impl WorkloadController {
     /// policy-bound pod's once its launch's policy route is ready too.
     fn pod_value(&self, m: &Pod, latest: &str, i: &WorkloadState) -> Value {
         let native = i.revisions.get(&m.revision).is_some_and(|r| Entry(&pod_effective(&r.template, &m.launch)).native_access());
-        m.value(latest, m.instance(i, |r| !native || self.native_route_ready(i, r)))
+        let mut value = m.value(latest, m.instance(i, |r| !native || self.native_route_ready(i, r)));
+        // Whether its revision is policy-bound: a pod moves to its app's policy at its next start.
+        value["bound"] = json!(native);
+        value
     }
 
     /// `/apps/{app}/pods[/{key}[/start|/stop|/wake]]` of app `app`, an app with pods.

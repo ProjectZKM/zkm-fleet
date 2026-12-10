@@ -2629,6 +2629,16 @@ impl WorkloadController {
                 let policy: fleet_proto::model::v1::AppPolicy =
                     serde_json::from_slice(&to_bytes(request.into_body(), 4 << 20).await?)
                         .map_err(|e| fail(400, format!("invalid policy: {e}")))?;
+                // An app with pods runs it from its next revision, which each pod moves to at its next start.
+                if self.pod_app(namespace, app).is_some() {
+                    let _ops = self.ops.lock().await;
+                    let pods = self.pod_app(namespace, app).ok_or_else(|| fail(404, "unknown app"))?;
+                    let target = self.bound_template(&pods, &policy)?;
+                    crate::openshell::set_app_policy(self, namespace, app, &target, policy, true).await.map_err(rejected)?;
+                    self.set_pod_template(pods, target)?;
+                    let result = crate::openshell::app_policy(self, namespace, app).map_err(rejected)?;
+                    return Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(result)).into_response());
+                }
                 // The settings each node runs the app with, or its template before it is placed.
                 let specs: Vec<Value> = match self.unplaced(namespace, app) {
                     Some(template) => vec![template.spec.0],
@@ -2643,7 +2653,25 @@ impl WorkloadController {
                 crate::openshell::app_policy(self, namespace, app).map_err(rejected)?
             }
             Method::DELETE => {
+                let _ops = self.ops.lock().await;
+                // A pod that ran under it has its disk in the native driver's keeping, which no
+                // unbound launch takes back.
+                let pods = self.pod_app(namespace, app);
+                if let Some(pods) = &pods {
+                    let bound = self.pods_bound(pods);
+                    if !bound.is_empty() {
+                        return Err(fail(409, format!("pods {} run under the policy: delete them first", bound.join(", "))));
+                    }
+                }
                 crate::openshell::unset_app_policy(self, namespace, app).await.map_err(rejected)?;
+                // Its next revision is unbound again.
+                if let Some(pods) = pods.filter(|p| p.spec.0["runtime"]["driver"] != "openshell") {
+                    let mut spec = pods.spec.0.clone();
+                    if let Some(fields) = spec.as_object_mut() {
+                        fields.remove("access_policy_sha256");
+                    }
+                    self.set_pod_template(pods, spec)?;
+                }
                 json!({})
             }
             _ => return Err(fail(405, "GET, PUT or DELETE required")),

@@ -311,6 +311,8 @@ pub const ISOLATION_CAPABILITY: &str = "shim-isolation-v1";
 /// A node whose shim gives a policy-bound pod (an access policy or extensions) its disk
 /// through the native OpenShell driver.
 pub const POD_NATIVE_DISKS_CAPABILITY: &str = "shim-openshell-disks-v1";
+/// A node whose shim hands a pod's disk from its unbound launch over to its policy-bound one.
+pub const POD_DISK_ADOPTION_CAPABILITY: &str = "shim-openshell-disk-adoption-v1";
 
 /// A pod's key, which its client picks: lowercase letters, digits and `-`, at most 63.
 /// It is its execution's allocation id.

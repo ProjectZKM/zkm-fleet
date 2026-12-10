@@ -55,8 +55,8 @@ pub(crate) use control::{stdin_frames, ExecOutput};
 #[cfg(test)]
 pub(crate) use owner::budget;
 pub(crate) use owner::{
-    app_approvals, app_policy, decide_approval, launch_loop, native_rules_hash, remove_app_policy, set_app_policy,
-    unset_app_policy, Reservation,
+    app_approvals, app_policy, decide_approval, launch_loop, native_rules_hash, remove_app_policy, runs_as,
+    set_app_policy, unset_app_policy, Reservation,
 };
 pub(crate) use prover::{OpenShellProver, PolicyChange, Unproven};
 pub(crate) use readiness::{services_ready, Observer};

@@ -612,11 +612,20 @@ class NodeExecutor:
         image = spec.disk_bytes or 0
         if disk is not None and disk.disk_bytes > image:
             raise ValueError(f"a pod's disk does not shrink: it holds {disk.disk_bytes / 2**30:g} GiB of image")
+        # Its first policy-bound start: its disk is still its unbound launch's, whose
+        # allocation the shim keys apart from the native driver's.
+        last = self.runtimes.read(pod.name)
+        moves = spec.app.native_access and disk is not None and last is not None and last.request is not None
+        if moves and shim.POD_DISK_ADOPTION_CAPABILITY not in capabilities:
+            raise ValueError(f"{pod.name}: its disk can't move to its policy-bound launch: "
+                             f"the node lacks {shim.POD_DISK_ADOPTION_CAPABILITY}")
         # Its image as anyone may pull it, before anything changes: a pod runs only public
         # images, never one the node holds or pulls with its own registry login.
         shim.pull_public(pod.name, spec.app.image)
         # The disk first: a pod keeps it while stopped. Its run's share is claimed anew.
         self._stop_pod(pod)
+        if moves:
+            shim.adopt_disks(self.runtimes.read(pod.name) or last, user=spec.app.user)
         self.ledger.claim(pod.disk_holder, Need(disk_bytes=image), replace=True)
         pod.revision, pod.env, pod.shape, pod.desired = revision, env, shape, "running"
         pod.env_once_keys = sorted(env_once)

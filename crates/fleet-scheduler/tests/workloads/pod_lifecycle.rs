@@ -5,7 +5,7 @@ use super::*;
 const GIB: u64 = 1 << 30;
 
 /// A node that runs pods: 4 CPUs, 16 GiB of memory and a 20 GiB disk budget.
-fn pods_node(ns: &str) -> NodeReport {
+pub(super) fn pods_node(ns: &str) -> NodeReport {
     let mut report = inventory(ns);
     report.machine = "agents-machine".into();
     (report.total_gpus, report.free_gpus, report.total_cpus, report.free_cpus) = (0.0, 0.0, 4.0, 4.0);
@@ -17,7 +17,7 @@ fn pods_node(ns: &str) -> NodeReport {
     report
 }
 
-fn agents_spec() -> Value {
+pub(super) fn agents_spec() -> Value {
     json!({"kind":"app","image":"agent:1","port_base":0,"container_port":8080,"user":"1000:1000","pods":{"max":3,
         "disk_target":"/home/agent","shapes":{
             "small":{"cpus":0.5,"cpu_limit":1,"memory_limit_gb":1,"memory_gb":0.5,"disk_gb":1},
