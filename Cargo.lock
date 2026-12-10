@@ -2756,7 +2756,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5339,7 +5339,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7230,7 +7230,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -7277,7 +7277,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -7445,7 +7445,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.3",
  "rustls 0.23.45",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -7483,9 +7483,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8215,7 +8215,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9719,10 +9719,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9732,7 +9732,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10414,7 +10414,7 @@ dependencies = [
 [[package]]
 name = "trusted-attestation-types"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#37f13511e632c8f05be708733998729be374e528"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#c48c6ae4f38ea5b09a7614e3a91f98754e847d1b"
 dependencies = [
  "anyhow",
  "hex",
@@ -10446,7 +10446,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=13ce884dc1ce63e007dc83a9adea590f98b4c7ac#13ce884dc1ce63e007dc83a9adea590f98b4c7ac"
+source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
 dependencies = [
  "async-trait",
  "hex",
@@ -10461,7 +10461,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-enforce"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=13ce884dc1ce63e007dc83a9adea590f98b4c7ac#13ce884dc1ce63e007dc83a9adea590f98b4c7ac"
+source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -10480,7 +10480,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-execution"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=13ce884dc1ce63e007dc83a9adea590f98b4c7ac#13ce884dc1ce63e007dc83a9adea590f98b4c7ac"
+source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
 dependencies = [
  "async-trait",
  "ed25519-dalek 2.2.0",
@@ -10561,7 +10561,7 @@ dependencies = [
 [[package]]
 name = "trusted-shim"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#37f13511e632c8f05be708733998729be374e528"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#c48c6ae4f38ea5b09a7614e3a91f98754e847d1b"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -10598,6 +10598,8 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tower 0.5.3",
+ "tracing",
+ "tracing-subscriber",
  "trusted-attestation-types",
  "trusted-contracts",
  "trusted-data-router",
