@@ -1259,6 +1259,11 @@ spec or its `apps.yaml` entry, and point the SDK's `ENDPOINT` at the stage port,
 - **Programs.** Repeat `--elf-id` and `--elf-file` for more programs in the
   namespace. Each is its own Fleet app: the endpoint finds its name through
   `GET /apps` with the caller's token and submits to `/apps/NAME/jobs`.
+- **Any program.** `--any-program`, instead of `--elf-id`, proves any program of the
+  namespace through its shared prover app (`elf_id` 64 zeros). A request must carry the
+  ELF, or name one the endpoint already stored; the endpoint hashes it for the job's
+  `elf_id`. Run the endpoint and the shared app on the same machine, both in that node's
+  `apps.yaml`, so its provers read the endpoint's storage.
 - **One per app.** Give each SDK-driven app its own storage root, scoped token and
   pair of loopback ports. GOAT uses `51012` and `51013`.
 - **Results.** A successful status call reads the proof and public values from the
