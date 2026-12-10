@@ -42,8 +42,11 @@ pub struct ProofAppArgs {
     #[arg(long)]
     pub namespace: String,
     /// The programs this endpoint proves (repeat); each is an app of the namespace.
-    #[arg(long, required = true)]
+    #[arg(long, required_unless_present = "any_program")]
     pub elf_id: Vec<String>,
+    /// Prove every program of the namespace through its shared prover app (elf_id 64 zeros).
+    #[arg(long, conflicts_with = "elf_id")]
+    pub any_program: bool,
     #[arg(long)]
     pub elf_file: Vec<PathBuf>,
     /// Namespace user token for older SDKs on this loopback-only endpoint.
@@ -72,7 +75,31 @@ pub struct ProofAppServer {
     apps: Mutex<HashMap<String, String>>,
 }
 
+/// The endpoint's programs, from its command line. With `--any-program` it is just
+/// `ANY_ELF_ID`: a mode label, never a program a request may name (see `accepts`).
+pub fn check_args(args: &ProofAppArgs) -> anyhow::Result<Vec<String>> {
+    if args.any_program {
+        return Ok(vec![fleet_proto::ANY_ELF_ID.into()]);
+    }
+    anyhow::ensure!(
+        !args.elf_id.iter().any(|id| id == fleet_proto::ANY_ELF_ID),
+        "{} is the id of no program: use --any-program",
+        fleet_proto::ANY_ELF_ID
+    );
+    Ok(args.elf_id.clone())
+}
+
 impl ProofAppServer {
+    /// Whether the endpoint proves program `elf_id`.
+    fn accepts(&self, elf_id: &str) -> bool {
+        elf_id != fleet_proto::ANY_ELF_ID && (self.any_program() || self.elf_ids.contains(elf_id))
+    }
+
+    /// Whether the endpoint proves every program through the shared prover app.
+    fn any_program(&self) -> bool {
+        self.elf_ids.contains(fleet_proto::ANY_ELF_ID)
+    }
+
     pub fn new(
         storage_root: PathBuf,
         namespace: String,
@@ -109,6 +136,10 @@ impl ProofAppServer {
                         .bytes()
                         .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
             "ELF ids must be SHA-256 hashes"
+        );
+        anyhow::ensure!(
+            elf_ids.len() == 1 || !elf_ids.iter().any(|id| id == fleet_proto::ANY_ELF_ID),
+            "the shared prover app's id is not mixed with programs"
         );
         std::fs::create_dir_all(storage_root.join("elf"))?;
         std::fs::create_dir_all(storage_root.join("inputs"))?;
@@ -199,8 +230,10 @@ impl ProofAppServer {
         }
     }
 
-    /// The namespace's app of program `elf_id`, among the apps the token may use.
+    /// The namespace's app of program `elf_id`, among the apps the token may use: in
+    /// any-program mode, the shared prover app.
     async fn app_for(&self, bearer: &str, elf_id: &str) -> Result<String, Status> {
+        let elf_id = if self.any_program() { fleet_proto::ANY_ELF_ID } else { elf_id };
         if let Some(app) = self.apps.lock().await.get(elf_id) {
             return Ok(app.clone());
         }
@@ -261,12 +294,13 @@ impl ProofAppServer {
         } else {
             supplied
                 .or_else(|| {
-                    (self.elf_ids.len() == 1).then(|| self.elf_ids.iter().next().unwrap().clone())
+                    (self.elf_ids.len() == 1 && !self.any_program())
+                        .then(|| self.elf_ids.iter().next().unwrap().clone())
                 })
                 .ok_or_else(|| anyhow::anyhow!("ELF id required for a multi-program endpoint"))?
         };
         anyhow::ensure!(
-            self.elf_ids.contains(&id),
+            self.accepts(&id),
             "ELF does not belong to this app endpoint"
         );
         Ok(id)
@@ -283,7 +317,7 @@ impl ProofAppServer {
             || job["namespace"].as_str() != Some(&self.namespace)
             || !job["elf_id"]
                 .as_str()
-                .is_some_and(|id| self.elf_ids.contains(id))
+                .is_some_and(|id| self.accepts(id))
         {
             return Err(Status::permission_denied(
                 "output belongs to another app or is not complete",
@@ -449,7 +483,7 @@ impl StageService for ProofAppStageService {
             .ok_or_else(|| Status::internal("job ELF missing"))?;
         // Fleet records admission failures without an ELF; SDKs still poll their IDs.
         let rejected = job["state"] == "failed" && elf_id.is_empty();
-        if job["app"].as_str() != Some(app.as_str()) || (!rejected && !self.elf_ids.contains(elf_id)) {
+        if job["app"].as_str() != Some(app.as_str()) || (!rejected && !self.accepts(elf_id)) {
             return Err(Status::permission_denied(
                 "job belongs to another app endpoint",
             ));
@@ -561,10 +595,11 @@ pub async fn serve(args: ProofAppArgs) -> anyhow::Result<()> {
         args.stage_addr.ip().is_loopback() && args.http_addr.ip().is_loopback(),
         "app endpoint must bind loopback; use an authenticated HTTPS gateway for external access"
     );
+    let elf_ids = check_args(&args)?;
     let mut app = ProofAppServer::new(
         args.storage_root,
         args.namespace,
-        args.elf_id,
+        elf_ids,
         args.scheduler,
         format!("http://{}", args.http_addr),
     )?;
@@ -580,7 +615,7 @@ pub async fn serve(args: ProofAppArgs) -> anyhow::Result<()> {
     for elf in args.elf_file {
         let bytes = std::fs::read(elf)?;
         anyhow::ensure!(
-            app.elf_ids.contains(&artifacts::hash(&bytes)),
+            app.accepts(&artifacts::hash(&bytes)),
             "ELF is not configured for this endpoint"
         );
         app.store("elf", &bytes)?;
@@ -651,5 +686,90 @@ mod tests {
                 ..Default::default()
             })
             .is_err());
+    }
+
+    fn any_app(storage: &std::path::Path) -> ProofAppServer {
+        ProofAppServer::new(
+            storage.into(),
+            "a".repeat(32),
+            vec![fleet_proto::ANY_ELF_ID.into()],
+            "http://127.0.0.1:9191".into(),
+            "http://127.0.0.1:51011".into(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn any_program_endpoint_takes_every_program_by_its_elf() {
+        let storage = tempfile::tempdir().unwrap();
+        let app = any_app(storage.path());
+        for elf in [b"first".as_slice(), b"second".as_slice()] {
+            let request = stage::GenerateProofRequest {
+                proof_id: "job".into(),
+                elf_data: elf.into(),
+                target_step: Some(stage::Step::InAgg as i32),
+                ..Default::default()
+            };
+            assert_eq!(app.prepare(&request).unwrap().elf_id, artifacts::hash(elf));
+            // Stored, so a later request may name it without the bytes.
+            let named = stage::GenerateProofRequest {
+                elf_id: Some(artifacts::hash(elf)),
+                elf_data: vec![],
+                ..request
+            };
+            assert!(app.prepare(&named).is_ok());
+        }
+        assert!(app.accepts(&artifacts::hash(b"anything")));
+        assert!(!app.accepts(fleet_proto::ANY_ELF_ID));
+    }
+
+    #[test]
+    fn any_program_is_not_mixed_with_programs() {
+        // Mixed, it would accept every program yet look each up by its own id.
+        let storage = tempfile::tempdir().unwrap();
+        assert!(ProofAppServer::new(
+            storage.path().into(),
+            "a".repeat(32),
+            vec![fleet_proto::ANY_ELF_ID.into(), artifacts::hash(b"first")],
+            "http://127.0.0.1:9191".into(),
+            "http://127.0.0.1:51011".into(),
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn any_program_endpoint_needs_a_real_program() {
+        let storage = tempfile::tempdir().unwrap();
+        let app = any_app(storage.path());
+        assert!(
+            app.select_elf(&stage::GenerateProofRequest::default()).is_err(),
+            "no ELF and no id"
+        );
+        // A valid proof id, so the request fails for the missing ELF, not for its id.
+        let unseen = stage::GenerateProofRequest {
+            proof_id: "job".into(),
+            elf_id: Some(artifacts::hash(b"never-sent")),
+            ..Default::default()
+        };
+        assert!(app.prepare(&unseen).is_err(), "named but never stored");
+        let zero = stage::GenerateProofRequest {
+            elf_id: Some(fleet_proto::ANY_ELF_ID.into()),
+            ..Default::default()
+        };
+        assert!(app.select_elf(&zero).is_err(), "the reserved id");
+    }
+
+    #[test]
+    fn any_program_flag_replaces_elf_ids() {
+        let base = [
+            "fleet-proof-app", "--scheduler", "http://127.0.0.1:1", "--storage-root", "/tmp/x",
+            "--namespace", "n",
+        ];
+        assert!(ProofAppArgs::try_parse_from(base.iter().chain(&["--any-program"])).unwrap().any_program);
+        assert!(ProofAppArgs::try_parse_from(base.iter().chain(&["--any-program", "--elf-id", "ab"])).is_err());
+        assert!(ProofAppArgs::try_parse_from(base).is_err(), "one of the two is required");
+        // `serve` refuses `--elf-id 000…0`: the mode is chosen with the flag.
+        let zero = ProofAppArgs::try_parse_from(base.iter().chain(&["--elf-id", fleet_proto::ANY_ELF_ID])).unwrap();
+        assert!(check_args(&zero).is_err());
     }
 }
