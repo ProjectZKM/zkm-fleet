@@ -138,6 +138,33 @@ fleetctl --token-file zkm-owner.token --namespace zkm app restart model
 fleetctl --token-file zkm-owner.token --namespace zkm app disable model
 ```
 
+**Proof apps.** A proof app proves either one program or any program of its namespace:
+
+- **One program.** Give its ELF (`--elf FILE`) or its SHA-256 (`--elf-id`). Each
+  program is its own app, and its endpoint runs with `--elf-id` (repeat it for
+  several such apps).
+- **Any program (shared prover).** Give `--elf-id` 64 zeros and `--anchor none`. One
+  app per namespace proves every program sent to it, and its endpoint runs with
+  `--any-program` instead of `--elf-id`. Set `FLEET_PK_CACHE` (2–4 to start) and
+  `memory_gb` in its spec, since a replica keeps several programs' keys, and give
+  `submit` tokens of its namespace only to trusted callers.
+
+```bash
+# One program:
+fleetctl --namespace zkm app add eth --spec prover.json --elf-id FULL_ELF_SHA256
+fleet-proof-app --scheduler URL --namespace NAMESPACE_ID --elf-id FULL_ELF_SHA256 \
+  --storage-root /srv/eth --stage-addr 127.0.0.1:51012 --http-addr 127.0.0.1:51013
+# Any program:
+fleetctl --namespace zkm app add shared --spec prover.json --anchor none \
+  --elf-id 0000000000000000000000000000000000000000000000000000000000000000
+fleet-proof-app --scheduler URL --namespace NAMESPACE_ID --any-program \
+  --storage-root /srv/shared --stage-addr 127.0.0.1:51014 --http-addr 127.0.0.1:51015
+```
+
+Run the endpoint on the machine of its app's provers, with the same storage root
+(`proof_storage_root`). See [proof apps](reference.md#apps) and the
+[app-owned proof endpoint](reference.md#app-owned-proof-endpoint).
+
 An app starts disabled and on no node. Its first `app enable` places it: the
 scheduler picks a ready node big enough for all its replicas, preferring one where
 they fit now, has that node add the entry to its `apps.yaml`, and starts it. Users

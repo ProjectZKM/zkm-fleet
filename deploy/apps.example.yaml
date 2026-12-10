@@ -19,6 +19,9 @@ apps:
     tag: scope=default
     app: ethproofs # the namespace's proof app this server proves for, alone
     elf_id: FULL_ELF_SHA256 # its program (fleetctl app add ethproofs --spec SPEC.json --elf-id FULL_ELF_SHA256)
+    # For a shared prover of any program of the namespace, set elf_id to 64 zeros (the app's
+    # elf_id, created with --anchor none) and set FLEET_PK_CACHE in env; its endpoint runs
+    # with --any-program. See docs/reference.md, "Shared prover app".
     proof_storage_root: /srv/ethproofs # app endpoint and every eligible replica access this path
     replicas: 1
     gpus: 2
