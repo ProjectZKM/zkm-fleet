@@ -100,6 +100,9 @@ async fn submit(fleet: &Scheduler, req: SubmitProofRequest, caller: &Token, app:
     if !is_safe_id(&id) {
         return refuse(StageStatus::InvalidParameter, "proof_id must be 1-128 of [A-Za-z0-9_-]");
     }
+    if req.elf_id.trim_start_matches("0x").eq_ignore_ascii_case(fleet_proto::ANY_ELF_ID) {
+        return refuse(StageStatus::InvalidParameter, &format!("{} is the id of no program", fleet_proto::ANY_ELF_ID));
+    }
     if let Err(error) = artifacts::validate_inputs(&req.inputs, &req.elf_id) {
         return refuse(StageStatus::InvalidParameter, &error.to_string());
     }
@@ -138,11 +141,18 @@ async fn submit(fleet: &Scheduler, req: SubmitProofRequest, caller: &Token, app:
     let outcome: Result<ProofJob, (StageStatus, String)> = (|| {
         let kind = kind_for(req.from_step, req.target_step).map_err(|m| (StageStatus::InvalidParameter, m.to_string()))?;
         let elf_id = req.elf_id.trim_start_matches("0x").to_ascii_lowercase();
-        let registered = fleet.app_for_elf(&namespace, &elf_id).ok_or_else(|| (StageStatus::InvalidParameter,
-            format!("program {elf_id} is not an app of this namespace: create it first (fleetctl app add NAME --spec FILE --elf-id {elf_id})")))?;
-        if registered.name != app {
-            return Err((StageStatus::InvalidParameter, format!("program {elf_id} is app {}, not {app}", registered.name)));
-        }
+        // The namespace's shared prover app takes any program; any other app, only its own.
+        let registered = match fleet.app(&namespace, app).filter(|a| a.elf_id == fleet_proto::ANY_ELF_ID) {
+            Some(shared) => shared,
+            None => {
+                let registered = fleet.app_for_elf(&namespace, &elf_id).ok_or_else(|| (StageStatus::InvalidParameter,
+                    format!("program {elf_id} is not an app of this namespace: create it first (fleetctl app add NAME --spec FILE --elf-id {elf_id})")))?;
+                if registered.name != app {
+                    return Err((StageStatus::InvalidParameter, format!("program {elf_id} is app {}, not {app}", registered.name)));
+                }
+                registered
+            }
+        };
         named = registered.name.clone();
         if fleet.queued_for(&namespace, &registered.name) >= registered.max_queued as usize {
             return Err((StageStatus::InternalError, format!("app {} has {} jobs queued or running, its most", registered.name, registered.max_queued)));

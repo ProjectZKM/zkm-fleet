@@ -84,6 +84,13 @@ fn allocation_id(id: &str) -> anyhow::Result<String> {
     Ok(if id.contains(':') { id.to_owned() } else { format!("job:{id}") })
 }
 
+/// Whether prover `info` may take `job`: a prover of the job's app, bound to its program or,
+/// for a shared prover app, to `ANY_ELF_ID`.
+fn proves(info: &NodeInfo, job: &ProofJob) -> bool {
+    info.app_namespace == job.namespace && info.app == job.app
+        && (info.app_elf_id.eq_ignore_ascii_case(&job.elf_id) || info.app_elf_id == fleet_proto::ANY_ELF_ID)
+}
+
 fn valid_elf_id(elf_id: &str) -> bool {
     elf_id.len() == 64 && elf_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -1134,9 +1141,7 @@ impl Scheduler {
             });
             if let Some(hint) = hint.as_ref().filter(|h| {
                 inner.nodes.values().any(|n| {
-                    &n.info.name == *h && n.info.app_namespace == job.namespace
-                        && n.info.app == job.app
-                        && n.info.app_elf_id.eq_ignore_ascii_case(&job.elf_id)
+                    &n.info.name == *h && proves(&n.info, &job)
                 })
             }) {
                 let at = inner
@@ -1179,9 +1184,7 @@ impl Scheduler {
                         backend: n.info.backend.clone(),
                         gpus: n.info.gpus,
                         zkm_version: n.info.zkm_version.clone(),
-                        ready: n.ready && n.info.app_namespace == job.namespace
-                            && n.info.app == job.app
-                            && n.info.app_elf_id.eq_ignore_ascii_case(&job.elf_id)
+                        ready: n.ready && proves(&n.info, &job)
                             && !inner.draining_machines.contains(&n.info.machine)
                             && self.fits_quota(&job.namespace, (!job.tag.is_empty()).then_some(job.tag.as_str()), &format!("proof:{}", job.id), n.info.gpus as f64, n.info.cpus as f64,
                             ),
