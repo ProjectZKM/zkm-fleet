@@ -876,10 +876,18 @@ impl Scheduler {
                 }
             }
         }
-        let elf_shared = apps.iter().any(|a| a.elf_id == app.elf_id && !(a.namespace == namespace && a.name == name));
-        let inputs: Vec<&fleet_proto::fleet::v1::ProofInputs> = jobs.iter().filter_map(|j| j.inputs.as_ref()).collect();
-        let mut shared: Vec<String> = inputs.iter()
-            .flat_map(|i| [i.input.as_ref(), i.elf.as_ref().filter(|_| !elf_shared)])
+        // A job's ELF stays while another app still proves its program: an app of that program
+        // (in any namespace), or this namespace's shared app, which may be asked for it by id.
+        // Apps' storage roots aren't known here, so an ELF kept for an app on another root
+        // stays until removed by hand. A shared app counts only in its own namespace: two
+        // namespaces' shared endpoints on one root may lose a stored ELF, and their client
+        // then sends its bytes again. Give each endpoint its own root.
+        let others = || apps.iter().filter(|a| !(a.namespace == namespace && a.name == name));
+        let elf_kept = |job_elf: &str| others().any(|a| a.elf_id == job_elf
+            || (a.elf_id == fleet_proto::ANY_ELF_ID && a.namespace == namespace));
+        let mut shared: Vec<String> = jobs.iter()
+            .filter_map(|j| Some((j.inputs.as_ref()?, j.elf_id.as_str())))
+            .flat_map(|(i, job_elf)| [i.input.as_ref(), i.elf.as_ref().filter(|_| !elf_kept(job_elf))])
             .flatten()
             .map(|r| r.uri.clone())
             .collect();
@@ -1475,6 +1483,73 @@ mod tests {
         releasing.await.unwrap().unwrap();
         assert_eq!(fleet.usage(&ns).gpus, 0.0);
         assert!(fleet.releasing.lock().is_empty());
+    }
+
+    /// Registers `app` of program `elf_id` unless it exists (later calls' `elf_id` is then
+    /// ignored), and adds a finished job of it that ran program `elf`, stored by content
+    /// under the storage root `root`; returns the ELF's path.
+    async fn finished_job(fleet: &Scheduler, ns: &str, root: &std::path::Path, app: &str, elf_id: &str, elf: &[u8]) -> String {
+        use fleet_proto::artifacts;
+        if !fleet.store.apps().await.unwrap().iter().any(|a| a.namespace == ns && a.name == app) {
+            assert!(fleet.store.add_app(&App { namespace: ns.into(), name: app.into(), elf_id: elf_id.into(), ..Default::default() })
+                .await.unwrap());
+        }
+        let program = artifacts::hash(elf);
+        let id = format!("{app}-{}", &program[..8]);
+        for dir in ["elf", "inputs", "outputs"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        let (elf_path, input_path) = (root.join("elf").join(&program), root.join("inputs").join(&id));
+        std::fs::write(&elf_path, elf).unwrap();
+        std::fs::write(&input_path, id.as_bytes()).unwrap();
+        let job = ProofJob {
+            id: id.clone(), client_id: id.clone(), owner: "ab".repeat(20),
+            namespace: ns.into(), app: app.into(), elf_id: program.clone(),
+            state: ProofJobState::Failed as i32, fail_status: Some(StageStatus::InternalError as i32),
+            finished_ms: Some(1),
+            inputs: Some(fleet_proto::fleet::v1::ProofInputs {
+                elf: Some(artifacts::reference(&elf_path, elf).unwrap()),
+                input: Some(artifacts::reference(&input_path, id.as_bytes()).unwrap()),
+                output_root: artifacts::file_uri(&root.join("outputs")).unwrap(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        fleet.store.upsert(&job).await.unwrap();
+        elf_path.to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn deleting_a_shared_app_keeps_the_elves_of_programs_with_their_own_app() {
+        // Review finding: the shared app's elf_id is no program's, so comparing it kept nothing.
+        let (dir, fleet, ns) = scheduler().await;
+        let root = dir.path().join("storage");
+        let any = fleet_proto::ANY_ELF_ID;
+        let kept = finished_job(&fleet, &ns, &root, "shared", any, b"program-a").await;
+        let removed = finished_job(&fleet, &ns, &root, "shared", any, b"program-b").await;
+        let a = fleet_proto::artifacts::hash(b"program-a");
+        assert!(fleet.store.add_app(&App { namespace: ns.clone(), name: "own-a".into(), elf_id: a, ..Default::default() })
+            .await.unwrap());
+        let (_, files) = fleet.delete_app(&ns, "shared").await.unwrap();
+        assert!(!files.contains(&kept), "program A's own app still uses its ELF: {files:?}");
+        assert!(files.contains(&removed), "no other app runs program B: {files:?}");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_program_app_keeps_its_elf_for_the_namespace_shared_app() {
+        let (dir, fleet, ns) = scheduler().await;
+        let root = dir.path().join("storage");
+        let a = fleet_proto::artifacts::hash(b"program-a");
+        let elf = finished_job(&fleet, &ns, &root, "own-a", &a, b"program-a").await;
+        assert!(fleet.store.add_app(&App { namespace: ns.clone(), name: "shared".into(),
+            elf_id: fleet_proto::ANY_ELF_ID.into(), ..Default::default() }).await.unwrap());
+        let (_, files) = fleet.delete_app(&ns, "own-a").await.unwrap();
+        assert!(!files.contains(&elf), "the shared app may be asked for program A by its id: {files:?}");
+        // With no other app that proves it, the ELF goes, as before.
+        let (dir, fleet, ns) = scheduler().await;
+        let elf = finished_job(&fleet, &ns, &dir.path().join("storage"), "own-a", &a, b"program-a").await;
+        let (_, files) = fleet.delete_app(&ns, "own-a").await.unwrap();
+        assert!(files.contains(&elf), "{files:?}");
     }
 
     #[test]
