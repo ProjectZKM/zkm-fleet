@@ -301,7 +301,7 @@ impl ProofAppServer {
                     (self.elf_ids.len() == 1 && !self.any_program())
                         .then(|| self.elf_ids.iter().next().unwrap().clone())
                 })
-                .ok_or_else(|| anyhow::anyhow!("ELF id required for a multi-program endpoint"))?
+                .ok_or_else(|| anyhow::anyhow!("ELF bytes or an ELF id required"))?
         };
         anyhow::ensure!(
             self.accepts(&id),
