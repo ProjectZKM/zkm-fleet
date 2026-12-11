@@ -425,7 +425,7 @@ and is refused (409) otherwise. An app with pods is deleted once they are, and i
 
 | Command | Route | Effect |
 |---|---|---|
-| `fleetctl pod put APP KEY --shape S [--env K=V] [--label K=V] [--image I] [--entrypoint E] [--command JSON] [--workdir W] [--user U] [--health-path P] [--disk-target D] [--reset FIELD]` | `PUT /apps/APP/pods/KEY` with `{shape, env, labels}` and launch fields | Creates a pod, stopped (201), or changes its settings (200), which a running pod takes at once: a new environment, shape or launch starts a new generation. A change keeps what it does not give; a launch field set to `null` (`--reset`) returns to the template's, `env` or `labels` set to `null` clears it, and a `null` shape is refused (400) |
+| `fleetctl pod put APP KEY --shape S [--env K=V] [--label K=V] [--image I] [--entrypoint E] [--command JSON] [--workdir W] [--user U] [--health-path P] [--disk-target D] [--bound true|false] [--reset FIELD]` | `PUT /apps/APP/pods/KEY` with `{shape, env, labels}` and launch fields | Creates a pod, stopped (201), or changes its settings (200), which a running pod takes at once: a new environment, shape or launch starts a new generation. A change keeps what it does not give; a launch field set to `null` (`--reset`) returns to the template's, `env` or `labels` set to `null` clears it, and a `null` shape is refused (400) |
 | `fleetctl pod start APP KEY [--env-once K=V] [--latest]` | `POST /apps/APP/pods/KEY/start` with `{env_once, revision: "latest"}` | Starts it, or starts it anew. 409 while the app is disabled; 503 with the reason when its node has no room |
 | `fleetctl pod stop APP KEY` | `POST /apps/APP/pods/KEY/stop` | Stops its container; its disk and record stay |
 | | `POST /apps/APP/pods/KEY/wake` | Starts a stopped pod as a start without settings does, and leaves a running one as it is (202 either way). A token that may read the app may wake its pods: a data router's connection gateway does so for a route requested by allocation (the pod's key) when the pod has none |
@@ -436,7 +436,7 @@ and is refused (409) otherwise. An app with pods is deleted once they are, and i
 A key is lowercase letters, digits and `-`, at most 63, starting with a letter or digit;
 it is the pod's execution's `allocation_id`, under the app's workload. A pod's
 record has `app`, `key`, `namespace`, `tag`, `node`, `shape`, the names of its `env`, `labels`, its own `launch` fields, `revision`, `latest` (whether that is the app's current
-one), `bound` (whether that revision is policy-bound), `desired` (`running`, `stopped` or `deleted`), `state` (`pending` until its node
+one), `bound` (whether it runs policy-bound on that revision; its `launch` has `bound` when the pod chose), `desired` (`running`, `stopped` or `deleted`), `state` (`pending` until its node
 holds it, then as its node reports it), `generation`, `error`, `exit`,
 `env_once_keys`, `idle_since` (when it started answering idle, while it does),
 `created_at` and `runtime_instance`. `env_once` is sent to its node with that one start
@@ -456,13 +456,27 @@ image's own entrypoint and workdir (400 for `entrypoint` or `workdir`), and take
 `env_once` (400): Fleet launches it only as its record says. Its node also reports
 `shim-openshell-disks-v1`.
 
+**A pod that chooses.** A pod's launch may set `bound` (`fleetctl pod put --bound
+true|false`); without it, the pod follows its app. A pod with `bound: false` in a
+policy-bound app runs as a pod of an unbound app does: on shim Docker, without the app's
+policy and extensions, with its own `entrypoint`, `workdir` and `user`, and its disk. It
+takes no extension payload (400), so no payload looks enforced when nothing enforces it.
+`bound: true` is refused (400) unless the app has a policy or extensions, and
+`bound: false` on an app on the OpenShell driver (400). Like any launch field, a change
+takes effect when the pod's effective template does: a running pod starts a new
+generation at once, on its revision. A pod with a disk becomes bound only where its node
+reports what a policy-bound pod needs and `shim-openshell-disk-adoption-v1` (409
+otherwise), and its node then hands its disk over as at an app's first policy-bound
+start. A bound pod with a disk can't become unbound (409): its disk is the native
+driver's.
+
 **An app with pods that becomes policy-bound.** `PUT /apps/NAME/policy` on an app with
 pods makes its next revision: the app's template with the policy's native rules as its
 `access_policy_sha256`. No pod changes then. Each moves to the policy at its next start
 with `revision: latest` (`fleetctl pod start APP KEY --latest`), and one on an older
 revision runs on unbound until then; a new pod is bound from the start. The policy is
-refused (409, naming each problem) unless it runs every pod of the app as that pod's
-`user`, and each node holding them reports what a policy-bound pod needs there, and
+refused (409, naming each problem) unless it runs every pod it binds (each without
+`bound: false`) as that pod's `user`, and each node holding those reports what a policy-bound pod needs there, and
 `shim-openshell-disk-adoption-v1` where a pod has a disk from an unbound start. At its
 first policy-bound start, its node hands that disk over from the pod's unbound launch,
 which keys its disks apart from the native driver's, so the pod keeps its data. The

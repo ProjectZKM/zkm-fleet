@@ -262,6 +262,8 @@ enum PodCmd {
         #[arg(long)] health_path: Option<String>,
         /// Where its disk is mounted, its HOME; fixed once it has started.
         #[arg(long)] disk_target: Option<String>,
+        /// Whether it runs under its app's policy (true or false); unset, it follows its app.
+        #[arg(long)] bound: Option<bool>,
         /// A launch field to return to the app's template's; repeat.
         #[arg(long, value_name = "FIELD")] reset: Vec<String>,
     },
@@ -313,7 +315,7 @@ fn pod(p: &PodArgs, out: &OutputWriter) -> anyhow::Result<()> {
     let a = FleetClient::new(&p.conn)?;
     let path = |app: &str, key: &str| format!("/apps/{app}/pods/{key}");
     match &p.cmd {
-        PodCmd::Put { app, key, shape, env, label, image, entrypoint, command, workdir, user, health_path, disk_target, reset } => {
+        PodCmd::Put { app, key, shape, env, label, image, entrypoint, command, workdir, user, health_path, disk_target, bound, reset } => {
             let mut body = json!({});
             if let Some(shape) = shape { body["shape"] = json!(shape); }
             if !env.is_empty() { body["env"] = env_map(env)?; }
@@ -326,6 +328,7 @@ fn pod(p: &PodArgs, out: &OutputWriter) -> anyhow::Result<()> {
                 body["command"] = serde_json::from_str::<Vec<String>>(command)
                     .map_err(|e| anyhow::anyhow!("--command is a JSON list of strings: {e}"))?.into();
             }
+            if let Some(bound) = bound { body["bound"] = json!(bound); }
             for field in reset { body[field.as_str()] = Value::Null; }
             let v = a.send(a.req(M::PUT, &path(app, key)).json(&body))?;
             out.done(&format!("{app}/{key}: {} on {}", v["state"].as_str().unwrap_or("?"), v["node"].as_str().unwrap_or("?")), v);

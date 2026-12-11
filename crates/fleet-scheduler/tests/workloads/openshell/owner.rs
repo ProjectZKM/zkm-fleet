@@ -428,3 +428,83 @@ async fn an_app_with_pods_takes_a_policy_as_its_next_revision_which_its_pods_mov
     let (_, view) = admin("GET", format!("/apps/agents?namespace={ns}"), Value::Null).await;
     assert!(view["spec"]["access_policy_sha256"].is_null(), "its next revision is unbound: {view}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_of_a_policy_bound_app_chooses_whether_it_is_bound() {
+    use super::super::pod_lifecycle::{agents_spec, pods_node};
+    let (dir, c, _, policy, request) = policy_setup_with_inventory("docker", |_| {}).await;
+    let ns = request.execution.namespace.clone();
+    let mut c = Arc::try_unwrap(c).ok().unwrap();
+    let p = Arc::get_mut(c.policy.as_mut().unwrap()).unwrap();
+    p.test_network(Arc::new(Network::default()));
+    p.openshell = Some(Arc::new(
+        crate::openshell::Launches::open(&dir.path().join("launches"), admission()).unwrap().with_control(Arc::new(Stock::default())),
+    ));
+    let c = Arc::new(c);
+    let mut node = pods_node(&ns);
+    node.runtime_capabilities.extend(["shim-openshell-access-v1", "shim-openshell-provisioning-v1",
+        fleet_proto::workload::POD_NATIVE_DISKS_CAPABILITY, fleet_proto::workload::POD_DISK_ADOPTION_CAPABILITY].map(String::from));
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let admin = |method: &'static str, path: String, body: Value| {
+        let c = c.clone();
+        async move {
+            let r = scale_call(c, "admin", method, &path, body).await;
+            let status = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into())))
+        }
+    };
+    assert_eq!(admin("POST", format!("/apps?namespace={ns}"), json!({"name":"agents","spec":agents_spec()})).await.0, StatusCode::CREATED);
+    let pod_path = |key: &str| format!("/apps/agents/pods/{key}?namespace={ns}");
+    // Bound needs a policy to be bound to.
+    let (status, refused) = admin("PUT", pod_path("a1"), json!({"shape":"small","bound":true})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    // A pod that stays unbound may run as another user, and its disk is its own.
+    let (status, other) = admin("PUT", pod_path("other"), json!({"shape":"small","user":"10000:10000","bound":false})).await;
+    assert_eq!((status, &other["bound"]), (StatusCode::CREATED, &json!(false)), "{other}");
+    c.inner.lock().pods.get_mut("agents.other").unwrap().disk_owner = Some((json!("10000:10000"), json!("/home/agent")));
+
+    let native = SandboxPolicy {
+        process: Some(protocol::sandbox::v1::ProcessPolicy { run_as_user: "1000".into(), run_as_group: "1000".into() }),
+        ..Default::default()
+    };
+    let body = json!({"policy": policy, "context": {}, "principal": "alice", "cost": 1,
+        "native_policy_base64": STANDARD.encode(native.encode_to_vec())});
+    // Only bound pods run as the policy's user.
+    let (status, set) = admin("PUT", format!("/apps/agents/policy?namespace={ns}"), body).await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+
+    // A new pod follows its app, or chooses.
+    let (_, follows) = admin("PUT", pod_path("follows"), json!({"shape":"small"})).await;
+    assert_eq!(follows["bound"], json!(true), "{follows}");
+    let (status, unbound) = admin("PUT", pod_path("unbound"), json!({"shape":"small","bound":false,"workdir":"/srv"})).await;
+    assert_eq!((status, &unbound["bound"], &unbound["latest"], &unbound["launch"]["bound"]),
+        (StatusCode::CREATED, &json!(false), &json!(true), &json!(false)), "{unbound}");
+    // Its effective template has no policy: the node launches it on shim Docker.
+    let template = c.inner.lock().revisions.values().find(|r| r.template["access_policy_sha256"].is_string()).unwrap().template.clone();
+    let launch = c.inner.lock().pods["agents.unbound"].launch.clone();
+    let effective = fleet_proto::workload::pod_effective(&template, &launch);
+    assert!(effective["access_policy_sha256"].is_null() && effective.get("bound").is_none(), "{effective}");
+    // A payload on an unbound pod would look enforced when nothing enforces it.
+    let (status, refused) = admin("PUT", pod_path("unbound"), json!({"extensions":{"mandate-v2":{}}})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(refused.as_str().unwrap().contains("unbound"), "{refused}");
+
+    // Unbound to bound hands its disk over, which its node must do.
+    c.inner.lock().pods.get_mut("agents.unbound").unwrap().disk_owner = Some((json!("1000:1000"), json!("/home/agent")));
+    node.runtime_capabilities.retain(|cap| cap != fleet_proto::workload::POD_DISK_ADOPTION_CAPABILITY);
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let (status, refused) = admin("PUT", pod_path("unbound"), json!({"bound":true,"workdir":null})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(refused.as_str().unwrap().contains(fleet_proto::workload::POD_DISK_ADOPTION_CAPABILITY), "{refused}");
+    node.runtime_capabilities.push(fleet_proto::workload::POD_DISK_ADOPTION_CAPABILITY.into());
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let (status, bound) = admin("PUT", pod_path("unbound"), json!({"bound":true,"workdir":null})).await;
+    assert_eq!((status, &bound["bound"]), (StatusCode::OK, &json!(true)), "{bound}");
+    // Bound to unbound: its disk is the native driver's then.
+    let (status, refused) = admin("PUT", pod_path("unbound"), json!({"bound":false})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    // One that never started has no disk yet.
+    let (status, now) = admin("PUT", pod_path("follows"), json!({"bound":false})).await;
+    assert_eq!((status, &now["bound"]), (StatusCode::OK, &json!(false)), "{now}");
+}
