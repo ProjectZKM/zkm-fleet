@@ -335,7 +335,7 @@ pub fn pod_template(entry: &Value) -> Value {
 }
 
 /// What a pod may set of its own launch, over its app's template.
-pub const POD_LAUNCH: [&str; 8] = ["image", "entrypoint", "command", "workdir", "user", "health_path", "disk_target", "extensions"];
+pub const POD_LAUNCH: [&str; 9] = ["image", "entrypoint", "command", "workdir", "user", "health_path", "disk_target", "extensions", "bound"];
 
 /// A numeric `uid:gid`, neither of them root: the user a pod runs as and owns its disk.
 pub fn valid_pod_user(user: &str) -> bool {
@@ -368,22 +368,33 @@ pub fn validate_pod_launch(launch: &serde_json::Map<String, Value>) -> Result<()
                 && k.len() <= 64 && k.starts_with(|c: char| c.is_ascii_lowercase())
                 && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
                 && value.to_string().len() <= 65536),
+            "bound" => value.is_boolean(),
             _ => return Err(format!("{key}: a pod sets only {}", POD_LAUNCH.join(", "))),
         };
         if !ok {
             return Err(format!("invalid {key}: image a reference, entrypoint a string, command a list of strings, \
                 workdir and disk_target absolute container paths, user a numeric uid:gid other than root, health_path a path, \
-                extensions an object of at most 8 payload objects"));
+                extensions an object of at most 8 payload objects, bound true or false"));
         }
     }
     Ok(())
 }
 
-/// What a pod runs: its app's template with the pod's own launch over it.
+/// What a pod runs: its app's template with the pod's own launch over it. A pod with
+/// `bound: false` runs unbound, without its template's policy and extensions.
 pub fn pod_effective(template: &Value, launch: &serde_json::Map<String, Value>) -> Value {
     let mut effective = template.clone();
+    if launch.get("bound") == Some(&Value::Bool(false)) {
+        if let Some(fields) = effective.as_object_mut() {
+            for key in ["access_policy_sha256", "extensions", "mandates"] {
+                fields.remove(key);
+            }
+        }
+    }
     for (key, value) in launch {
-        if key == "disk_target" {
+        if key == "bound" {
+            continue;
+        } else if key == "disk_target" {
             effective["pods"]["disk_target"] = value.clone();
         } else if key == "extensions" {
             // Each payload replaces the template's for its key.

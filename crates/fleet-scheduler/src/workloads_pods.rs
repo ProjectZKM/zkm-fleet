@@ -136,6 +136,24 @@ pub(super) fn native_pod_launch(i: &WorkloadState, worker: &str, entry: &str, na
     Some((spec, m.allocation()))
 }
 
+/// Whether pod `m` is on a policy-bound revision: its disk may be the native driver's by now.
+fn bound_now(i: &WorkloadState, m: &Pod) -> bool {
+    i.revisions.get(&m.revision).is_some_and(|r| Entry(&pod_effective(&r.template, &m.launch)).native_access())
+}
+
+/// What `node` lacks to launch a pod of `entry` policy-bound and, when `moves`, to hand a
+/// pod's disk over from its unbound launch to it; None when it has both.
+fn lacks_bound(i: &WorkloadState, node: &str, entry: Entry<'_>, moves: bool) -> Option<String> {
+    let Some(w) = i.workers.get(node).filter(|w| !w.ended) else {
+        return Some(format!("{node}, which holds its pods, is not connected"));
+    };
+    let mut missing = w.report.missing_runtime(entry);
+    if moves && !w.report.runtime_capabilities.iter().any(|c| c == POD_DISK_ADOPTION_CAPABILITY) {
+        missing.push(POD_DISK_ADOPTION_CAPABILITY.into());
+    }
+    (!missing.is_empty()).then(|| format!("{node}, which holds its pods, lacks {}", missing.join(" and ")))
+}
+
 /// A pod's settings, as `PUT /apps/{app}/pods/{key}` gives them. A new pod needs
 /// its shape; a change keeps what it does not give. A launch field set to null returns
 /// to its template's, and a null `env` or `labels` clears it.
@@ -287,8 +305,10 @@ impl WorkloadController {
         }
         let template = pod_template(&target);
         let i = self.inner.lock();
+        // A pod with `bound: false` stays unbound under the policy.
         let pods: Vec<&Pod> = i.pods.values()
-            .filter(|m| m.app == app.name && m.namespace == app.namespace && m.desired != "deleted").collect();
+            .filter(|m| m.app == app.name && m.namespace == app.namespace && m.desired != "deleted")
+            .filter(|m| Entry(&pod_effective(&template, &m.launch)).native_access()).collect();
         let mut problems = Vec::new();
         for m in &pods {
             let user = &pod_effective(&template, &m.launch)["user"];
@@ -298,19 +318,8 @@ impl WorkloadController {
         }
         let nodes: std::collections::BTreeSet<&str> = pods.iter().map(|m| m.node.as_str()).collect();
         for node in nodes {
-            let Some(w) = i.workers.get(node).filter(|w| !w.ended) else {
-                problems.push(format!("{node}, which holds its pods, is not connected"));
-                continue;
-            };
-            let mut missing = w.report.missing_runtime(Entry(&target));
-            let moves = pods.iter().any(|m| m.node == node && m.disk_owner.is_some() && !i.revisions.get(&m.revision)
-                .is_some_and(|r| Entry(&pod_effective(&r.template, &m.launch)).native_access()));
-            if moves && !w.report.runtime_capabilities.iter().any(|c| c == POD_DISK_ADOPTION_CAPABILITY) {
-                missing.push(POD_DISK_ADOPTION_CAPABILITY.into());
-            }
-            if !missing.is_empty() {
-                problems.push(format!("{node}, which holds its pods, lacks {}", missing.join(" and ")));
-            }
+            let moves = pods.iter().any(|m| m.node == node && m.disk_owner.is_some() && !bound_now(&i, m));
+            problems.extend(lacks_bound(&i, node, Entry(&target), moves));
         }
         if !problems.is_empty() {
             return Err(fail(409, format!("the app's pods can't run under this policy: {}", problems.join("; "))));
@@ -334,7 +343,7 @@ impl WorkloadController {
         let i = self.inner.lock();
         i.pods.values()
             .filter(|m| m.app == app.name && m.namespace == app.namespace && m.desired != "deleted")
-            .filter(|m| i.revisions.get(&m.revision).is_some_and(|r| Entry(&pod_effective(&r.template, &m.launch)).native_access()))
+            .filter(|m| bound_now(&i, m))
             .map(|m| m.key.clone()).collect()
     }
 
@@ -434,6 +443,11 @@ impl WorkloadController {
                 None => pod_template(&app.spec),
             }
         };
+        let was_bound = !created && bound_now(&self.inner.lock(), &m);
+        let binds = settings.launch.get("bound").and_then(Value::as_bool);
+        if binds == Some(true) && !Entry(&pod_template(&app.spec)).native_access() {
+            return Err(fail(400, "bound: true needs an app with a policy or extensions"));
+        }
         for (key, value) in settings.launch {
             if value.is_null() {
                 m.launch.remove(&key);
@@ -441,10 +455,27 @@ impl WorkloadController {
                 m.launch.insert(key, value);
             }
         }
+        if m.launch.get("bound") == Some(&Value::Bool(false)) {
+            if template["runtime"]["driver"] == "openshell" {
+                return Err(fail(400, "bound: false: an app on the OpenShell driver runs every pod policy-bound"));
+            }
+            if m.launch.contains_key("extensions") {
+                return Err(fail(400, "extensions: an unbound pod's payloads would be enforced by nothing: reset them or bind it"));
+            }
+        }
         if !pod_extensions_allowed(&template, &m.launch) {
             return Err(fail(400, "extensions: a pod gives payloads only for the extensions its app's template names"));
         }
         let effective = pod_effective(&template, &m.launch);
+        let bound = Entry(&effective).native_access();
+        if m.disk_owner.is_some() && was_bound && !bound {
+            return Err(fail(409, "the pod's disk is its policy-bound launch's: it can't become unbound; delete it and create it anew"));
+        }
+        if m.disk_owner.is_some() && !was_bound && bound {
+            if let Some(problem) = lacks_bound(&self.inner.lock(), &m.node, Entry(&effective), true) {
+                return Err(fail(409, format!("the pod can't become policy-bound: {problem}")));
+            }
+        }
         if !pod_launchable(&effective) {
             return Err(fail(400, "a pod runs an image as a numeric user other than root: give image and user, or have the app's template give them; \
                 a policy-bound pod runs its image's own entrypoint and workdir"));
