@@ -137,19 +137,19 @@ async fn secure(mut r: Response) -> Response {
 impl Explorer {
     /// The listed apps whose namespace exists, in the configured order.
     fn listed(&self) -> Vec<Listed> {
-        self.resolve(self.cfg.apps.iter().map(|a| (&a.namespace, &a.app, &a.label)))
+        self.resolve(self.cfg.apps.iter().map(|a| (a.namespace.as_str(), a.app.as_str(), a.label.as_str())))
     }
 
     /// The listed batches whose namespace exists, in the configured order; `app` is the batch.
     fn listed_batches(&self) -> Vec<Listed> {
-        self.resolve(self.cfg.batches.iter().map(|b| (&b.namespace, &b.batch, &b.label)))
+        self.resolve(self.cfg.batches.iter().map(|b| (b.namespace.as_str(), b.batch.as_str(), b.shown())))
     }
 
-    fn resolve<'a>(&self, items: impl Iterator<Item = (&'a String, &'a String, &'a String)>) -> Vec<Listed> {
+    fn resolve<'a>(&self, items: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Vec<Listed> {
         let namespaces = self.w.fleet().namespaces();
         items.filter_map(|(namespace, name, label)| {
-            let ns = namespaces.iter().find(|n| n.name == *namespace).or_else(|| namespaces.iter().find(|n| n.id == *namespace))?;
-            Some(Listed { app: (ns.id.clone(), name.clone()), label: label.clone() })
+            let ns = namespaces.iter().find(|n| n.name == namespace).or_else(|| namespaces.iter().find(|n| n.id == namespace))?;
+            Some(Listed { app: (ns.id.clone(), name.to_owned()), label: label.to_owned() })
         }).collect()
     }
 
