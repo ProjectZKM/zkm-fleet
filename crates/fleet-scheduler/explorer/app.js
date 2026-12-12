@@ -6,7 +6,7 @@
 const COLORS = ["#ffa800", "#ffffff", "#8a5b00", "#ffd98a", "#707070", "#c47f00"];
 const REFRESH_MS = 15000;
 let timer = null;
-let view = { state: "", app: "", cursors: [] };
+let view = { state: "", app: "", cursors: [], batch: "", runCursors: [] };
 
 function el(tag, attrs, ...children) {
   const e = document.createElement(tag);
@@ -74,13 +74,41 @@ async function titled() {
   return s;
 }
 
-// The home page: totals, proofs by day and the latest proofs.
+// The listed batches' runs: their filters, table and pager.
+function runsPanel(s, page) {
+  const pill = (label, on, pick) => el("button", { type: "button", class: "pill" + (on ? " on" : ""), onclick: pick }, label);
+  const filters = el("div", { class: "filters" },
+    el("h2", {}, "Latest batch runs"), el("span", { class: "sep" }),
+    [["", "All batches"], ...s.batches.map(b => [b.label, b.label])].map(([k, l]) =>
+      pill(l, view.batch === k, () => { view = { ...view, batch: k, runCursors: [] }; route(); })));
+  const rows = page.runs.map(r => el("tr", {},
+    el("td", {}, chip(r.state)),
+    el("td", { class: "mono" }, r.id),
+    el("td", {}, r.batch),
+    el("td", { class: "num" }, count(r.gpus)),
+    el("td", { class: "num" }, duration(r.run_ms)),
+    el("td", { class: "mono" }, r.prover || "—"),
+    el("td", { class: "num", title: when(r.created_ms) }, r.created_ms ? ago(r.created_ms) : "—")));
+  const table = el("div", { class: "scroll" }, el("table", {},
+    el("thead", {}, el("tr", {}, ["Status", "Run", "Batch"].map(h => el("th", { scope: "col" }, h)),
+      ["GPUs", "Run time"].map(h => el("th", { scope: "col", class: "num" }, h)),
+      el("th", { scope: "col" }, "Prover"), el("th", { scope: "col", class: "num" }, "Submitted"))),
+    el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 7 }, "No runs yet.")))));
+  const pager = el("div", { class: "pager" },
+    el("span", {}, view.runCursors.length ? "Page " + (view.runCursors.length + 1) : "Newest first"),
+    el("button", { type: "button", class: "pill", disabled: !view.runCursors.length, onclick: () => { view.runCursors.pop(); route(); } }, "Newer"),
+    el("button", { type: "button", class: "pill", disabled: !page.next, onclick: () => { view.runCursors.push(page.next); route(); } }, "Older"));
+  return [el("section", { class: "filters-wrap" }, filters), table, pager];
+}
+
+// The home page: totals, proofs by day, the latest proofs and the latest batch runs.
 async function home() {
   nav("proofs");
   const [s, d, page] = await Promise.all([
     titled(), api("daily?days=14"),
     api("proofs?" + new URLSearchParams({ state: view.state, app: view.app, before: view.cursors.at(-1) || "" })),
   ]);
+  const runs = s.batches.length ? await api("runs?" + new URLSearchParams({ batch: view.batch, before: view.runCursors.at(-1) || "" })) : null;
   const colors = Object.fromEntries(d.apps.map((a, i) => [a, COLORS[i % COLORS.length]]));
   const most = Math.max(1, ...d.days.map(x => Object.values(x.apps).reduce((n, a) => n + a.proofs, 0)));
   const chart = el("div", { class: "chart", role: "img", "aria-label": "Proofs per day, last 14 days, by app" },
@@ -128,13 +156,15 @@ async function home() {
       card("Total proofs", count(s.proofs), "+" + count(s.proofs_24h) + " in 24 h"),
       card("Total cycles", big(s.cycles), big(s.cycles_24h) + " in 24 h"),
       card("Programs", count(s.programs), "across " + s.apps.length + " apps"),
+      s.batches.length ? card("Batch runs", count(s.runs), "+" + count(s.runs_24h) + " in 24 h") : null,
       card("Provers online", count(s.provers_online) + " / " + count(s.provers), count(s.gpus_online) + " GPUs")),
     el("section", { class: "panel", "aria-label": "Proofs per day" },
       el("div", { class: "filters" }, el("h2", {}, "Proofs per day, last 14 days"),
         el("div", { class: "legend" }, d.apps.map(a => { const sw = el("i", { class: "sw" }); sw.style.background = colors[a]; return el("span", {}, sw, a); }))),
       chart,
       el("div", { class: "axis" }, el("span", {}, day(d.days[0].day_ms)), el("span", {}, day(d.days.at(-1).day_ms)))),
-    el("section", { class: "filters-wrap" }, filters), table, pager);
+    el("section", { class: "filters-wrap" }, filters), table, pager,
+    runs ? runsPanel(s, runs) : null);
 }
 
 async function provers() {
@@ -148,9 +178,10 @@ async function provers() {
     el("td", { class: "num" }, count(x.proofs)),
     el("td", { class: "num" }, big(x.cycles)),
     el("td", { class: "num" }, x.success_rate === null ? "—" : (100 * x.success_rate).toFixed(1) + "%"),
-    el("td", { class: "num" }, duration(x.mean_prove_ms))));
+    el("td", { class: "num" }, duration(x.mean_prove_ms)),
+    el("td", { class: "num" }, count(x.runs))));
   show(
-    el("div", { class: "head" }, el("h1", {}, "Provers"), el("span", { class: "lede" }, "The machines proving for the public apps, last 24 hours.")),
+    el("div", { class: "head" }, el("h1", {}, "Provers"), el("span", { class: "lede" }, "The machines proving for the public apps and batches, last 24 hours.")),
     el("div", { class: "cards" },
       card("Provers online", count(s.provers_online) + " / " + count(s.provers)),
       card("GPUs online", count(s.gpus_online)),
@@ -159,8 +190,8 @@ async function provers() {
     el("div", { class: "scroll" }, el("table", {},
       el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Prover"), el("th", { scope: "col" }, "Status"),
         el("th", { scope: "col", class: "num" }, "GPUs"), el("th", { scope: "col" }, "Apps"),
-        ["Proofs", "Cycles", "Success", "Mean prove time"].map(h => el("th", { scope: "col", class: "num" }, h)))),
-      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 8 }, "No provers yet."))))),
+        ["Proofs", "Cycles", "Success", "Mean prove time", "Batch runs"].map(h => el("th", { scope: "col", class: "num" }, h)))),
+      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 9 }, "No provers yet."))))),
     el("p", { class: "note" }, "Each prover is shown by a public name or a pseudonym, never by its machine's name or address."));
 }
 
@@ -203,8 +234,8 @@ async function route() {
   } catch (e) {
     failed(e);
   }
-  // Refresh the newest page only: an older page stays as it was read.
-  if (!view.cursors.length) timer = setTimeout(route, REFRESH_MS);
+  // Refresh the newest pages only: an older page stays as it was read.
+  if (!view.cursors.length && !view.runCursors.length) timer = setTimeout(route, REFRESH_MS);
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -213,6 +244,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const q = document.getElementById("q").value.trim();
     if (q) location.hash = "#/proofs/" + encodeURIComponent(q);
   });
-  window.addEventListener("hashchange", () => { view = { ...view, cursors: [] }; route(); });
+  window.addEventListener("hashchange", () => { view = { ...view, cursors: [], runCursors: [] }; route(); });
   route();
 });
