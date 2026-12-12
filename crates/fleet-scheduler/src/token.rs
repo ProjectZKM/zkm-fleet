@@ -179,6 +179,54 @@ mod tests {
         assert_ne!(got, expected);
     }
 
+    /// trusted-shim's network prover, which the policy preflight submits with, keeps its own
+    /// signer; what it sends must recover to its key here too.
+    #[tokio::test]
+    async fn trusted_shim_signer() {
+        use fleet_proto::stage::v1::{self as stage, stage_service_server::{StageService, StageServiceServer}};
+        use sha2::{Digest, Sha256};
+        use std::sync::{Arc, Mutex};
+        use trusted_shim::proof::{ProgramRef, ProofNetwork, ProofRequest};
+
+        #[derive(Clone, Default)]
+        struct Recorder(Arc<Mutex<Vec<stage::GenerateProofRequest>>>);
+        #[tonic::async_trait]
+        impl StageService for Recorder {
+            async fn generate_proof(&self, request: tonic::Request<stage::GenerateProofRequest>)
+                -> Result<tonic::Response<stage::GenerateProofResponse>, tonic::Status> {
+                let request = request.into_inner();
+                let proof_id = request.proof_id.clone();
+                self.0.lock().unwrap().push(request);
+                Ok(tonic::Response::new(stage::GenerateProofResponse {
+                    status: stage::Status::Computing as i32, proof_id, ..Default::default()
+                }))
+            }
+            async fn get_status(&self, _: tonic::Request<stage::GetStatusRequest>)
+                -> Result<tonic::Response<stage::GetStatusResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("not used"))
+            }
+        }
+        let recorder = Recorder::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(tonic::transport::Server::builder().add_service(StageServiceServer::new(recorder.clone()))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)));
+
+        let key = SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let elf = b"\x7fELF-policy-fixture".to_vec();
+        let program = ProgramRef { kind: trusted_shim::contracts::ProofKind::PolicyEvaluation,
+            program_sha256: hex::encode(Sha256::digest(&elf)), verifying_key_sha256: "00".repeat(32) };
+        let channel = tonic_native::transport::Endpoint::from_shared(format!("http://{address}")).unwrap().connect_lazy();
+        let network = trusted_shim::network::ZirenNetwork::from_channel(channel, "token", program.clone(), elf).unwrap()
+            .with_fleet_signer(&key.to_bytes()).unwrap();
+        network.submit(&ProofRequest { request_id: "job-1".into(), program, witness: vec![1], expected_public_values: vec![1] })
+            .await.unwrap();
+        let sent = recorder.0.lock().unwrap().pop().unwrap();
+        assert_eq!(recover_signer(&sent.signature, &sent.proof_id, sent.block_no, sent.seg_size).unwrap(),
+            Address::from_public_key(key.verifying_key()));
+        server.abort();
+    }
+
     #[test]
     fn stage_client_signer() {
         let signer = fleet_stage_client::Signer::from_hex(&"07".repeat(32)).unwrap();

@@ -347,7 +347,7 @@ async fn an_owner_creates_a_native_app_with_its_policy_in_one_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_app_with_pods_takes_a_policy_as_its_next_revision_which_its_pods_move_to() {
-    use super::super::pod_lifecycle::{agents_spec, pods_node};
+    use super::super::pod_lifecycle::pods_node;
     let (dir, c, _, policy, request) = policy_setup_with_inventory("docker", |_| {}).await;
     let ns = request.execution.namespace.clone();
     let mut c = Arc::try_unwrap(c).ok().unwrap();
@@ -432,7 +432,7 @@ async fn an_app_with_pods_takes_a_policy_as_its_next_revision_which_its_pods_mov
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pod_chooses_bound() {
-    use super::super::pod_lifecycle::{agents_spec, pods_node};
+    use super::super::pod_lifecycle::pods_node;
     let (dir, c, _, policy, request) = policy_setup_with_inventory("docker", |_| {}).await;
     let ns = request.execution.namespace.clone();
     let mut c = Arc::try_unwrap(c).ok().unwrap();
