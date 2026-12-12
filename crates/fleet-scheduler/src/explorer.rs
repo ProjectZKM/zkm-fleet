@@ -418,6 +418,19 @@ fn run_state(j: &Job) -> Option<&'static str> {
     }
 }
 
+/// The GPU time a run has used: from its start to its finish, or to `now` while it runs. An
+/// ended run that never recorded its finish (a `lost` one) counts none, since when it stopped
+/// using its GPUs is unknown.
+fn gpu_ms(j: &Job, now: u64) -> f64 {
+    let Some(start) = ms(j.started_at()) else { return 0.0 };
+    let end = match ms(j.finished_at()) {
+        Some(finish) => finish,
+        None if run_state(j) == Some("running") => now,
+        None => return 0.0,
+    };
+    j.gpus() * end.saturating_sub(start) as f64
+}
+
 const RUN_STATES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
 
 /// A job's state as the page names it.
@@ -475,10 +488,8 @@ async fn summary(State(e): State<Arc<Explorer>>) -> Response {
         let batch = |label: &str| {
             let mine: Vec<&Job> = runs.iter().filter(|(l, _)| l == label).map(|(_, j)| j).collect();
             let count = |state: &str| mine.iter().filter(|j| run_state(j) == Some(state)).count();
-            let gpu_ms: f64 = mine.iter().filter_map(|j| {
-                let (s, f) = (ms(j.started_at())?, ms(j.finished_at()).unwrap_or_else(now_ms));
-                Some(j.gpus() * f.saturating_sub(s) as f64)
-            }).sum();
+            let now = now_ms();
+            let gpu_ms: f64 = mine.iter().map(|j| gpu_ms(j, now)).sum();
             json!({"label": label, "runs": mine.len(), "succeeded": count("succeeded"), "failed": count("failed"),
                 "active": count("queued") + count("running"),
                 "runs_24h": mine.iter().filter(|j| ms(j.submitted_at()).is_some_and(|c| c >= since)).count(),
@@ -922,5 +933,16 @@ mod tests {
         assert_eq!(second.iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), ["run-2", "run-1"]);
         let (failed, next) = run_page(runs, Some("failed"), None, 2);
         assert_eq!((failed.len(), next), (1, None));
+    }
+
+    #[test]
+    fn run_gpu_time() {
+        // 2 GPUs each: a finished run counts its run time, a running one counts up to now and a
+        // lost one without a finish time counts nothing.
+        let now = 10_000_000;
+        assert_eq!(gpu_ms(&run("r-1", "succeeded", Some("m"), Some(1_000.0), Some(1_060.0)), now), 120_000.0);
+        assert_eq!(gpu_ms(&run("r-2", "running", Some("m"), Some(9_000.0), None), now), 2_000_000.0);
+        assert_eq!(gpu_ms(&run("r-3", "lost", Some("m"), Some(1_000.0), None), now), 0.0);
+        assert_eq!(gpu_ms(&run("r-4", "waiting_quota", None, None, None), now), 0.0);
     }
 }
