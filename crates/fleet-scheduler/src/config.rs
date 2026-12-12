@@ -84,8 +84,16 @@ pub struct ExplorerBatch {
     /// The namespace's name (or id).
     pub namespace: String,
     pub batch: String,
-    /// The batch's public name; its namespace and name are never shown.
-    pub label: String,
+    /// The batch's public name (default: the batch's own name); its namespace never shows.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl ExplorerBatch {
+    /// The name the page shows it by.
+    pub fn shown(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.batch)
+    }
 }
 
 impl ExplorerConfig {
@@ -108,8 +116,8 @@ impl ExplorerConfig {
         }
         let mut batches = std::collections::HashSet::new();
         for b in &self.batches {
-            anyhow::ensure!(named(&b.label, 32), "explorer label {:?} must be 1-32 printable characters", b.label);
-            anyhow::ensure!(labels.insert(b.label.as_str()), "explorer label {} is given twice", b.label);
+            anyhow::ensure!(named(b.shown(), 64), "explorer label {:?} must be 1-64 printable characters", b.shown());
+            anyhow::ensure!(labels.insert(b.shown()), "explorer label {} is given twice", b.shown());
             anyhow::ensure!(batches.insert((b.namespace.as_str(), b.batch.as_str())), "explorer lists batch {}/{} twice", b.namespace, b.batch);
         }
         let mut names = std::collections::HashSet::new();
@@ -301,6 +309,7 @@ mod tests {
         assert!(with("  listen: 0.0.0.0:9300\n  apps: []\n").is_err());
         let batch = "  batches:\n    - {namespace: zkm, batch: ziren-gpu-perf, label: Mandate}\n";
         assert!(with(&format!("  listen: 0.0.0.0:9300\n{batch}")).is_ok(), "batches alone");
+        assert!(with("  listen: 0.0.0.0:9300\n  batches:\n    - {namespace: zkm, batch: ziren-gpu-perf}\n").is_ok(), "a batch by its own name");
         assert!(with(&format!("  listen: 0.0.0.0:9300\n{app}{batch}")).unwrap_err().to_string().contains("twice"), "a batch's label is an app's");
         assert!(with("  listen: nowhere\n  apps: []\n").is_err());
         let twice = "  apps:\n    - {namespace: a, app: x, label: X}\n    - {namespace: b, app: y, label: X}\n";
