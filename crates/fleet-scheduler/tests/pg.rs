@@ -657,7 +657,7 @@ async fn disabling_a_disabled_app_keeps_when_it_was_disabled() {
 
 /// The explorer's queries answer in Postgres exactly as in memory.
 #[tokio::test]
-async fn explorer_queries_match_the_memory_store() {
+async fn explorer_queries_match() {
     use fleet_scheduler::store::{MemoryStore, AppRef};
     let Some(url) = url() else { return; };
     let admin = PgPool::connect(&url).await.unwrap();

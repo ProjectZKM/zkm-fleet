@@ -32,6 +32,7 @@ use crate::config::ExplorerConfig;
 use crate::fleet::now_ms;
 use crate::store::{AppRef, ProofJob, ProofJobState};
 use crate::workloads::WorkloadController;
+use fleet_proto::model::v1::NodeStatus;
 use fleet_proto::models::kind_name;
 
 const INDEX: &str = include_str!("../explorer/index.html");
@@ -243,41 +244,45 @@ impl Explorer {
 
     /// The machines proving for the listed apps now, or that proved for them since `since`.
     async fn provers(&self, listed: &[Listed], since: u64) -> anyhow::Result<Vec<Value>> {
+        let refs: Vec<AppRef> = listed.iter().map(|l| l.app.clone()).collect();
+        let totals = self.w.fleet().store.node_totals(&refs, since).await?;
+        Ok(self.tally(listed, &self.w.fleet().status().nodes, &totals))
+    }
+
+    /// The provers as shown, from the live nodes and what they did. A machine is counted
+    /// only by its nodes that serve a listed app: its GPUs, readiness and work for any other
+    /// app are never shown, nor is it shown at all for them alone.
+    fn tally(&self, listed: &[Listed], nodes: &[NodeStatus], totals: &[crate::store::NodeTotals]) -> Vec<Value> {
         #[derive(Default)]
-        struct Prover { gpus: u32, nodes: u32, ready: bool, busy: bool, draining: u32, serves: bool,
+        struct Prover { gpus: u32, nodes: u32, ready: bool, busy: bool, draining: u32,
             apps: BTreeSet<String>, proofs: u64, failed: u64, cycles: u64, prove_ms: u64 }
         let labels: HashMap<String, &str> = listed.iter()
             .map(|l| (crate::placement::app_key(&l.app.0, &l.app.1), l.label.as_str())).collect();
         let by_app: HashMap<&AppRef, &str> = listed.iter().map(|l| (&l.app, l.label.as_str())).collect();
-        let refs: Vec<AppRef> = listed.iter().map(|l| l.app.clone()).collect();
-        let nodes = self.w.fleet().status().nodes;
-        let machines: HashMap<String, String> = nodes.iter().map(|n| (n.name.clone(), n.machine.clone())).collect();
-        let name = |node: &str, machine: Option<&str>| self.agent(node, machine);
+        // Every node's machine, to name the machine a finished job ran on (never shown).
+        let machines: HashMap<&str, &str> = nodes.iter().map(|n| (n.name.as_str(), n.machine.as_str())).collect();
         let mut out: BTreeMap<String, Prover> = BTreeMap::new();
-        for n in &nodes {
-            let p = out.entry(name(&n.name, Some(&n.machine))).or_default();
+        for n in nodes {
+            let Some(label) = n.app.as_ref().and_then(|a| labels.get(a)) else { continue };
+            let p = out.entry(self.agent(&n.name, Some(&n.machine))).or_default();
             p.gpus += n.gpus;
             p.nodes += 1;
             p.ready |= n.ready;
             p.busy |= n.busy.is_some();
             p.draining += u32::from(n.draining);
-            if let Some(label) = n.app.as_ref().and_then(|a| labels.get(a)) {
-                p.serves = true;
-                p.apps.insert((*label).to_owned());
-            }
+            p.apps.insert((*label).to_owned());
         }
-        for t in self.w.fleet().store.node_totals(&refs, since).await? {
-            let p = out.entry(name(&t.node, machines.get(&t.node).map(String::as_str))).or_default();
-            p.serves = true;
-            if let Some(label) = by_app.get(&(t.namespace.clone(), t.app.clone())) {
-                p.apps.insert((*label).to_owned());
-            }
+        for t in totals {
+            let Some(label) = by_app.get(&(t.namespace.clone(), t.app.clone())) else { continue };
+            let p = out.entry(self.agent(&t.node, machines.get(t.node.as_str()).copied())).or_default();
+            p.apps.insert((*label).to_owned());
             p.proofs += t.proofs;
             p.failed += t.failed;
             p.cycles += t.cycles;
             p.prove_ms += t.prove_ms;
         }
-        let mut shown: Vec<Value> = out.into_iter().filter(|(_, p)| p.serves).map(|(agent, p)| {
+        // "offline": no node of the machine serves a listed app now.
+        let mut shown: Vec<Value> = out.into_iter().map(|(agent, p)| {
             let status = if p.nodes == 0 { "offline" } else if p.busy { "proving" }
                 else if p.draining == p.nodes { "draining" } else if p.ready { "idle" } else { "starting" };
             let ended = p.proofs + p.failed;
@@ -290,7 +295,7 @@ impl Explorer {
         }).collect();
         // By public name: the order of the internal names would hint at them.
         shown.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-        Ok(shown)
+        shown
     }
 }
 
@@ -504,7 +509,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_explorer_shows_only_the_listed_apps_and_nothing_private() {
+    async fn explorer_hides_private() {
         let (_dir, url, private) = explorer().await;
 
         let (status, body) = get(&format!("{url}/api/v1/summary")).await;
@@ -566,7 +571,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_operator_names_a_prover_publicly() {
+    async fn prover_public_name() {
         let (_dir, url, _) = explorer_with("provers:\n  gpu-box-7: Ziren GPU 1\n", ROOMY).await;
         let (_, body) = get(&format!("{url}/api/v1/provers")).await;
         assert!(body.contains("Ziren GPU 1") && !body.contains("gpu-box-7"), "{body}");
@@ -575,7 +580,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anyone_costs_the_store_at_most_the_limits() {
+    async fn store_cost_limits() {
         // Two answers a second at most, and none of them kept past 300 ms.
         let tight = Limits { keep: Duration::from_millis(300), at_once: 1, per_second: 2.0, wait: Duration::from_millis(200) };
         let (_dir, url, _) = explorer_with("", tight).await;
@@ -601,7 +606,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_page_runs_only_its_own_script() {
+    async fn explorer_page_csp() {
         let (_dir, url, _) = explorer().await;
         let r = reqwest::get(format!("{url}/")).await.unwrap();
         let csp = r.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_owned();
@@ -611,5 +616,35 @@ mod tests {
         let post = reqwest::Client::new().post(format!("{url}/api/v1/summary")).send().await.unwrap();
         assert_eq!(post.status(), 405, "it answers GETs only");
         assert!(!SCRIPT.contains("innerHTML"), "the page draws data as text only");
+    }
+
+    #[tokio::test]
+    async fn unlisted_nodes_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg: SchedulerConfig = serde_yaml::from_str(&format!("data_dir: {}\ncluster_token_file: unused\n", dir.path().display())).unwrap();
+        let fleet = Scheduler::new(cfg, Arc::new(MemoryStore::default()), "cluster".into());
+        let ns = "ab".repeat(16);
+        let cfg: ExplorerConfig = serde_yaml::from_str("listen: 127.0.0.1:0\napps:\n  - {namespace: x, app: mandate, label: Mandate}\n").unwrap();
+        let e = Explorer {
+            w: Arc::new(WorkloadController::new(fleet, "cluster".into()).unwrap()), cfg, names: names_key("t"), limits: ROOMY,
+            kept: Mutex::new(HashMap::new()), making: tokio::sync::Semaphore::new(1), budget: Mutex::new((1.0, Instant::now())),
+        };
+        let listed = [Listed { app: (ns.clone(), "mandate".into()), label: "Mandate".into() }];
+        let node = |name: &str, machine: &str, app: &str, gpus: u32, busy: bool| NodeStatus {
+            id: name.into(), name: name.into(), machine: machine.into(), gpus, ready: true,
+            app: Some(crate::placement::app_key(&ns, app)), busy: busy.then(|| "p-other".into()), ..Default::default()
+        };
+        let nodes = [
+            node("m1-a", "machine-one", "mandate", 1, false),
+            node("m1-b", "machine-one", "private-app", 4, true),
+            node("m2-a", "machine-two", "private-app", 2, true),
+        ];
+        let unlisted = crate::store::NodeTotals { node: "m2-a".into(), namespace: ns.clone(), app: "private-app".into(), proofs: 9, ..Default::default() };
+        let shown = e.tally(&listed, &nodes, &[unlisted]);
+        assert_eq!(shown.len(), 1, "a machine serving only unlisted apps is not shown: {shown:?}");
+        let p = &shown[0];
+        assert_eq!((p["gpus"].as_u64(), p["status"].as_str(), p["proofs"].as_u64()), (Some(1), Some("idle"), Some(0)),
+            "only the listed app's node counts: not the busy private one's GPUs or work: {p}");
+        assert_eq!(p["apps"], json!(["Mandate"]));
     }
 }
