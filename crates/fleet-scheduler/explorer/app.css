@@ -78,10 +78,10 @@ tbody tr:last-child th { border-bottom: 0; }
 .chip { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--mono); text-transform: uppercase;
   letter-spacing: .04em; border-radius: 20px; padding: 3px 10px; }
 .chip::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.st-proven, .st-idle { color: var(--accent); background: var(--accent-soft); }
-.st-proving { color: #000; background: var(--text); }
+.st-proven, .st-idle, .st-succeeded { color: var(--accent); background: var(--accent-soft); }
+.st-proving, .st-running { color: #000; background: var(--text); }
 .st-failed, .st-draining { color: var(--bad); background: rgba(255, 122, 107, .13); }
-.st-queued, .st-offline, .st-starting { color: var(--muted); background: rgba(145, 145, 145, .14); }
+.st-queued, .st-offline, .st-starting, .st-cancelled { color: var(--muted); background: rgba(145, 145, 145, .14); }
 
 .pager { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }
 .pager .pill:first-of-type { margin-left: auto; }

@@ -1,10 +1,14 @@
-//! The public explorer: what the provers of the apps an operator lists (`explorer.apps`) have
-//! proven, on a listener of its own (`explorer.listen`), for anyone and with no token.
+//! The public explorer: what the provers of the apps and batches an operator lists
+//! (`explorer.apps`, `explorer.batches`) have done, on a listener of its own (`explorer.listen`),
+//! for anyone and with no token.
 //!
-//! It answers GETs only, and only about the listed apps: an app that is not listed is never
-//! shown nor counted. Of a job it shows the app's label, the program, the proof kind, state,
-//! cycles, times, attempts and the prover's public name; never its owner, namespace, tag,
-//! client id, inputs, outputs or error text. A prover is never shown by its machine's, agent's
+//! It answers GETs only, and only about what is listed: an app or batch that is not listed is
+//! never shown nor counted. Of a proof job it shows the app's label, the program, the proof
+//! kind, state, cycles, times, attempts and the prover's public name; never its owner,
+//! namespace, tag, client id, inputs, outputs or error text. Of a batch run it shows the
+//! batch's label, a pseudonym for the run, its state, GPUs, times and prover; never its id,
+//! owner, request, logs or error text. A listed app that proves outside Fleet's proof jobs
+//! still shows its provers, by their live deployments. A prover is never shown by its machine's, agent's
 //! or node's name: by the name `explorer.provers` gives it, else by a pseudonym keyed with a
 //! secret only the scheduler holds, so that guessing a machine's name cannot confirm it.
 //!
@@ -31,8 +35,8 @@ use sha2::{Digest, Sha256};
 use crate::config::ExplorerConfig;
 use crate::fleet::now_ms;
 use crate::store::{AppRef, ProofJob, ProofJobState};
-use crate::workloads::WorkloadController;
-use fleet_proto::model::v1::NodeStatus;
+use crate::workloads::{Deployed, WorkloadController};
+use fleet_proto::model::v1::{Job, NodeStatus};
 use fleet_proto::models::kind_name;
 
 const INDEX: &str = include_str!("../explorer/index.html");
@@ -108,6 +112,7 @@ fn limited(w: Arc<WorkloadController>, cfg: ExplorerConfig, names: [u8; 32], lim
         .route("/api/v1/proofs/:id", get(proof))
         .route("/api/v1/provers", get(provers))
         .route("/api/v1/daily", get(daily))
+        .route("/api/v1/runs", get(runs))
         .with_state(state)
         .layer(axum::middleware::map_response(secure))
 }
@@ -132,11 +137,51 @@ async fn secure(mut r: Response) -> Response {
 impl Explorer {
     /// The listed apps whose namespace exists, in the configured order.
     fn listed(&self) -> Vec<Listed> {
+        self.resolve(self.cfg.apps.iter().map(|a| (&a.namespace, &a.app, &a.label)))
+    }
+
+    /// The listed batches whose namespace exists, in the configured order; `app` is the batch.
+    fn listed_batches(&self) -> Vec<Listed> {
+        self.resolve(self.cfg.batches.iter().map(|b| (&b.namespace, &b.batch, &b.label)))
+    }
+
+    fn resolve<'a>(&self, items: impl Iterator<Item = (&'a String, &'a String, &'a String)>) -> Vec<Listed> {
         let namespaces = self.w.fleet().namespaces();
-        self.cfg.apps.iter().filter_map(|a| {
-            let ns = namespaces.iter().find(|n| n.name == a.namespace).or_else(|| namespaces.iter().find(|n| n.id == a.namespace))?;
-            Some(Listed { app: (ns.id.clone(), a.app.clone()), label: a.label.clone() })
+        items.filter_map(|(namespace, name, label)| {
+            let ns = namespaces.iter().find(|n| n.name == *namespace).or_else(|| namespaces.iter().find(|n| n.id == *namespace))?;
+            Some(Listed { app: (ns.id.clone(), name.clone()), label: label.clone() })
         }).collect()
+    }
+
+    /// The listed batches' runs that are shown, each with its batch's label.
+    fn runs(&self, batches: &[Listed]) -> Vec<(String, Job)> {
+        let refs: Vec<AppRef> = batches.iter().map(|l| l.app.clone()).collect();
+        self.w.batch_jobs(&refs).into_iter().filter(|j| run_state(j).is_some()).filter_map(|j| {
+            let label = batches.iter().find(|l| l.app.0 == j.namespace && l.app.1 == j.batch)?.label.clone();
+            Some((label, j))
+        }).collect()
+    }
+
+    /// A run's public id: a pseudonym keyed like the provers', since its own id is the
+    /// submitter's choice.
+    fn run_id(&self, j: &Job) -> String {
+        let digest = Sha256::new().chain_update(self.names).chain_update(b"run\0").chain_update(j.id.as_bytes()).finalize();
+        format!("run-{}", &hex::encode(digest)[..12])
+    }
+
+    fn run_value(&self, label: &str, j: &Job) -> Value {
+        let (created, started, finished) = (ms(j.submitted_at()), ms(j.started_at()), ms(j.finished_at()));
+        json!({
+            "id": self.run_id(j),
+            "batch": label,
+            "state": run_state(j),
+            "gpus": j.gpus(),
+            "created_ms": created,
+            "started_ms": started,
+            "finished_ms": finished,
+            "run_ms": started.zip(finished).map(|(s, f)| f.saturating_sub(s)),
+            "prover": j.worker.as_deref().map(|w| self.public_name(w)),
+        })
     }
 
     /// The answer kept for `key` while it is fresh, else `make`'s, kept, within the limits:
@@ -242,20 +287,22 @@ impl Explorer {
         })
     }
 
-    /// The machines proving for the listed apps now, or that proved for them since `since`.
+    /// The machines proving for the listed apps and batches now, or that worked for them
+    /// since `since`.
     async fn provers(&self, listed: &[Listed], since: u64) -> anyhow::Result<Vec<Value>> {
         let refs: Vec<AppRef> = listed.iter().map(|l| l.app.clone()).collect();
         let totals = self.w.fleet().store.node_totals(&refs, since).await?;
-        Ok(self.tally(listed, &self.w.fleet().status().nodes, &totals))
+        let work = Work { deployed: self.w.deployed(&refs), runs: self.runs(&self.listed_batches()), since };
+        Ok(self.tally(listed, &self.w.fleet().status().nodes, &totals, &work))
     }
 
     /// The provers as shown, from the live nodes and what they did. A machine is counted
     /// only by its nodes that serve a listed app: its GPUs, readiness and work for any other
     /// app are never shown, nor is it shown at all for them alone.
-    fn tally(&self, listed: &[Listed], nodes: &[NodeStatus], totals: &[crate::store::NodeTotals]) -> Vec<Value> {
+    fn tally(&self, listed: &[Listed], nodes: &[NodeStatus], totals: &[crate::store::NodeTotals], work: &Work) -> Vec<Value> {
         #[derive(Default)]
-        struct Prover { gpus: u32, nodes: u32, ready: bool, busy: bool, draining: u32,
-            apps: BTreeSet<String>, proofs: u64, failed: u64, cycles: u64, prove_ms: u64 }
+        struct Prover { gpus: f64, nodes: u32, ready: bool, busy: bool, running: bool, draining: u32, proves: bool,
+            apps: BTreeSet<String>, proofs: u64, failed: u64, cycles: u64, prove_ms: u64, runs: u64 }
         let labels: HashMap<String, &str> = listed.iter()
             .map(|l| (crate::placement::app_key(&l.app.0, &l.app.1), l.label.as_str())).collect();
         let by_app: HashMap<&AppRef, &str> = listed.iter().map(|l| (&l.app, l.label.as_str())).collect();
@@ -265,8 +312,9 @@ impl Explorer {
         for n in nodes {
             let Some(label) = n.app.as_ref().and_then(|a| labels.get(a)) else { continue };
             let p = out.entry(self.agent(&n.name, Some(&n.machine))).or_default();
-            p.gpus += n.gpus;
+            p.gpus += f64::from(n.gpus);
             p.nodes += 1;
+            p.proves = true;
             p.ready |= n.ready;
             p.busy |= n.busy.is_some();
             p.draining += u32::from(n.draining);
@@ -276,21 +324,58 @@ impl Explorer {
             let Some(label) = by_app.get(&(t.namespace.clone(), t.app.clone())) else { continue };
             let p = out.entry(self.agent(&t.node, machines.get(t.node.as_str()).copied())).or_default();
             p.apps.insert((*label).to_owned());
+            p.proves = true;
             p.proofs += t.proofs;
             p.failed += t.failed;
             p.cycles += t.cycles;
             p.prove_ms += t.prove_ms;
         }
-        // "offline": no node of the machine serves a listed app now.
+        // A listed app's deployment that no proof replica above stands for: an app that proves
+        // outside Fleet's proof jobs, shown by what it runs on.
+        for d in &work.deployed {
+            let Some(label) = by_app.get(&(d.namespace.clone(), d.app.clone())) else { continue };
+            let p = out.entry(d.worker.clone()).or_default();
+            if p.apps.contains(*label) && p.proves {
+                continue;
+            }
+            p.apps.insert((*label).to_owned());
+            if d.state != "offline" {
+                p.gpus += d.gpus;
+                p.nodes += 1;
+                p.running |= d.state == "running";
+            }
+        }
+        // The listed batches' runs: those running now, and those that ended since `since`.
+        for (label, j) in &work.runs {
+            let Some(worker) = j.worker.as_deref() else { continue };
+            let state = run_state(j);
+            let ended = ms(j.finished_at()).is_some_and(|f| f >= work.since);
+            if state != Some("running") && !ended {
+                continue;
+            }
+            let p = out.entry(worker.to_owned()).or_default();
+            p.apps.insert(label.clone());
+            if state == Some("running") {
+                p.gpus += j.gpus();
+                p.nodes += 1;
+                p.running = true;
+            } else {
+                p.runs += 1;
+            }
+        }
+        // "offline": nothing of the machine serves a listed app or batch now.
         let mut shown: Vec<Value> = out.into_iter().map(|(agent, p)| {
-            let status = if p.nodes == 0 { "offline" } else if p.busy { "proving" }
+            let status = if p.nodes == 0 { "offline" } else if p.busy { "proving" } else if p.running { "running" }
                 else if p.draining == p.nodes { "draining" } else if p.ready { "idle" } else { "starting" };
             let ended = p.proofs + p.failed;
+            // Proof figures only for a machine with proof jobs: the others prove outside them.
+            let proving = |v: Value| if p.proves { v } else { Value::Null };
             json!({
                 "name": self.public_name(&agent), "status": status, "gpus": p.gpus, "apps": p.apps,
-                "proofs": p.proofs, "failed": p.failed, "cycles": p.cycles,
+                "proofs": proving(json!(p.proofs)), "failed": proving(json!(p.failed)), "cycles": proving(json!(p.cycles)),
                 "mean_prove_ms": (p.proofs > 0).then(|| p.prove_ms / p.proofs),
                 "success_rate": (ended > 0).then(|| p.proofs as f64 / ended as f64),
+                "runs": p.runs,
             })
         }).collect();
         // By public name: the order of the internal names would hint at them.
@@ -298,6 +383,37 @@ impl Explorer {
         shown
     }
 }
+
+/// What the provers page reads besides the proof replicas and proof jobs.
+struct Work {
+    /// The listed apps' deployments.
+    deployed: Vec<Deployed>,
+    /// The listed batches' shown runs, each with its batch's label.
+    runs: Vec<(String, Job)>,
+    since: u64,
+}
+
+/// Seconds since the epoch, as batch records keep them, in milliseconds.
+fn ms(secs: Option<f64>) -> Option<u64> {
+    secs.filter(|s| *s >= 0.0).map(|s| (s * 1000.0) as u64)
+}
+
+/// A batch run's state as the page names it; `None`: it is not shown, since it ended without
+/// ever running (refused, or cancelled while queued).
+fn run_state(j: &Job) -> Option<&'static str> {
+    let ran = j.started_at().is_some();
+    match j.state() {
+        "succeeded" => Some("succeeded"),
+        "failed" | "lost" | "cancelled" if !ran => None,
+        "failed" | "lost" => Some("failed"),
+        "cancelled" => Some("cancelled"),
+        "running" => Some("running"),
+        _ if ran => Some("running"),
+        _ => Some("queued"),
+    }
+}
+
+const RUN_STATES: [&str; 5] = ["queued", "running", "succeeded", "failed", "cancelled"];
 
 /// A job's state as the page names it.
 fn public_state(s: ProofJobState) -> &'static str {
@@ -348,6 +464,20 @@ async fn summary(State(e): State<Arc<Explorer>>) -> Response {
         }).collect();
         let sum = |t: &crate::store::JobTotals, f: fn(&crate::store::AppTotals) -> u64| t.apps.iter().map(f).sum::<u64>();
         let online: Vec<&Value> = provers.iter().filter(|p| p["status"] != "offline").collect();
+        let batches = e.listed_batches();
+        let runs = e.runs(&batches);
+        let batch = |label: &str| {
+            let mine: Vec<&Job> = runs.iter().filter(|(l, _)| l == label).map(|(_, j)| j).collect();
+            let count = |state: &str| mine.iter().filter(|j| run_state(j) == Some(state)).count();
+            let gpu_ms: f64 = mine.iter().filter_map(|j| {
+                let (s, f) = (ms(j.started_at())?, ms(j.finished_at()).unwrap_or_else(now_ms));
+                Some(j.gpus() * f.saturating_sub(s) as f64)
+            }).sum();
+            json!({"label": label, "runs": mine.len(), "succeeded": count("succeeded"), "failed": count("failed"),
+                "active": count("queued") + count("running"),
+                "runs_24h": mine.iter().filter(|j| ms(j.submitted_at()).is_some_and(|c| c >= since)).count(),
+                "gpu_hours": (gpu_ms / 3_600_000.0 * 10.0).round() / 10.0})
+        };
         Ok(json!({
             "title": e.cfg.title.as_deref().unwrap_or("Prover Explorer"),
             "apps": apps,
@@ -355,7 +485,10 @@ async fn summary(State(e): State<Arc<Explorer>>) -> Response {
             "active": sum(&all, |a| a.active),
             "proofs_24h": sum(&day, |a| a.proofs), "failed_24h": sum(&day, |a| a.failed), "cycles_24h": sum(&day, |a| a.cycles),
             "provers": provers.len(), "provers_online": online.len(),
-            "gpus_online": online.iter().map(|p| p["gpus"].as_u64().unwrap_or(0)).sum::<u64>(),
+            "gpus_online": online.iter().map(|p| p["gpus"].as_f64().unwrap_or(0.0)).sum::<f64>(),
+            "batches": batches.iter().map(|b| batch(&b.label)).collect::<Vec<_>>(),
+            "runs": runs.len(),
+            "runs_24h": runs.iter().filter(|(_, j)| ms(j.submitted_at()).is_some_and(|c| c >= since)).count(),
             "at_ms": now_ms(),
         }))
     }).await
@@ -398,6 +531,53 @@ async fn proofs(State(e): State<Arc<Explorer>>, Query(q): Query<BTreeMap<String,
             "next": next,
         }))
     }).await
+}
+
+/// The listed batches' newest runs, in `batch` (a label) and `state` if given, older than the
+/// `before` cursor (`created_ms.id`).
+async fn runs(State(e): State<Arc<Explorer>>, Query(q): Query<BTreeMap<String, String>>) -> Response {
+    let listed = e.listed_batches();
+    let batches: Vec<&Listed> = match q.get("batch").filter(|b| !b.is_empty()) {
+        Some(label) => match listed.iter().find(|l| &l.label == label) {
+            Some(l) => vec![l],
+            None => return refused("no such batch"),
+        },
+        None => listed.iter().collect(),
+    };
+    let state = match q.get("state").filter(|s| !s.is_empty()) {
+        Some(s) => match RUN_STATES.iter().find(|v| *v == s) {
+            Some(s) => Some(*s),
+            None => return refused("state is one of queued, running, succeeded, failed and cancelled"),
+        },
+        None => None,
+    };
+    let before = match q.get("before").filter(|b| !b.is_empty()) {
+        Some(b) => match b.split_once('.').and_then(|(ms, id)| Some((ms.parse::<u64>().ok()?, id)))
+            .filter(|(_, id)| id.len() <= 64 && fleet_proto::artifacts::is_safe_id(id)) {
+            Some((ms, id)) => Some((ms, id.to_owned())),
+            None => return refused("before is the next cursor of an earlier page"),
+        },
+        None => None,
+    };
+    let limit = q.get("limit").and_then(|n| n.parse::<usize>().ok()).unwrap_or(PAGE).clamp(1, PAGE_MOST);
+    let key = format!("runs {:?} {:?} {:?} {limit}", batches.iter().map(|l| &l.label).collect::<Vec<_>>(), state, before);
+    let chosen: Vec<Listed> = batches.iter().map(|l| Listed { app: l.app.clone(), label: l.label.clone() }).collect();
+    e.clone().kept(key, || async move {
+        let shown: Vec<Value> = e.runs(&chosen).iter().map(|(label, j)| e.run_value(label, j)).collect();
+        let (page, next) = run_page(shown, state, before, limit);
+        Ok(json!({"runs": page, "next": next}))
+    }).await
+}
+
+/// One page of runs, newest first: those in `state`, older than `before`, and the next page's
+/// cursor when there may be one.
+fn run_page(mut runs: Vec<Value>, state: Option<&str>, before: Option<(u64, String)>, limit: usize) -> (Vec<Value>, Option<String>) {
+    let at = |v: &Value| (v["created_ms"].as_u64().unwrap_or(0), v["id"].as_str().unwrap_or("").to_owned());
+    runs.retain(|v| state.is_none_or(|s| v["state"] == s) && before.as_ref().is_none_or(|b| at(v) < *b));
+    runs.sort_by_key(|v| std::cmp::Reverse(at(v)));
+    runs.truncate(limit);
+    let next = (runs.len() == limit).then(|| runs.last().map(|v| { let (c, id) = at(v); format!("{c}.{id}") })).flatten();
+    (runs, next)
 }
 
 async fn proof(State(e): State<Arc<Explorer>>, Path(id): Path<String>) -> Response {
@@ -640,11 +820,95 @@ mod tests {
             node("m2-a", "machine-two", "private-app", 2, true),
         ];
         let unlisted = crate::store::NodeTotals { node: "m2-a".into(), namespace: ns.clone(), app: "private-app".into(), proofs: 9, ..Default::default() };
-        let shown = e.tally(&listed, &nodes, &[unlisted]);
+        let work = Work { deployed: vec![], runs: vec![], since: 0 };
+        let shown = e.tally(&listed, &nodes, &[unlisted], &work);
         assert_eq!(shown.len(), 1, "a machine serving only unlisted apps is not shown: {shown:?}");
         let p = &shown[0];
-        assert_eq!((p["gpus"].as_u64(), p["status"].as_str(), p["proofs"].as_u64()), (Some(1), Some("idle"), Some(0)),
+        assert_eq!((p["gpus"].as_f64(), p["status"].as_str(), p["proofs"].as_u64()), (Some(1.0), Some("idle"), Some(0)),
             "only the listed app's node counts: not the busy private one's GPUs or work: {p}");
         assert_eq!(p["apps"], json!(["Mandate"]));
+    }
+
+    /// An explorer with no apps' proof jobs, for what `tally` makes of deployments and runs.
+    fn bare(yaml: &str) -> (tempfile::TempDir, Explorer) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg: SchedulerConfig = serde_yaml::from_str(&format!("data_dir: {}\ncluster_token_file: unused\n", dir.path().display())).unwrap();
+        let fleet = Scheduler::new(cfg, Arc::new(MemoryStore::default()), "cluster".into());
+        let e = Explorer {
+            w: Arc::new(WorkloadController::new(fleet, "cluster".into()).unwrap()), cfg: serde_yaml::from_str(yaml).unwrap(),
+            names: names_key("t"), limits: ROOMY,
+            kept: Mutex::new(HashMap::new()), making: tokio::sync::Semaphore::new(1), budget: Mutex::new((1.0, Instant::now())),
+        };
+        (dir, e)
+    }
+
+    fn run(id: &str, state: &str, worker: Option<&str>, started: Option<f64>, finished: Option<f64>) -> Job {
+        Job {
+            id: id.into(), namespace: "ns".into(), batch: "perf".into(), owner: "ab".repeat(20), worker: worker.map(Into::into),
+            request: json!({"gpus": 2.0, "command": "secret command"}).into(),
+            status: json!({"state": state, "submitted_at": 1_000.0, "started_at": started, "finished_at": finished,
+                "error": "secret detail"}).into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_and_app_provers() {
+        let (_dir, e) = bare("listen: 127.0.0.1:0\napps:\n  - {namespace: x, app: goat, label: GOAT}\n");
+        let listed = [Listed { app: ("ns".into(), "goat".into()), label: "GOAT".into() }];
+        let deployed = |app: &str, worker: &str, state| Deployed {
+            namespace: "ns".into(), app: app.into(), worker: worker.into(), gpus: 4.0, state,
+        };
+        let now = now_ms() as f64 / 1000.0;
+        let work = Work {
+            // GOAT proves outside Fleet's proof jobs; an unlisted app's deployment is never shown.
+            deployed: vec![deployed("goat", "machine-g", "running"), deployed("private", "machine-x", "running")],
+            runs: vec![
+                ("Perf".into(), run("r-1", "running", Some("machine-b"), Some(now - 60.0), None)),
+                ("Perf".into(), run("r-2", "succeeded", Some("machine-b"), Some(now - 600.0), Some(now - 300.0))),
+                ("Perf".into(), run("r-3", "succeeded", Some("machine-c"), Some(1_000.0), Some(2_000.0))),
+            ],
+            since: now_ms() - DAY_MS,
+        };
+        let shown = e.tally(&listed, &[], &[], &work);
+        let by: HashMap<String, &Value> = shown.iter().map(|p| (p["apps"][0].as_str().unwrap().to_owned(), p)).collect();
+        assert_eq!(shown.len(), 2, "GOAT's machine and the batch's running one, not the old run's: {shown:?}");
+        let goat = by["GOAT"];
+        assert_eq!((goat["status"].as_str(), goat["gpus"].as_f64()), (Some("running"), Some(4.0)), "{goat}");
+        assert!(goat["proofs"].is_null() && goat["cycles"].is_null(), "no proof figures for proofs Fleet never saw: {goat}");
+        let perf = by["Perf"];
+        assert_eq!((perf["status"].as_str(), perf["gpus"].as_f64(), perf["runs"].as_u64()), (Some("running"), Some(2.0), Some(1)), "{perf}");
+        let body = serde_json::to_string(&shown).unwrap();
+        assert!(!body.contains("machine-") && !body.contains("private"), "{body}");
+    }
+
+    #[test]
+    fn run_shown_public() {
+        let (_dir, e) = bare("listen: 127.0.0.1:0\nbatches:\n  - {namespace: x, batch: perf, label: Perf}\n");
+        // A run that ended without running is not shown; one that ran shows no id, owner,
+        // request or error of its own.
+        assert_eq!(run_state(&run("r-0", "failed", None, None, Some(2.0))), None);
+        assert_eq!(run_state(&run("r-0", "cancelled", None, None, Some(2.0))), None);
+        assert_eq!(run_state(&run("r-0", "waiting_quota", None, None, None)), Some("queued"));
+        let v = e.run_value("Perf", &run("rep-gpu-c124-4c81ebf0", "failed", Some("machine-b"), Some(1_500.0), Some(1_501.5)));
+        assert_eq!((v["state"].as_str(), v["run_ms"].as_u64(), v["created_ms"].as_u64()), (Some("failed"), Some(1_500), Some(1_000_000)));
+        let body = v.to_string();
+        for secret in ["rep-gpu", "machine-b", "secret", "abab"] {
+            assert!(!body.contains(secret), "{secret}: {body}");
+        }
+        assert!(v["id"].as_str().unwrap().starts_with("run-"));
+    }
+
+    #[test]
+    fn run_paging() {
+        let runs: Vec<Value> = (0..5u64).map(|n| json!({"id": format!("run-{n}"), "created_ms": 100 + n / 2, "state": if n == 4 { "failed" } else { "succeeded" }})).collect();
+        let (first, next) = run_page(runs.clone(), None, None, 2);
+        assert_eq!(first.iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), ["run-4", "run-3"]);
+        let next = next.unwrap();
+        let (ms, id) = next.split_once('.').unwrap();
+        let (second, _) = run_page(runs.clone(), None, Some((ms.parse().unwrap(), id.into())), 2);
+        assert_eq!(second.iter().map(|v| v["id"].as_str().unwrap()).collect::<Vec<_>>(), ["run-2", "run-1"]);
+        let (failed, next) = run_page(runs, Some("failed"), None, 2);
+        assert_eq!((failed.len(), next), (1, None));
     }
 }

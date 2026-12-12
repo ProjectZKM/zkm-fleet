@@ -325,3 +325,49 @@ impl WorkloadController {
         Ok(out)
     }
 }
+
+/// A live deployment of an app, as the public explorer reads it (`explorer.rs`).
+pub(crate) struct Deployed {
+    pub namespace: String,
+    pub app: String,
+    /// Its machine agent: internal, shown only by its public name.
+    pub worker: String,
+    pub gpus: f64,
+    /// `running`, `starting` or `offline`.
+    pub state: &'static str,
+}
+
+impl WorkloadController {
+    /// The enabled deployments of `apps`, each (namespace id, app): where, with what and how.
+    pub(crate) fn deployed(&self, apps: &[(String, String)]) -> Vec<Deployed> {
+        let i = self.inner.read();
+        i.deployments.values()
+            .filter(|d| !d.disabled && !super::scaling::retiring(&i, d)
+                && apps.iter().any(|(n, a)| d.entry().namespace() == n && d.entry().app() == a))
+            .map(|d| {
+                let entry = d.entry();
+                let worker = i.workers.get(&d.worker).filter(|w| now() - w.seen < 30.0 && !w.ended);
+                let observed = worker.and_then(|w| w.report.entry(entry.name()));
+                let state = if worker.is_none() {
+                    "offline"
+                } else if worker.is_some_and(|w| w.report.ready) && observed.is_some_and(|e| e.ready() && !e.disabled()) {
+                    "running"
+                } else {
+                    "starting"
+                };
+                Deployed {
+                    namespace: entry.namespace().to_owned(), app: entry.app().to_owned(), worker: d.worker.clone(),
+                    gpus: entry.gpus_or_default() * entry.replicas() as f64, state,
+                }
+            })
+            .collect()
+    }
+
+    /// The jobs of `batches`, each (namespace id, batch), but purged ones.
+    pub(crate) fn batch_jobs(&self, batches: &[(String, String)]) -> Vec<Job> {
+        self.inner.read().jobs.values()
+            .filter(|j| !j.purged && batches.iter().any(|(n, b)| j.namespace == *n && j.batch == *b))
+            .cloned()
+            .collect()
+    }
+}

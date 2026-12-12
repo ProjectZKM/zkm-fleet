@@ -205,12 +205,14 @@ the scheduler writes the apps it places. SDK clients use their app's endpoint;
 
 ## Public explorer
 
-The scheduler can serve a public explorer of the proofs some apps have made, for
-anyone and with no token: the totals, proofs per day, the latest proofs (state, program,
-kind, cycles, times, the prover that proved it) and the provers. It reads the
-scheduler's own records when asked, so it adds no database, table or indexer.
+The scheduler can serve a public explorer of the proofs some apps have made and the
+runs of some batches, for anyone and with no token: the totals, proofs per day, the
+latest proofs (state, program, kind, cycles, times, the prover that proved it), the
+latest batch runs and the provers. It reads the scheduler's own records when asked, so
+it adds no database, table or indexer.
 
-List the apps it shows in `fleet.yaml`; an app not listed is never shown nor counted:
+List the apps and batches it shows in `fleet.yaml`; one not listed is never shown nor
+counted:
 
 ```yaml
 explorer:
@@ -220,13 +222,22 @@ explorer:
     - {namespace: clawup-mandate, app: clawup-mandate-prover, label: Mandate}
     - {namespace: NAMESPACE, app: APP, label: GOAT}
     - {namespace: ethproofs, app: ethproofs-z4, label: EthProofs}
+  batches:                          # optional
+    - {namespace: zkm, batch: ziren-gpu-perf, label: Ziren GPU perf}
   provers:                          # optional public names, by machine agent name
     gpu-node-1: Ziren GPU 1
 ```
 
-`namespace` is the namespace's name (or id). The page shows each app by its `label`:
-never its namespace or name, nor any job's owner, client id, inputs, outputs or error
-text. A request refused before it ran is not shown.
+`namespace` is the namespace's name (or id). The page shows each app and batch by its
+`label`: never its namespace or name, nor any job's owner, client id, inputs, outputs or
+error text. A request refused before it ran is not shown.
+
+A listed app's provers are its live deployments as well as the machines of its proof
+jobs. An app that proves outside Fleet's proof jobs, such as a container app, shows its
+machines, GPUs and state, with no proof figures. A batch run shows its state, GPUs,
+times and prover under a pseudonym such as `run-3f9a2c1d0b4e`, never its own id (the
+submitter's choice), request, logs or error; one that ended without ever running is
+not shown.
 
 A prover is never shown by its machine's, agent's or node's name: by its name in
 `provers`, else by a pseudonym such as `prover-3f9a2c1d`. The pseudonym is the same
@@ -258,10 +269,11 @@ nothing else of the scheduler's.
 | Path | Answers |
 |---|---|
 | `/` | The page (with `/app.js`, `/app.css`, `/logo.svg`) |
-| `/api/v1/summary` | Totals, all time and the last 24 hours, by app and in all |
+| `/api/v1/summary` | Totals, all time and the last 24 hours, by app, by batch and in all |
 | `/api/v1/proofs?app=LABEL&state=STATE&before=CURSOR&limit=N` | The newest proofs (`state`: `queued`, `proving`, `proven` or `failed`; `limit` up to 100); `next` is the next page's `before` |
 | `/api/v1/proofs/ID` | One proof, by its internal id (`p-…`) |
-| `/api/v1/provers` | The machines proving for the listed apps, with what each did in the last 24 hours |
+| `/api/v1/runs?batch=LABEL&state=STATE&before=CURSOR&limit=N` | The listed batches' newest runs (`state`: `queued`, `running`, `succeeded`, `failed` or `cancelled`; `limit` up to 100); `next` is the next page's `before` |
+| `/api/v1/provers` | The machines proving for the listed apps and batches, with what each did in the last 24 hours |
 | `/api/v1/daily?days=N` | Proofs and cycles per UTC day and app, up to 90 days |
 
 ## Logs and recovery

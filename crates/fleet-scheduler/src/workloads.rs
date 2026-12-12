@@ -2981,6 +2981,7 @@ mod scaling;
 
 #[path = "workloads_views.rs"]
 mod views;
+pub(crate) use views::Deployed;
 
 #[path = "workloads_records.rs"]
 mod records;

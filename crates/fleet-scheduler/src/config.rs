@@ -57,7 +57,11 @@ pub struct ExplorerConfig {
     #[serde(default)]
     pub title: Option<String>,
     /// The apps it shows. An app not listed is never shown, nor counted.
+    #[serde(default)]
     pub apps: Vec<ExplorerApp>,
+    /// The batches whose runs it shows. A batch not listed is never shown, nor counted.
+    #[serde(default)]
+    pub batches: Vec<ExplorerBatch>,
     /// Public names of provers, by their machine agent's name. A prover not named here is
     /// shown by a pseudonym; its own name never is.
     #[serde(default)]
@@ -74,6 +78,16 @@ pub struct ExplorerApp {
     pub label: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplorerBatch {
+    /// The namespace's name (or id).
+    pub namespace: String,
+    pub batch: String,
+    /// The batch's public name; its namespace and name are never shown.
+    pub label: String,
+}
+
 impl ExplorerConfig {
     fn validate(&self, others: &[&str]) -> anyhow::Result<()> {
         let listen: std::net::SocketAddr = self.listen.parse()
@@ -82,7 +96,7 @@ impl ExplorerConfig {
             anyhow::ensure!(other.parse::<std::net::SocketAddr>().ok().is_none_or(|o| o.port() != listen.port()),
                 "explorer.listen must be a port of its own, not {other}'s");
         }
-        anyhow::ensure!(!self.apps.is_empty(), "explorer.apps lists no app");
+        anyhow::ensure!(!self.apps.is_empty() || !self.batches.is_empty(), "explorer lists no app and no batch");
         let named = |s: &str, most: usize| !s.trim().is_empty() && s.chars().count() <= most && !s.chars().any(char::is_control);
         anyhow::ensure!(self.title.as_deref().is_none_or(|t| named(t, 64)), "explorer.title must be 1-64 printable characters");
         let mut labels = std::collections::HashSet::new();
@@ -91,6 +105,12 @@ impl ExplorerConfig {
             anyhow::ensure!(named(&a.label, 32), "explorer label {:?} must be 1-32 printable characters", a.label);
             anyhow::ensure!(labels.insert(a.label.as_str()), "explorer label {} is given twice", a.label);
             anyhow::ensure!(apps.insert((a.namespace.as_str(), a.app.as_str())), "explorer lists {}/{} twice", a.namespace, a.app);
+        }
+        let mut batches = std::collections::HashSet::new();
+        for b in &self.batches {
+            anyhow::ensure!(named(&b.label, 32), "explorer label {:?} must be 1-32 printable characters", b.label);
+            anyhow::ensure!(labels.insert(b.label.as_str()), "explorer label {} is given twice", b.label);
+            anyhow::ensure!(batches.insert((b.namespace.as_str(), b.batch.as_str())), "explorer lists batch {}/{} twice", b.namespace, b.batch);
         }
         let mut names = std::collections::HashSet::new();
         for name in self.provers.values() {
@@ -279,6 +299,9 @@ mod tests {
         assert!(with(&format!("  listen: 0.0.0.0:9300\n{app}")).is_ok());
         assert!(with(&format!("  listen: 0.0.0.0:9191\n{app}")).unwrap_err().to_string().contains("port of its own"));
         assert!(with("  listen: 0.0.0.0:9300\n  apps: []\n").is_err());
+        let batch = "  batches:\n    - {namespace: zkm, batch: ziren-gpu-perf, label: Mandate}\n";
+        assert!(with(&format!("  listen: 0.0.0.0:9300\n{batch}")).is_ok(), "batches alone");
+        assert!(with(&format!("  listen: 0.0.0.0:9300\n{app}{batch}")).unwrap_err().to_string().contains("twice"), "a batch's label is an app's");
         assert!(with("  listen: nowhere\n  apps: []\n").is_err());
         let twice = "  apps:\n    - {namespace: a, app: x, label: X}\n    - {namespace: b, app: y, label: X}\n";
         assert!(with(&format!("  listen: 0.0.0.0:9300\n{twice}")).unwrap_err().to_string().contains("twice"));
