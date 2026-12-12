@@ -1002,15 +1002,21 @@ impl WorkloadController {
             let duplicate = instances.iter().filter(|other| other.execution.namespace == instance.execution.namespace
                 && other.execution.allocation_id == instance.execution.allocation_id
                 && other.execution.node_id == instance.execution.node_id).count() != 1;
-            if !duplicate && probe.validate_runtime_instances().is_ok()
-                && report.entry(&instance.entry_name).is_some_and(|e| e.0.get("runtime_error").is_none()) {
+            let refused = if duplicate { Some("another instance has its allocation".to_owned()) } else {
+                probe.validate_runtime_instances().err().map(|e| e.to_string())
+                    .or_else(|| report.entry(&instance.entry_name).is_none_or(|e| e.0.get("runtime_error").is_some())
+                        .then(|| "its app's entry has a runtime error".to_owned()))
+            };
+            let Some(refused) = refused else {
                 report.runtime_instances.push(instance.clone());
-            } else {
-                if let Some(entry) = report.apps.iter_mut().find(|e| Entry(e).name() == instance.entry_name) {
-                    entry["ready"] = json!(false);
-                }
-                tracing::warn!(worker = worker_id, entry = %instance.entry_name, "quarantined invalid runtime observation");
+                continue;
+            };
+            // A pod's instance is its own: its app's other pods on the node stay reachable.
+            if let Some(entry) = report.apps.iter_mut().find(|e| Entry(e).name() == instance.entry_name && Entry(e).pods().is_none()) {
+                entry["ready"] = json!(false);
             }
+            tracing::warn!(worker = worker_id, entry = %instance.entry_name, allocation = %instance.execution.allocation_id,
+                generation = instance.execution.generation, reason = %refused, "quarantined invalid runtime observation");
         }
         for entry in &mut report.apps {
             let reference = Entry(entry).namespace_reference()

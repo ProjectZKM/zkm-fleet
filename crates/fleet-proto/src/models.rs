@@ -207,10 +207,13 @@ impl NodeReport {
             anyhow::ensure!(instance.native_observation_base64.as_ref().is_none_or(|v| !v.is_empty() && v.len() <= 21848), "invalid native observation size");
             let e = &instance.execution;
             let entry = self.entry(&instance.entry_name).ok_or_else(|| anyhow::anyhow!("runtime instance has no app"))?;
-            anyhow::ensure!(instance.native_observation_base64.is_none() || entry.native_access(), "native observation requires an access-policy allocation");
+            // A pod is bound by its own launch, not by its app's entry on the node, which its
+            // node made once: the scheduler admits a pod's native launch only when it is bound.
+            let native = entry.native_access() || entry.pods().is_some() && instance.native_observation_base64.is_some();
+            anyhow::ensure!(instance.native_observation_base64.is_none() || native, "native observation requires an access-policy allocation");
             // A native reservation reports exactly the devices its node claimed.
             let mut ids = std::collections::HashSet::new();
-            anyhow::ensure!(instance.gpu_ids.len() == if entry.native_access() { entry.gpus().unwrap_or(0.0) as usize } else { 0 }
+            anyhow::ensure!(instance.gpu_ids.len() == if native { entry.gpus().unwrap_or(0.0) as usize } else { 0 }
                 && instance.gpu_ids.iter().all(|id| !id.is_empty() && id.len() <= 64
                     && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') && ids.insert(id)),
                 "runtime GPU ids differ from the app's grant");
@@ -227,7 +230,7 @@ impl NodeReport {
             let expected: Vec<String> = entry.0["services"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
             // An unhealthy workload may retain only its declared management
             // endpoint so an administrator can repair this exact allocation.
-            anyhow::ensure!((entry.native_access() && !instance.ready && instance.services.is_empty())
+            anyhow::ensure!((native && !instance.ready && instance.services.is_empty())
                 || instance.services == expected || (instance.services == ["control"]
                 && expected.iter().any(|s| s == "control")), "runtime services differ from app manifest");
         }
@@ -862,7 +865,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn an_app_with_pods_may_name_a_bearer_env_for_its_unbound_pods_under_a_policy() {
+    fn pod_app_bearer_env() {
         let spec = json!({"kind":"app","image":"agent:1","port_base":0,"container_port":8080,"user":"1000:1000",
             "access_policy_sha256":"ab".repeat(32),"runtime":{"executor":"shim","driver":"docker"},
             "services":["chat"],"env":{"TOKEN":"x"},
@@ -1191,6 +1194,25 @@ mod tests {
         tcp["services"] = json!(["ssh","control"]); tcp["service_protocol"] = json!("tcp");
         tcp["health_path"] = json!("/"); tcp["health_tcp_banner"] = json!("SSH-2.0-");
         request(&tcp).validate().unwrap();
+    }
+
+    #[test]
+    fn pod_entry_native_reservation() {
+        // Its node made its entry before its app took a policy; a bound pod's launch is its own.
+        let report = |pods: bool| {
+            let mut app = json!({"name":"agents","app":"agents","namespace":"ns","kind":"app","replicas":0,"gpus":0,
+                "runtime":{"executor":"shim","driver":"docker"},"services":["chat"],"port_base":0,"container_port":8080});
+            let allocation = if pods { "a1" } else { "agents-0" };
+            if pods { app["pods"] = json!({"max":1,"disk_target":"/home/agent","shapes":{}}); } else { app["replicas"] = json!(1); }
+            let mut r = NodeReport { machine: "m".into(), apps: vec![app.into()], ..Default::default() };
+            r.runtime_instances = serde_json::from_value(json!([{"entry_name":"agents","ready":false,"services":[],
+                "native_observation_base64":"eA==",
+                "execution":{"namespace":"ns","workload":"agents","allocation_id":allocation,"lease_id":"l","generation":1,"node_id":"m"}}])).unwrap();
+            r
+        };
+        report(true).validate_runtime_instances().unwrap();
+        // A replica's app is bound only by its entry.
+        assert!(report(false).validate_runtime_instances().is_err());
     }
 
     #[test]

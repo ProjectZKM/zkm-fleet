@@ -114,11 +114,14 @@ impl Pod {
 /// What Fleet admits a policy-bound pod's launch on `worker` as, with the quota allocation
 /// it runs under: its pod's effective template with its own environment, its shape's limits
 /// and its disk, as the shim's own drivers run a pod. None unless pod `key` of app `entry`
-/// in `namespace` is to run on `worker`.
+/// in `namespace` is to run on `worker`, policy-bound.
 pub(super) fn native_pod_launch(i: &WorkloadState, worker: &str, entry: &str, namespace: &str, key: &str)
     -> Option<(Value, String)> {
     let m = i.pods.get(&pod_id(entry, key)).filter(|m| m.node == worker && m.namespace == namespace && m.desired == "running")?;
     let effective = pod_effective(&i.revisions.get(&m.revision)?.template, &m.launch);
+    if !Entry(&effective).native_access() {
+        return None;
+    }
     let pods = Entry(&effective).pods()?;
     let shape = pods.shape(&m.shape)?;
     let mut env = effective["env"].as_object().cloned().unwrap_or_default();
