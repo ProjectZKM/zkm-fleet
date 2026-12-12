@@ -58,7 +58,9 @@ function short(id, n) { return id && id.length > 2 * n + 1 ? id.slice(0, n) + "â
 function day(ms) { return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }); }
 function chip(state) { return el("span", { class: "chip st-" + state }, state[0].toUpperCase() + state.slice(1)); }
 function card(k, v, s) { return el("div", { class: "card" }, el("div", { class: "k" }, k), el("div", { class: "v" }, v), s ? el("div", { class: "s" }, s) : null); }
-function show(...nodes) { document.getElementById("main").replaceChildren(...nodes); }
+// Draws `nodes` as the page: an array among them is drawn as its elements, and null or
+// false as nothing (replaceChildren would draw either as text).
+function show(...nodes) { document.getElementById("main").replaceChildren(...nodes.flat().filter(n => n !== null && n !== undefined && n !== false)); }
 function failed(e) { show(el("p", { class: "error" }, e.message)); }
 
 function nav(route) {
