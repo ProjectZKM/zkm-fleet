@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/fleet-proto", "crates/fleet-scheduler", "crates/fleet-node", "crates/fleet-proof-app", "crates/fleet-ziren-node", "crates/fleetctl", "crates/fleet-mcp"]
-default-members = ["crates/fleet-proto", "crates/fleet-scheduler", "crates/fleet-node", "crates/fleet-proof-app", "crates/fleetctl", "crates/fleet-mcp"]
+members = ["crates/fleet-proto", "crates/fleet-scheduler", "crates/fleet-node", "crates/fleet-proof-app", "crates/fleet-ziren-node", "crates/fleetctl", "crates/fleet-mcp", "crates/fleet-stage-client"]
+default-members = ["crates/fleet-proto", "crates/fleet-scheduler", "crates/fleet-node", "crates/fleet-proof-app", "crates/fleetctl", "crates/fleet-mcp", "crates/fleet-stage-client"]
 resolver = "2"
 
 [workspace.package]
@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 fleet-proto = { path = "crates/fleet-proto" }
+fleet-stage-client = { path = "crates/fleet-stage-client" }
 
 anyhow = "1"
 http = "1"

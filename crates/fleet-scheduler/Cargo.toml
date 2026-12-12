@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 fleet-proto.workspace = true
+fleet-stage-client.workspace = true
 alloy-primitives.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

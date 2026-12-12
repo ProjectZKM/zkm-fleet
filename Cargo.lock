@@ -3068,6 +3068,7 @@ dependencies = [
  "clap",
  "fleet-proof-app",
  "fleet-proto",
+ "fleet-stage-client",
  "fleet-ziren-node",
  "futures-util",
  "hex",
@@ -3101,6 +3102,22 @@ dependencies = [
  "trusted-router-transport 0.1.0 (git+https://github.com/attestx/trusted-data-router?branch=main)",
  "trusted-shim",
  "uuid",
+]
+
+[[package]]
+name = "fleet-stage-client"
+version = "0.2.40"
+dependencies = [
+ "alloy-primitives",
+ "anyhow",
+ "hex",
+ "k256",
+ "prost 0.14.6",
+ "protoc-bin-vendored",
+ "tokio",
+ "tonic 0.14.9",
+ "tonic-prost",
+ "tonic-prost-build",
 ]
 
 [[package]]
