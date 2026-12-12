@@ -116,14 +116,8 @@ impl tonic::service::Interceptor for BearerTokenInterceptor {
     }
 }
 
-/// The message the SDK's network prover signs (EIP-191 personal message):
-/// `proof_id&block_no&seg_size`, or `proof_id&seg_size` without a block number.
-pub fn signed_message(proof_id: &str, block_no: Option<u64>, seg_size: u32) -> String {
-    match block_no {
-        Some(b) => format!("{proof_id}&{b}&{seg_size}"),
-        None => format!("{proof_id}&{seg_size}"),
-    }
-}
+/// The message a job's signature signs, as its callers' signer signs it.
+pub use fleet_stage_client::signed_message;
 
 /// Recovers the signer of a request signature as produced by the SDK.
 pub fn recover_signer(
@@ -183,6 +177,16 @@ mod tests {
         let sig = sign(&key, "p-1&0");
         let got = recover_signer(&sig, "p-2", None, 0).unwrap();
         assert_ne!(got, expected);
+    }
+
+    #[test]
+    fn stage_client_signer() {
+        let signer = fleet_stage_client::Signer::from_hex(&"07".repeat(32)).unwrap();
+        for (block_no, seg_size) in [(None, 0), (Some(42), 0), (Some(42), 22), (None, 22)] {
+            let sig = signer.sign("p-1", block_no, seg_size).unwrap();
+            assert_eq!(recover_signer(&sig, "p-1", block_no, seg_size).unwrap(), signer.address());
+            assert_ne!(recover_signer(&sig, "p-1", block_no, seg_size + 1).unwrap(), signer.address());
+        }
     }
 
 }

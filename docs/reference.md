@@ -666,6 +666,19 @@ SDK-driven apps keep the `GenerateProof`/`GetStatus` protocol:
 4. The client polls its endpoint, which checks the completion references and reads
    the proof and public values locally.
 
+A client that keeps its own job state, submitting a job and polling it later, can call
+its endpoint with the `fleet-stage-client` crate instead of the SDK's network prover. It
+has the `stage.v1` client types, built with a vendored `protoc` on tonic 0.14; `connect`,
+which sends the namespace token as a bearer over https (or plain http to a loopback
+address); and the job signer. Fleet refuses a job unless its `signature` is an EIP-191
+signature, by the key of the token's address, of `proof_id&seg_size`, or
+`proof_id&block_no&seg_size` with a block number, with the request's own values:
+`Signer::sign_request` sets it. A caller depends on it by git tag:
+
+```toml
+fleet-stage-client = { git = "https://github.com/ProjectZKM/zkm-fleet", tag = "vX.Y.Z" }  # a release tag
+```
+
 Each proof replica owns one GPU server and runs one proof at a time; a proof never
 spans servers. Every eligible replica and the app endpoint must reach the same app
 storage path: references are `file://`, with owner-managed shared mounts for

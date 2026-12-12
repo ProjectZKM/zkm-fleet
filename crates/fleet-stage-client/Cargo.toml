@@ -1,0 +1,22 @@
+[package]
+name = "fleet-stage-client"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Calls a Fleet proof endpoint (StageService): its client types and the job signer the scheduler checks"
+
+[dependencies]
+alloy-primitives.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+k256 = { version = "0.13", features = ["ecdsa"] }
+prost = "0.14"
+tonic = { version = "0.14", features = ["channel", "tls-ring", "tls-native-roots"] }
+tonic-prost = "0.14"
+
+[dev-dependencies]
+tokio.workspace = true
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-prost-build = "0.14"
