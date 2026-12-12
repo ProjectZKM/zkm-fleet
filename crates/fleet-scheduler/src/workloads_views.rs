@@ -3,7 +3,7 @@ use super::*;
 
 impl WorkloadController {
     /// Resolve a machine identity or proof replica to the machine-agent name.
-    fn machine_name(&self, replica: Option<&str>, machine: Option<&str>) -> Option<String> {
+    pub(crate) fn machine_name(&self, replica: Option<&str>, machine: Option<&str>) -> Option<String> {
         let proof_machine = replica.and_then(|id| {
             self.fleet
                 .status()

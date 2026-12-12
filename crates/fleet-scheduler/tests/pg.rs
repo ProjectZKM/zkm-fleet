@@ -654,3 +654,82 @@ async fn disabling_a_disabled_app_keeps_when_it_was_disabled() {
     assert_eq!(disabled_ms().await, None);
     admin.execute("DROP SCHEMA toggle CASCADE").await.unwrap();
 }
+
+/// The explorer's queries answer in Postgres exactly as in memory.
+#[tokio::test]
+async fn explorer_queries_match_the_memory_store() {
+    use fleet_scheduler::store::{MemoryStore, AppRef};
+    let Some(url) = url() else { return; };
+    let admin = PgPool::connect(&url).await.unwrap();
+    fresh_schema(&admin, "explorer").await;
+    let pg = PgStore::connect(&in_schema(&url, "explorer")).await.unwrap();
+    let memory = MemoryStore::default();
+    let (public, private) = ("12".repeat(16), "34".repeat(16));
+    for (id, name) in [(&public, "public"), (&private, "private")] {
+        let ns = Namespace { id: id.clone(), name: name.into(), ..Default::default() };
+        pg.add_namespace(&ns).await.unwrap();
+        memory.add_namespace(&ns).await.unwrap();
+    }
+    const DAY: u64 = 86_400_000;
+    let job = |id: &str, ns: &str, app: &str, state: ProofJobState, created_ms: u64, node: Option<&str>, attempts: u32| {
+        let proven = state == ProofJobState::Succeeded;
+        ProofJob {
+            id: id.into(), app: app.into(), owner: "ab".repeat(20), namespace: ns.into(), tag: String::new(),
+            client_id: id.into(), elf_id: if app == "goat" { "ef".repeat(32) } else { "cd".repeat(32) },
+            kind: ProofKind::Compressed as i32, priority: 0, state: state as i32,
+            fail_status: (state == ProofJobState::Failed).then_some(StageStatus::InternalError as i32),
+            error: String::new(), node: node.map(Into::into), attempts, failed_on: vec![],
+            cycles: if proven { 7 * created_ms % 1000 + 1 } else { 0 }, prove_ms: if proven { 500 } else { 0 }, created_ms,
+            started_ms: node.map(|_| created_ms + 1), finished_ms: state.is_terminal().then_some(created_ms + 2),
+            inputs: None, outputs: None,
+        }
+    };
+    let base = 20_000 * DAY;
+    let jobs = vec![
+        job("a1", &public, "mandate", ProofJobState::Succeeded, base, Some("n1"), 1),
+        job("a2", &public, "mandate", ProofJobState::Succeeded, base + 10, Some("n1"), 1),
+        job("a3", &public, "mandate", ProofJobState::Succeeded, base + 10, Some("n2"), 2),
+        job("a4", &public, "mandate", ProofJobState::Failed, base + DAY, Some("n2"), 2),
+        job("a5", &public, "mandate", ProofJobState::Failed, base + DAY, None, 0),
+        job("a6", &public, "mandate", ProofJobState::Running, base + 2 * DAY, Some("n1"), 1),
+        job("a7", &public, "mandate", ProofJobState::Queued, base + 2 * DAY + 5, None, 0),
+        job("g1", &public, "goat", ProofJobState::Succeeded, base + DAY + 3, Some("n2"), 1),
+        job("x1", &private, "mandate", ProofJobState::Succeeded, base + DAY, Some("n1"), 1),
+        job("x2", &public, "other", ProofJobState::Succeeded, base + DAY, Some("n1"), 1),
+    ];
+    for j in &jobs {
+        pg.upsert(j).await.unwrap();
+        memory.upsert(j).await.unwrap();
+    }
+    let apps: Vec<AppRef> = vec![(public.clone(), "mandate".into()), (public.clone(), "goat".into())];
+    for since in [0, base + DAY, base + 3 * DAY] {
+        let totals = pg.job_totals(&apps, since).await.unwrap();
+        assert_eq!(totals, memory.job_totals(&apps, since).await.unwrap(), "totals since {since}");
+        assert_eq!(pg.job_days(&apps, since).await.unwrap(), memory.job_days(&apps, since).await.unwrap(), "days since {since}");
+        assert_eq!(pg.node_totals(&apps, since).await.unwrap(), memory.node_totals(&apps, since).await.unwrap(), "nodes since {since}");
+    }
+    let all = pg.job_totals(&apps, 0).await.unwrap();
+    let mandate = all.apps.iter().find(|a| a.app == "mandate").unwrap();
+    assert_eq!((mandate.proofs, mandate.failed, mandate.active, all.programs), (3, 1, 2, 2), "the refusal a5 is not counted");
+    let days: Vec<(u64, String, u64)> = pg.job_days(&apps, 0).await.unwrap().into_iter().map(|d| (d.day, d.app, d.proofs)).collect();
+    assert_eq!(days, [(20_000, "mandate".to_string(), 3), (20_001, "goat".to_string(), 1)]);
+    // Pages walk every shown job once, newest first, ties broken by id.
+    for state in [None, Some(ProofJobState::Succeeded), Some(ProofJobState::Failed)] {
+        let (mut seen, mut before) = (Vec::new(), None);
+        loop {
+            let page = pg.job_page(&apps, state, before.clone(), 2).await.unwrap();
+            assert_eq!(page.iter().map(|j| &j.id).collect::<Vec<_>>(),
+                memory.job_page(&apps, state, before.clone(), 2).await.unwrap().iter().map(|j| &j.id).collect::<Vec<_>>());
+            let Some(last) = page.last() else { break };
+            before = Some((last.created_ms, last.id.clone()));
+            seen.extend(page.iter().map(|j| j.id.clone()));
+        }
+        let expected: Vec<String> = match state {
+            None => ["a7", "a6", "g1", "a4", "a3", "a2", "a1"].map(String::from).to_vec(),
+            Some(ProofJobState::Succeeded) => ["g1", "a3", "a2", "a1"].map(String::from).to_vec(),
+            _ => vec!["a4".to_string()],
+        };
+        assert_eq!(seen, expected, "{state:?}");
+    }
+    admin.execute("DROP SCHEMA explorer CASCADE").await.unwrap();
+}

@@ -41,6 +41,55 @@ pub struct SchedulerConfig {
     /// listener. Reuses data_dir for its private durable authorization ledger.
     #[serde(default)]
     pub policy_gateway: Option<PolicyGatewayConfig>,
+    /// The public explorer of the apps listed in it, on a listener of its own.
+    #[serde(default)]
+    pub explorer: Option<ExplorerConfig>,
+}
+
+/// The public explorer (`explorer.rs`): what the listed apps' provers have proven, for anyone,
+/// with no token. Only `listen` is meant to be reachable from outside, behind TLS.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplorerConfig {
+    /// Its own listener: it serves the explorer and nothing else of the scheduler's.
+    pub listen: String,
+    /// The page's name (default "Prover Explorer").
+    #[serde(default)]
+    pub title: Option<String>,
+    /// The apps it shows. An app not listed is never shown, nor counted.
+    pub apps: Vec<ExplorerApp>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplorerApp {
+    /// The namespace's name (or id).
+    pub namespace: String,
+    pub app: String,
+    /// The app's public name; its namespace and name are never shown.
+    pub label: String,
+}
+
+impl ExplorerConfig {
+    fn validate(&self, others: &[&str]) -> anyhow::Result<()> {
+        let listen: std::net::SocketAddr = self.listen.parse()
+            .map_err(|e| anyhow::anyhow!("explorer.listen must be a socket address: {e}"))?;
+        for other in others {
+            anyhow::ensure!(other.parse::<std::net::SocketAddr>().ok().is_none_or(|o| o.port() != listen.port()),
+                "explorer.listen must be a port of its own, not {other}'s");
+        }
+        anyhow::ensure!(!self.apps.is_empty(), "explorer.apps lists no app");
+        let named = |s: &str, most: usize| !s.trim().is_empty() && s.chars().count() <= most && !s.chars().any(char::is_control);
+        anyhow::ensure!(self.title.as_deref().is_none_or(|t| named(t, 64)), "explorer.title must be 1-64 printable characters");
+        let mut labels = std::collections::HashSet::new();
+        let mut apps = std::collections::HashSet::new();
+        for a in &self.apps {
+            anyhow::ensure!(named(&a.label, 32), "explorer label {:?} must be 1-32 printable characters", a.label);
+            anyhow::ensure!(labels.insert(a.label.as_str()), "explorer label {} is given twice", a.label);
+            anyhow::ensure!(apps.insert((a.namespace.as_str(), a.app.as_str())), "explorer lists {}/{} twice", a.namespace, a.app);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -190,6 +239,9 @@ impl SchedulerConfig {
                 if let Some(g) = &o.gateway { g.validate()?; }
             }
         }
+        if let Some(e) = &self.explorer {
+            e.validate(&[&self.http_addr, &self.control_addr])?;
+        }
         Ok(())
     }
 }
@@ -208,6 +260,21 @@ mod tests {
         let mut production = cfg("127.0.0.1:51001", "");
         production.database_url = Some("postgres://localhost/fleet".into());
         assert!(production.validate().is_err());
+    }
+
+    #[test]
+    fn the_explorer_needs_a_port_of_its_own_and_named_apps() {
+        let with = |explorer: &str| cfg("127.0.0.1:51001", &format!("explorer:\n{explorer}")).validate();
+        let app = "  apps:\n    - {namespace: proving, app: mandate, label: Mandate}\n";
+        assert!(with(&format!("  listen: 0.0.0.0:9300\n{app}")).is_ok());
+        assert!(with(&format!("  listen: 0.0.0.0:9191\n{app}")).unwrap_err().to_string().contains("port of its own"));
+        assert!(with("  listen: 0.0.0.0:9300\n  apps: []\n").is_err());
+        assert!(with("  listen: nowhere\n  apps: []\n").is_err());
+        let twice = "  apps:\n    - {namespace: a, app: x, label: X}\n    - {namespace: b, app: y, label: X}\n";
+        assert!(with(&format!("  listen: 0.0.0.0:9300\n{twice}")).unwrap_err().to_string().contains("twice"));
+        let unknown: Result<SchedulerConfig, _> = serde_yaml::from_str(
+            "data_dir: /tmp/fleet\ncluster_token_file: /tmp/cluster\nexplorer:\n  listen: 0.0.0.0:9300\n  apps: []\n  public: true\n");
+        assert!(unknown.is_err(), "an unknown explorer setting is refused");
     }
 
     #[test]
