@@ -358,6 +358,7 @@ async fn an_app_with_pods_takes_a_policy_as_its_next_revision_which_its_pods_mov
     ));
     let c = Arc::new(c);
     let mut node = pods_node(&ns);
+    node.runtime_capabilities.push("shim-network-v1".into());
     c.report("agents-node", "session", node.clone()).await.unwrap();
     let admin = |method: &'static str, path: String, body: Value| {
         let c = c.clone();
@@ -369,7 +370,7 @@ async fn an_app_with_pods_takes_a_policy_as_its_next_revision_which_its_pods_mov
             (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into())))
         }
     };
-    let (status, app) = admin("POST", format!("/apps?namespace={ns}"), json!({"name":"agents","spec":agents_spec()})).await;
+    let (status, app) = admin("POST", format!("/apps?namespace={ns}"), json!({"name":"agents","spec":bound_spec()})).await;
     assert_eq!(status, StatusCode::CREATED, "{app}");
     let pod_path = |key: &str| format!("/apps/agents/pods/{key}?namespace={ns}");
     assert_eq!(admin("PUT", pod_path("a1"), json!({"shape":"small"})).await.0, StatusCode::CREATED);
@@ -392,7 +393,7 @@ async fn an_app_with_pods_takes_a_policy_as_its_next_revision_which_its_pods_mov
     // Its pods' node must launch them bound and hand the disk of one that ran unbound over.
     let (status, refused) = admin("PUT", path.clone(), body.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-    for cap in ["shim-openshell-access-v1", "shim-openshell-provisioning-v1", fleet_proto::workload::POD_NATIVE_DISKS_CAPABILITY,
+    for cap in ["shim-openshell-access-v1", "shim-openshell-services-v1", fleet_proto::workload::POD_NATIVE_DISKS_CAPABILITY,
         fleet_proto::workload::POD_DISK_ADOPTION_CAPABILITY] {
         assert!(refused.as_str().unwrap().contains(&format!("agents-node, which holds its pods, lacks")), "{refused}");
         assert!(refused.as_str().unwrap().contains(cap), "{cap}: {refused}");
@@ -442,7 +443,8 @@ async fn a_pod_of_a_policy_bound_app_chooses_whether_it_is_bound() {
     ));
     let c = Arc::new(c);
     let mut node = pods_node(&ns);
-    node.runtime_capabilities.extend(["shim-openshell-access-v1", "shim-openshell-provisioning-v1",
+    node.runtime_capabilities.push("shim-network-v1".into());
+    node.runtime_capabilities.extend(["shim-openshell-access-v1", "shim-openshell-provisioning-v1", "shim-openshell-services-v1",
         fleet_proto::workload::POD_NATIVE_DISKS_CAPABILITY, fleet_proto::workload::POD_DISK_ADOPTION_CAPABILITY].map(String::from));
     c.report("agents-node", "session", node.clone()).await.unwrap();
     let admin = |method: &'static str, path: String, body: Value| {
@@ -454,7 +456,7 @@ async fn a_pod_of_a_policy_bound_app_chooses_whether_it_is_bound() {
             (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into())))
         }
     };
-    assert_eq!(admin("POST", format!("/apps?namespace={ns}"), json!({"name":"agents","spec":agents_spec()})).await.0, StatusCode::CREATED);
+    assert_eq!(admin("POST", format!("/apps?namespace={ns}"), json!({"name":"agents","spec":bound_spec()})).await.0, StatusCode::CREATED);
     let pod_path = |key: &str| format!("/apps/agents/pods/{key}?namespace={ns}");
     // Bound needs a policy to be bound to.
     let (status, refused) = admin("PUT", pod_path("a1"), json!({"shape":"small","bound":true})).await;
@@ -507,4 +509,87 @@ async fn a_pod_of_a_policy_bound_app_chooses_whether_it_is_bound() {
     // One that never started has no disk yet.
     let (status, now) = admin("PUT", pod_path("follows"), json!({"bound":false})).await;
     assert_eq!((status, &now["bound"]), (StatusCode::OK, &json!(false)), "{now}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bound_pod_drops_its_apps_bearer_env_and_a_policy_its_pods_cant_launch_under_is_refused() {
+    use super::super::pod_lifecycle::{agents_spec, pods_node};
+    let (dir, c, _, policy, request) = policy_setup_with_inventory("docker", |_| {}).await;
+    let ns = request.execution.namespace.clone();
+    let mut c = Arc::try_unwrap(c).ok().unwrap();
+    let p = Arc::get_mut(c.policy.as_mut().unwrap()).unwrap();
+    p.test_network(Arc::new(Network::default()));
+    p.openshell = Some(Arc::new(
+        crate::openshell::Launches::open(&dir.path().join("launches"), admission()).unwrap().with_control(Arc::new(Stock::default())),
+    ));
+    let c = Arc::new(c);
+    let mut node = pods_node(&ns);
+    node.runtime_capabilities.push("shim-network-v1".into());
+    node.runtime_capabilities.extend(["shim-openshell-access-v1", "shim-openshell-provisioning-v1", "shim-openshell-services-v1", "shim-private-env-v1", "shim-single-use-ingress-v1", "shim-openshell-ingress-v1",
+        fleet_proto::workload::ISOLATION_CAPABILITY, fleet_proto::workload::POD_NATIVE_DISKS_CAPABILITY,
+        fleet_proto::workload::POD_DISK_ADOPTION_CAPABILITY].map(String::from));
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let admin = |method: &'static str, path: String, body: Value| {
+        let c = c.clone();
+        async move {
+            let r = scale_call(c, "admin", method, &path, body).await;
+            let status = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into())))
+        }
+    };
+    let native = SandboxPolicy {
+        process: Some(protocol::sandbox::v1::ProcessPolicy { run_as_user: "1000".into(), run_as_group: "1000".into() }),
+        ..Default::default()
+    };
+    let body = json!({"policy": policy, "context": {}, "principal": "alice", "cost": 1,
+        "native_policy_base64": STANDARD.encode(native.encode_to_vec())});
+    // A chat service whose unbound pods get their token from the shim.
+    let mut spec = agents_spec();
+    spec["services"] = json!(["chat"]);
+    spec["env"] = json!({"TOKEN": "secret"});
+    spec["ingress"] = json!({"chat": {"paths": ["/v1/chat"], "methods": ["POST"], "bearer_env": "TOKEN", "single_use": true}});
+    assert_eq!(admin("POST", format!("/apps?namespace={ns}"), json!({"name":"agents","spec":spec})).await.0, StatusCode::CREATED);
+    let pod_path = |key: &str| format!("/apps/agents/pods/{key}?namespace={ns}");
+    let (status, unbound) = admin("PUT", pod_path("unbound"), json!({"shape":"small","bound":false})).await;
+    assert_eq!(status, StatusCode::CREATED, "{unbound}");
+    let (status, set) = admin("PUT", format!("/apps/agents/policy?namespace={ns}"), body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    let (status, bound) = admin("PUT", pod_path("bound"), json!({"shape":"small"})).await;
+    assert_eq!((status, &bound["bound"]), (StatusCode::CREATED, &json!(true)), "{bound}");
+    // A bound pod's caller sends its own Authorization; an unbound one's still gets the token.
+    let effective = |key: &str| {
+        let i = c.inner.lock();
+        let m = &i.pods[&format!("agents.{key}")];
+        fleet_proto::workload::pod_effective(&i.revisions[&m.revision].template, &m.launch)
+    };
+    let template = c.inner.lock().apps["agents"].spec.0.clone();
+    assert_eq!(template["ingress"]["chat"]["bearer_env"], json!("TOKEN"), "the app keeps it for its unbound pods");
+    assert_eq!(effective("bound")["ingress"]["chat"], json!({"paths": ["/v1/chat"], "methods": ["POST"], "single_use": true}));
+    assert_eq!(effective("unbound")["ingress"]["chat"]["bearer_env"], json!("TOKEN"));
+    // The bound launch is one the node and shim take.
+    let mut launch = effective("bound");
+    launch.as_object_mut().unwrap().retain(|k, _| !["name", "namespace"].contains(&k.as_str()));
+    fleet_proto::model::v1::RegisterAppRequest { name: "agents".into(), spec: launch.into(), ..Default::default() }
+        .validate().unwrap();
+
+    // An app whose pods can't launch bound is refused its policy, naming each pod.
+    let mut isolated = bound_spec();
+    isolated["isolation"] = json!({"read_only_root": true});
+    assert_eq!(admin("POST", format!("/apps?namespace={ns}"), json!({"name":"isolated","spec":isolated})).await.0, StatusCode::CREATED);
+    let (status, i1) = admin("PUT", format!("/apps/isolated/pods/i1?namespace={ns}"), json!({"shape":"small"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{i1}");
+    assert_eq!(admin("PUT", format!("/apps/isolated/pods/i2?namespace={ns}"), json!({"shape":"small","bound":false})).await.0, StatusCode::CREATED);
+    let (status, refused) = admin("PUT", format!("/apps/isolated/policy?namespace={ns}"), body).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let refused = refused.as_str().unwrap();
+    assert!(refused.contains("pod i1 can't launch policy-bound") && refused.contains("isolation"), "{refused}");
+    assert!(!refused.contains("pod i2"), "an unbound pod launches as before: {refused}");
+}
+
+/// An app with pods a bound launch can run: its pods serve an application service.
+fn bound_spec() -> Value {
+    let mut spec = super::super::pod_lifecycle::agents_spec();
+    spec["services"] = json!(["agent"]);
+    spec
 }

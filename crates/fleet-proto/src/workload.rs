@@ -381,7 +381,9 @@ pub fn validate_pod_launch(launch: &serde_json::Map<String, Value>) -> Result<()
 }
 
 /// What a pod runs: its app's template with the pod's own launch over it. A pod with
-/// `bound: false` runs unbound, without its template's policy and extensions.
+/// `bound: false` runs unbound, without its template's policy and extensions. A bound pod's
+/// ingress has no `bearer_env`: its caller sends its own `Authorization`, which the native
+/// path forwards and the application checks.
 pub fn pod_effective(template: &Value, launch: &serde_json::Map<String, Value>) -> Value {
     let mut effective = template.clone();
     if launch.get("bound") == Some(&Value::Bool(false)) {
@@ -403,6 +405,13 @@ pub fn pod_effective(template: &Value, launch: &serde_json::Map<String, Value>) 
             }
         } else {
             effective[key.as_str()] = value.clone();
+        }
+    }
+    if Entry(&effective).native_access() {
+        for rule in effective.get_mut("ingress").and_then(Value::as_object_mut).into_iter().flat_map(|i| i.values_mut()) {
+            if let Some(rule) = rule.as_object_mut() {
+                rule.remove("bearer_env");
+            }
         }
     }
     effective

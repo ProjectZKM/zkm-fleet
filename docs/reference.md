@@ -454,7 +454,13 @@ run the pod as its `user`: `process.run_as_user` and `run_as_group` are the pod'
 uid and gid, which own its disk, or the launch is refused. A policy-bound pod runs its
 image's own entrypoint and workdir (400 for `entrypoint` or `workdir`), and takes no
 `env_once` (400): Fleet launches it only as its record says. Its node also reports
-`shim-openshell-disks-v1`.
+`shim-openshell-disks-v1`. Its ingress rules have no `bearer_env`: its node holds no
+application credential, so its caller sends its own `Authorization`, which the native path
+forwards and the application checks. An app with pods may still name a `bearer_env` for its
+unbound pods, whose shim sends the token from their environment; a caller reads a pod's
+`bound` to know which it reaches, again after each start. A pod whose effective template a
+policy-bound launch can't run, as registering it as an app would refuse (its isolation,
+limits, services or ingress), is refused when it is set or started (409).
 
 **A pod that chooses.** A pod's launch may set `bound` (`fleetctl pod put --bound
 true|false`); without it, the pod follows its app. A pod with `bound: false` in a
@@ -476,7 +482,8 @@ pods makes its next revision: the app's template with the policy's native rules 
 with `revision: latest` (`fleetctl pod start APP KEY --latest`), and one on an older
 revision runs on unbound until then; a new pod is bound from the start. The policy is
 refused (409, naming each problem) unless it runs every pod it binds (each without
-`bound: false`) as that pod's `user`, and each node holding those reports what a policy-bound pod needs there, and
+`bound: false`) as that pod's `user`, each of those can launch policy-bound, and each
+node holding them reports what a policy-bound pod needs there, and
 `shim-openshell-disk-adoption-v1` where a pod has a disk from an unbound start. At its
 first policy-bound start, its node hands that disk over from the pod's unbound launch,
 which keys its disks apart from the native driver's, so the pod keeps its data. The

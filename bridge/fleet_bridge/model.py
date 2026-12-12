@@ -873,7 +873,9 @@ class AppSpec(Record):
                     or not pod and (not 0 < self.cpus <= 2**32 / 1000 or self.cpus != int(self.cpus)
                                     or not self.memory_gb or not 6 * 1024**2 <= self.memory_gb * 2**30 < 2**64)
                     # A native node holds no application credential: callers send their own.
-                    or any(rule.bearer_env for rule in self.ingress.values())
+                    # An app with pods may name one for its unbound pods; the scheduler drops it
+                    # from a bound pod's launch, and shim refuses a native launch with it.
+                    or not pod and any(rule.bearer_env for rule in self.ingress.values())
                     or self.volumes or self.shm_gb is not None
                     or any(v is not None for v in (self.entrypoint, self.workdir))
                     or not pod and (self.port_base is not None or self.user is not None)
