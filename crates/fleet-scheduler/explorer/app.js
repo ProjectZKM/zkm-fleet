@@ -68,8 +68,8 @@ function nav(route) {
 async function titled() {
   const s = await api("summary");
   if (s && s.title) {
-    document.getElementById("title").textContent = s.title;
     document.title = s.title;
+    document.querySelector(".brand").setAttribute("aria-label", s.title);
   }
   return s;
 }
@@ -123,7 +123,7 @@ async function home() {
     el("button", { type: "button", class: "pill", disabled: !view.cursors.length, onclick: () => { view.cursors.pop(); route(); } }, "Newer"),
     el("button", { type: "button", class: "pill", disabled: !page.next, onclick: () => { view.cursors.push(page.next); route(); } }, "Older"));
   show(
-    el("div", { class: "head" }, el("h1", {}, "Proofs"), el("span", { class: "lede" }, "What the fleet's public apps have proven.")),
+    el("div", { class: "head" }, el("h1", {}, "Proofs"), el("span", { class: "lede" }, "The latest proofs of the public apps.")),
     el("div", { class: "cards" },
       card("Total proofs", count(s.proofs), "+" + count(s.proofs_24h) + " in 24 h"),
       card("Total cycles", big(s.cycles), big(s.cycles_24h) + " in 24 h"),

@@ -23,8 +23,7 @@ th, .card .k, .fields .k, .steps .k, .legend, .axis {
 .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 24px; padding-top: 10px; padding-bottom: 10px; }
 .brand { display: flex; align-items: center; gap: 14px; color: var(--text); font: 500 17px var(--head); }
 /* The logo's own glow pads it 30 of its 106 units: let that padding overlap the bar. */
-.brand img { height: 64px; width: auto; margin: -12px -6px -12px -24px; }
-.brand span { padding-left: 14px; border-left: 1px solid var(--line); }
+.brand img { height: 64px; width: auto; margin: -12px 12px -12px -24px; }
 nav.main { display: flex; gap: 6px; }
 nav.main a { color: var(--text); font: 500 14px var(--mono); text-transform: uppercase; letter-spacing: .04em;
   padding: 8px 14px; border-radius: 20px; }
