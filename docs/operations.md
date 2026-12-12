@@ -218,20 +218,20 @@ counted:
 explorer:
   listen: 0.0.0.0:9300              # a port of its own; only the explorer answers on it
   title: Prover Explorer            # optional
-  apps:
+  apps:                             # each label is optional: it defaults to the name
     - {namespace: clawup-mandate, app: clawup-mandate-prover, label: Mandate}
     - {namespace: NAMESPACE, app: APP, label: GOAT}
     - {namespace: ethproofs, app: ethproofs-z4, label: EthProofs}
-  batches:                          # optional; label defaults to the batch's name
+  batches:                          # optional
     - {namespace: zkm, batch: ziren-gpu-perf}
   provers:                          # optional public names, by machine agent name
     gpu-node-1: Ziren GPU 1
 ```
 
-`namespace` is the namespace's name (or id). The page shows each app by its `label`
-and each batch by its `label` or else its own name: never a namespace or an app's name,
-nor any job's owner, client id, inputs, outputs or error text. A request refused before
-it ran is not shown.
+`namespace` is the namespace's name (or id). The page shows each app and batch by its
+optional `label`, or else by its own name: never a namespace, nor any job's owner,
+client id, inputs, outputs or error text. Labels and names shown must be unique, of 1-64
+printable characters. A request refused before it ran is not shown.
 
 A listed app's provers are its live deployments as well as the machines of its proof
 jobs. An app that proves outside Fleet's proof jobs, such as a container app, shows its
