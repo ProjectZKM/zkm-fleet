@@ -205,11 +205,12 @@ the scheduler writes the apps it places. SDK clients use their app's endpoint;
 
 ## Public explorer
 
-The scheduler can serve a public explorer of the proofs some apps have made and the
-runs of some batches, for anyone and with no token: the totals, proofs per day, the
-latest proofs (state, program, kind, cycles, times, the prover that proved it), the
-latest batch runs and the provers. It reads the scheduler's own records when asked, so
-it adds no database, table or indexer.
+The scheduler can serve a public explorer of some provers, for anyone and with no
+token. A prover is an app or a batch, and its jobs are the app's proofs or the batch's
+runs. The explorer shows the totals, proofs per day and the latest jobs of all listed
+provers in one list; the provers, each with a page of its own and its jobs; and a page
+for each job. It reads the scheduler's own records when asked,
+so it adds no database, table or indexer.
 
 List the apps and batches it shows in `fleet.yaml`; one not listed is never shown nor
 counted:
@@ -224,8 +225,6 @@ explorer:
     - {namespace: ethproofs, app: ethproofs-z4, label: EthProofs}
   batches:                          # optional
     - {namespace: zkm, batch: ziren-gpu-perf}
-  provers:                          # optional public names, by machine agent name
-    gpu-node-1: Ziren GPU 1
 ```
 
 `namespace` is the namespace's name (or id). The page shows each app and batch by its
@@ -233,17 +232,22 @@ optional `label`, or else by its own name: never a namespace, nor any job's owne
 client id, inputs, outputs or error text. Labels and names shown must be unique, of 1-64
 printable characters. A request refused before it ran is not shown.
 
-A listed app's provers are its live deployments as well as the machines of its proof
-jobs. An app that proves outside Fleet's proof jobs, such as a container app, shows its
-machines, GPUs and state, with no proof figures. A batch run shows its state, GPUs,
-times and prover under a pseudonym such as `run-3f9a2c1d0b4e`, never its own id (the
-submitter's choice), request, logs or error; one that ended without ever running is
-not shown.
+Each prover shows its status, GPUs and replicas now, and what it has done in all and in
+the last 24 hours:
 
-A prover is never shown by its machine's, agent's or node's name: by its name in
-`provers`, else by a pseudonym such as `prover-3f9a2c1d`. The pseudonym is the same
-across restarts but keyed with a secret derived from the cluster token, so guessing a
-machine's name cannot confirm it; a new cluster token renames every prover.
+- **An app** counts its live proof replicas and its deployments, so an app that proves
+  outside Fleet's proof jobs, such as a container app, still shows its status and GPUs,
+  with no proof figures. Its figures are its proof jobs': proofs, cycles, success rate
+  and mean prove time.
+- **A batch** counts its running runs as its replicas. Its figures are its runs':
+  succeeded runs, GPU hours, success rate and mean run time.
+
+No machine, node or agent is ever shown, named or counted on its own. Jobs share one set
+of states: `queued`, `running`, `succeeded`, `failed` and `cancelled` (runs only). A
+batch run shows under a pseudonym such as `run-3f9a2c1d0b4e`, never its own id (the
+submitter's choice), request, logs or error. The pseudonym is the same across restarts,
+keyed with a secret derived from the cluster token. A run that ended without ever
+running is not shown.
 
 What anyone can cost the database is capped whatever they ask: an answer is kept 10
 seconds, the answers not kept are made at most 2 at once (of the store's 8 connections)
@@ -271,10 +275,9 @@ nothing else of the scheduler's.
 |---|---|
 | `/` | The page (with `/app.js`, `/app.css`, `/logo.svg`) |
 | `/api/v1/summary` | Totals, all time and the last 24 hours, by app, by batch and in all |
-| `/api/v1/proofs?app=LABEL&state=STATE&before=CURSOR&limit=N` | The newest proofs (`state`: `queued`, `proving`, `proven` or `failed`; `limit` up to 100); `next` is the next page's `before` |
-| `/api/v1/proofs/ID` | One proof, by its internal id (`p-…`) |
-| `/api/v1/runs?batch=LABEL&state=STATE&before=CURSOR&limit=N` | The listed batches' newest runs (`state`: `queued`, `running`, `succeeded`, `failed` or `cancelled`; `limit` up to 100); `next` is the next page's `before` |
-| `/api/v1/provers` | The machines proving for the listed apps and batches, with what each did in the last 24 hours |
+| `/api/v1/jobs?prover=LABEL&state=STATE&before=CURSOR&limit=N` | The newest jobs, proofs and runs together, each with its `type` and `prover` (`state`: `queued`, `running`, `succeeded`, `failed` or `cancelled`; `limit` up to 100); `next` is the next page's `before` |
+| `/api/v1/jobs/ID` | One job: a proof by its internal id (`p-…`), a run by its pseudonym (`run-…`) |
+| `/api/v1/provers` | The listed apps and batches, with what each runs now and has done, in all and in the last 24 hours |
 | `/api/v1/daily?days=N` | Proofs and cycles per UTC day and app, up to 90 days |
 
 ## Logs and recovery

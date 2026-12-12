@@ -46,7 +46,7 @@ pub struct SchedulerConfig {
     pub explorer: Option<ExplorerConfig>,
 }
 
-/// The public explorer (`explorer.rs`): what the listed apps' provers have proven, for anyone,
+/// The public explorer (`explorer.rs`): what the listed provers (apps and batches) have done, for anyone,
 /// with no token. Only `listen` is meant to be reachable from outside, behind TLS.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,10 +62,6 @@ pub struct ExplorerConfig {
     /// The batches whose runs it shows. A batch not listed is never shown, nor counted.
     #[serde(default)]
     pub batches: Vec<ExplorerBatch>,
-    /// Public names of provers, by their machine agent's name. A prover not named here is
-    /// shown by a pseudonym; its own name never is.
-    #[serde(default)]
-    pub provers: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -123,12 +119,6 @@ impl ExplorerConfig {
             anyhow::ensure!(named(shown, 64), "explorer label {shown:?} must be 1-64 printable characters");
             anyhow::ensure!(shown_names.insert(shown), "explorer label {shown} is given twice");
             anyhow::ensure!(listed.insert((kind, namespace, name)), "explorer lists {kind} {namespace}/{name} twice");
-        }
-        let mut names = std::collections::HashSet::new();
-        for name in self.provers.values() {
-            anyhow::ensure!(named(name, 32), "explorer prover name {name:?} must be 1-32 printable characters");
-            anyhow::ensure!(!name.starts_with("prover-"), "explorer prover name {name} looks like a pseudonym");
-            anyhow::ensure!(names.insert(name.as_str()), "explorer prover name {name} is given twice");
         }
         Ok(())
     }
