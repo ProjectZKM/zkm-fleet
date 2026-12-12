@@ -22,3 +22,10 @@ control_tls:
 #   program_sha256: <sha256-of-elf>
 #   program_vkey: <vk.bytes32-from-the-same-build>
 # Its private ledger lives under data_dir/policy; retain it across upgrades.
+
+# The public explorer of the listed apps' proofs (docs/operations.md#public-explorer):
+# its own listener, with no token; put a TLS proxy in front of it.
+# explorer:
+#   listen: 0.0.0.0:9300
+#   apps:
+#     - {namespace: ethproofs, app: ethproofs-z4, label: EthProofs}

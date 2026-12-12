@@ -1890,6 +1890,7 @@ Proofs are submitted through the Ziren network SDK; MCP lists and inspects them.
 |---|---|
 | 8905 | The HTTPS gateway: the API, MCP, node heartbeats and the OpenShell gateway (`/openshell.*`). Nodes need outbound HTTPS (HTTP/2) to it; the scheduler's own listeners stay private behind it. `GATEWAY_BIND` in `compose.env` limits the interface. |
 | `127.0.0.1:9191` | The scheduler's HTTP API, for `fleetctl` on the control host |
+| 9300 (optional) | The [public explorer](operations.md#public-explorer), when `fleet.yaml` sets `explorer`; not published by the Compose file |
 | 51001, 17670, 8906, 50004, 8081 | Private to the Compose network: the scheduler's node gRPC and embedded OpenShell gateway, MCP, Trustee AS and the OpenShell gateway's health check |
 | `127.0.0.1:51012`, `51013` | GOAT's proof endpoint: SDK stage and HTTP, loopback only |
 

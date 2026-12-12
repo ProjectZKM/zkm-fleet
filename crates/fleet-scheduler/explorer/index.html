@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prover Explorer</title>
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600&amp;family=Inter:wght@400;500&amp;display=swap">
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="#/">
+      <img src="/logo.svg" alt="ZKM" width="80" height="52">
+      <span id="title">Prover Explorer</span>
+    </a>
+    <nav class="main" aria-label="Main">
+      <a href="#/" data-route="proofs">Proofs</a>
+      <a href="#/provers" data-route="provers">Provers</a>
+    </nav>
+    <form id="search" class="search" role="search">
+      <label for="q" class="hidden">Proof ID</label>
+      <input id="q" type="search" placeholder="Proof ID" autocomplete="off" spellcheck="false">
+    </form>
+  </div>
+</header>
+<main id="main" class="wrap" aria-live="polite"></main>
+<footer class="wrap foot">Proofs of the listed apps only. Owners, inputs and addresses are never shown. Updates every 15 s.</footer>
+</body>
+</html>

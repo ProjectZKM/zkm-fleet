@@ -203,6 +203,54 @@ can also configure batches in `etc/batches.yaml`, as apps in `etc/apps.yaml`, wh
 the scheduler writes the apps it places. SDK clients use their app's endpoint;
 `fleetctl` and MCP use the control-plane URL.
 
+## Public explorer
+
+The scheduler can serve a public explorer of the proofs some apps have made, for
+anyone and with no token: the totals, proofs per day, the latest proofs (state, program,
+kind, cycles, times, the machine that proved it) and the provers. It reads the
+scheduler's own records when asked (answers are kept 10 seconds), so it adds no
+database, table or indexer.
+
+List the apps it shows in `fleet.yaml`; an app not listed is never shown nor counted:
+
+```yaml
+explorer:
+  listen: 0.0.0.0:9300              # a port of its own; only the explorer answers on it
+  title: Prover Explorer            # optional
+  apps:
+    - {namespace: clawup-mandate, app: clawup-mandate-prover, label: Mandate}
+    - {namespace: NAMESPACE, app: APP, label: GOAT}
+    - {namespace: ethproofs, app: ethproofs-z4, label: EthProofs}
+```
+
+`namespace` is the namespace's name (or id). The page shows each app by its `label`:
+never its namespace or name, nor any job's owner, client id, inputs, outputs or error
+text. A request refused before it ran is not shown.
+
+The Compose file publishes only the API. To serve the explorer, publish its port on
+loopback with an override next to `docker-compose.yml`:
+
+```yaml
+# docker-compose.override.yml
+services:
+  scheduler:
+    ports:
+      - "127.0.0.1:9300:9300"
+```
+
+and put a TLS proxy in front of it for the public name (for example
+`prover.zkm.io`), forwarding every path to `127.0.0.1:9300`. Expose that port and
+nothing else of the scheduler's.
+
+| Path | Answers |
+|---|---|
+| `/` | The page (with `/app.js`, `/app.css`, `/logo.svg`) |
+| `/api/v1/summary` | Totals, all time and the last 24 hours, by app and in all |
+| `/api/v1/proofs?app=LABEL&state=STATE&before=CURSOR&limit=N` | The newest proofs (`state`: `queued`, `proving`, `proven` or `failed`; `limit` up to 100); `next` is the next page's `before` |
+| `/api/v1/proofs/ID` | One proof, by its internal id (`p-…`) |
+| `/api/v1/provers` | The machines proving for the listed apps, with what each did in the last 24 hours |
+| `/api/v1/daily?days=N` | Proofs and cycles per UTC day and app, up to 90 days |
+
 ## Logs and recovery
 
 Read a replica's or pod's log from anywhere with control-plane access. `fleetctl app

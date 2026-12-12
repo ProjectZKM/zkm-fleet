@@ -1,5 +1,6 @@
 pub mod config;
 pub mod control;
+pub mod explorer;
 pub mod fleet;
 pub mod http;
 pub mod placement;
@@ -121,6 +122,21 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     let http = http::router(http_state);
     let listener = tokio::net::TcpListener::bind(&cfg.http_addr).await?;
     let http_task = axum::serve(listener, http).with_graceful_shutdown(stopping());
+    // The public explorer, when configured: a listener of its own, so that only it is exposed.
+    let explorer_task = match &cfg.explorer {
+        Some(e) => {
+            let listener = tokio::net::TcpListener::bind(&e.listen).await?;
+            tracing::info!(explorer = %e.listen, apps = e.apps.len(), "public explorer listening");
+            Some(axum::serve(listener, explorer::router(workloads.clone(), e.clone())).with_graceful_shutdown(stopping()))
+        }
+        None => None,
+    };
+    let explorer_task = async move {
+        match explorer_task {
+            Some(t) => anyhow_of(t).await,
+            None => Ok(()),
+        }
+    };
 
     tracing::info!(control = %cfg.control_addr, http = %cfg.http_addr, "listening");
     let dispatcher = tokio::spawn(fleet.clone().dispatch_loop());
@@ -157,7 +173,8 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     let servers = async {
         tokio::try_join!(
             anyhow_of(control_task),
-            anyhow_of(http_task)
+            anyhow_of(http_task),
+            explorer_task
         )?;
         tracing::info!("stopped");
         anyhow::Ok(())
