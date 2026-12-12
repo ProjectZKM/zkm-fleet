@@ -221,7 +221,7 @@ explorer:
     - {namespace: NAMESPACE, app: APP, label: GOAT}
     - {namespace: ethproofs, app: ethproofs-z4, label: EthProofs}
   provers:                          # optional public names, by machine agent name
-    ant-5090-2: Ziren GPU 1
+    gpu-node-1: Ziren GPU 1
 ```
 
 `namespace` is the namespace's name (or id). The page shows each app by its `label`:

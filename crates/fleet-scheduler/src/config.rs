@@ -273,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn the_explorer_needs_a_port_of_its_own_and_named_apps() {
+    fn explorer_config() {
         let with = |explorer: &str| cfg("127.0.0.1:51001", &format!("explorer:\n{explorer}")).validate();
         let app = "  apps:\n    - {namespace: proving, app: mandate, label: Mandate}\n";
         assert!(with(&format!("  listen: 0.0.0.0:9300\n{app}")).is_ok());
