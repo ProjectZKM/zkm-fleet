@@ -431,7 +431,7 @@ async fn an_app_with_pods_takes_a_policy_as_its_next_revision_which_its_pods_mov
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pod_of_a_policy_bound_app_chooses_whether_it_is_bound() {
+async fn pod_chooses_bound() {
     use super::super::pod_lifecycle::{agents_spec, pods_node};
     let (dir, c, _, policy, request) = policy_setup_with_inventory("docker", |_| {}).await;
     let ns = request.execution.namespace.clone();
@@ -512,7 +512,7 @@ async fn a_pod_of_a_policy_bound_app_chooses_whether_it_is_bound() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bound_pod_drops_its_apps_bearer_env_and_a_policy_its_pods_cant_launch_under_is_refused() {
+async fn bound_pod_ingress_and_policy() {
     use super::super::pod_lifecycle::{agents_spec, pods_node};
     let (dir, c, _, policy, request) = policy_setup_with_inventory("docker", |_| {}).await;
     let ns = request.execution.namespace.clone();
@@ -592,4 +592,67 @@ fn bound_spec() -> Value {
     let mut spec = super::super::pod_lifecycle::agents_spec();
     spec["services"] = json!(["agent"]);
     spec
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bound_pod_reservation_old_entry() {
+    use super::super::pod_lifecycle::pods_node;
+    let (dir, c, _, policy, request) = policy_setup_with_inventory("docker", |_| {}).await;
+    let ns = request.execution.namespace.clone();
+    let mut c = Arc::try_unwrap(c).ok().unwrap();
+    let p = Arc::get_mut(c.policy.as_mut().unwrap()).unwrap();
+    p.test_network(Arc::new(Network::default()));
+    p.openshell = Some(Arc::new(
+        crate::openshell::Launches::open(&dir.path().join("launches"), admission()).unwrap().with_control(Arc::new(Stock::default())),
+    ));
+    let c = Arc::new(c);
+    let mut node = pods_node(&ns);
+    node.runtime_capabilities.extend(["shim-network-v1", "shim-openshell-access-v1", "shim-openshell-services-v1",
+        fleet_proto::workload::POD_NATIVE_DISKS_CAPABILITY, fleet_proto::workload::POD_DISK_ADOPTION_CAPABILITY].map(String::from));
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let admin = |method: &'static str, path: String, body: Value| {
+        let c = c.clone();
+        async move {
+            let r = scale_call(c, "admin", method, &path, body).await;
+            let status = r.status();
+            let bytes = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into())))
+        }
+    };
+    assert_eq!(admin("POST", format!("/apps?namespace={ns}"), json!({"name":"agents","spec":bound_spec()})).await.0, StatusCode::CREATED);
+    let pod_path = |key: &str| format!("/apps/agents/pods/{key}?namespace={ns}");
+    assert_eq!(admin("PUT", pod_path("unbound"), json!({"shape":"small","bound":false})).await.0, StatusCode::CREATED);
+    // Its node makes the app's entry before the app takes a policy, and keeps it.
+    let create = c.inner.lock().commands.open().find(|o| o.worker == "agents-node" && o.created().is_some()).cloned().unwrap();
+    let mut entry = create.created().unwrap().0.clone();
+    (entry["ready"], entry["cleaned"], entry["app"]) = (json!(true), json!(true), json!("agents"));
+    node.apps = vec![entry.clone().into()];
+    node.results = vec![CommandResult { id: create.id.clone(), result: json!({}).into(), error: None }];
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    node.results.clear();
+    let native = SandboxPolicy {
+        process: Some(protocol::sandbox::v1::ProcessPolicy { run_as_user: "1000".into(), run_as_group: "1000".into() }),
+        ..Default::default()
+    };
+    let body = json!({"policy": policy, "context": {}, "principal": "alice", "cost": 1,
+        "native_policy_base64": STANDARD.encode(native.encode_to_vec())});
+    assert_eq!(admin("PUT", format!("/apps/agents/policy?namespace={ns}"), body).await.0, StatusCode::OK);
+    let (_, bound) = admin("PUT", pod_path("bound"), json!({"shape":"small"})).await;
+    assert_eq!(bound["bound"], json!(true), "{bound}");
+    assert!(entry["access_policy_sha256"].is_null(), "the node's entry has no policy");
+
+    let instance = |key: &str, ready: bool, services: Value, observed: Option<&str>| json!({"entry_name":"agents","ready":ready,
+        "services":services,"native_observation_base64":observed,"execution":{"namespace":ns,"workload":"agents",
+        "allocation_id":key,"lease_id":"lease","generation":1,"node_id":"agents-machine"}});
+    node.runtime_instances = serde_json::from_value(json!([
+        instance("bound", false, json!([]), Some("eA==")),
+        instance("unbound", true, json!(["agent"]), None),
+        // Not an allocation the app has: only this one is quarantined.
+        instance("Bad_Key", true, json!(["agent"]), None),
+    ])).unwrap();
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    let report = c.inner.lock().workers["agents-node"].report.clone();
+    let kept: Vec<&str> = report.runtime_instances.iter().map(|r| r.execution.allocation_id.as_str()).collect();
+    assert_eq!(kept, ["bound", "unbound"]);
+    assert_eq!(report.entry("agents").unwrap().0["ready"], json!(true), "its other pods stay reachable");
 }

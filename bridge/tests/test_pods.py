@@ -202,7 +202,7 @@ def test_a_policy_bound_pod_reserves_its_shape_and_the_scheduler_launches_it():
             AppSpec.load({**bound, field: value})
 
 
-def test_a_bound_pod_apps_entry_may_name_a_bearer_env_for_its_unbound_pods():
+def test_bound_pod_entry_bearer_env():
     # The node holds the app's entry; the scheduler drops bearer_env from a bound pod's launch.
     chat = {"ingress": {"app": {"paths": ["/v1/chat"], "methods": ["POST"], "bearer_env": "A", "single_use": True}}}
     bound = {**TEMPLATE, "access_policy_sha256": "a" * 64, "services": ["app"], **chat}
