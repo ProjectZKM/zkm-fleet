@@ -292,7 +292,7 @@ impl Explorer {
                 .filter(|d| (&d.namespace, &d.app) == (&l.key.0, &l.key.1) && d.state != "offline" && !on.contains(&d.worker))
                 .collect();
             let count = replicas.len() + others.len();
-            let gpus = replicas.iter().map(|n| f64::from(n.gpus)).sum::<f64>() + others.iter().map(|d| d.gpus).sum::<f64>();
+            let gpus = total(replicas.iter().map(|n| f64::from(n.gpus)).chain(others.iter().map(|d| d.gpus)));
             let status = if count == 0 { "offline" }
                 else if replicas.iter().any(|n| n.busy.is_some()) { "proving" }
                 else if others.iter().any(|d| d.state == "running") { "running" }
@@ -330,15 +330,20 @@ fn batch_prover(label: &str, runs: &[(String, Job)], since: u64, now: u64) -> Va
     let status = if !running.is_empty() { "running" }
         else if mine.iter().any(|j| run_state(j) == Some("queued")) { "queued" } else { "idle" };
     let judged = succeeded.len() + failed;
-    let gpu_ms: f64 = mine.iter().map(|j| gpu_ms(j, now)).sum();
+    let gpu_ms = total(mine.iter().map(|j| gpu_ms(j, now)));
     json!({
         "name": label, "kind": "batch", "status": status,
-        "gpus": running.iter().map(|j| j.gpus()).sum::<f64>(), "replicas": running.len(),
+        "gpus": total(running.iter().map(|j| j.gpus())), "replicas": running.len(),
         "done": succeeded.len(), "done_24h": done_24h, "failed": failed,
         "success_rate": (judged > 0).then(|| succeeded.len() as f64 / judged as f64),
         "mean_ms": (!succeeded.is_empty()).then(|| succeeded.iter().sum::<u64>() / succeeded.len() as u64),
         "cycles": Value::Null, "gpu_hours": (gpu_ms / 3_600_000.0 * 10.0).round() / 10.0,
     })
+}
+
+/// The sum of `values`, 0 for none: `Iterator::sum` of no floats is -0, which shows as "-0".
+fn total(values: impl Iterator<Item = f64>) -> f64 {
+    values.fold(0.0, |sum, v| sum + v)
 }
 
 fn ms(secs: Option<f64>) -> Option<u64> {
@@ -432,7 +437,7 @@ async fn summary(State(e): State<Arc<Explorer>>) -> Response {
             let mine: Vec<&Job> = runs.iter().filter(|(l, _)| l == label).map(|(_, j)| j).collect();
             let count = |state: &str| mine.iter().filter(|j| run_state(j) == Some(state)).count();
             let now = now_ms();
-            let gpu_ms: f64 = mine.iter().map(|j| gpu_ms(j, now)).sum();
+            let gpu_ms = total(mine.iter().map(|j| gpu_ms(j, now)));
             json!({"label": label, "runs": mine.len(), "succeeded": count("succeeded"), "failed": count("failed"),
                 "active": count("queued") + count("running"),
                 "runs_24h": mine.iter().filter(|j| ms(j.submitted_at()).is_some_and(|c| c >= since)).count(),
@@ -445,7 +450,7 @@ async fn summary(State(e): State<Arc<Explorer>>) -> Response {
             "active": sum(&all, |a| a.active),
             "proofs_24h": sum(&day, |a| a.proofs), "failed_24h": sum(&day, |a| a.failed), "cycles_24h": sum(&day, |a| a.cycles),
             "provers": provers.len(), "provers_online": online.len(),
-            "gpus_online": online.iter().map(|p| p["gpus"].as_f64().unwrap_or(0.0)).sum::<f64>(),
+            "gpus_online": total(online.iter().map(|p| p["gpus"].as_f64().unwrap_or(0.0))),
             "batches": batches.iter().map(|b| batch(&b.label)).collect::<Vec<_>>(),
             "runs": runs.len(),
             "runs_24h": runs.iter().filter(|(_, j)| ms(j.submitted_at()).is_some_and(|c| c >= since)).count(),
@@ -820,7 +825,10 @@ mod tests {
             (Some(2), Some(1), Some(1), Some(650_000)), "{perf}");
         assert!(perf["cycles"].is_null() && perf["gpu_hours"].as_f64().unwrap() > 0.0, "GPU hours, not cycles, for a batch: {perf}");
         assert_eq!(batch_prover("Test", &runs, since, now_ms())["status"], "queued");
-        assert_eq!(batch_prover("Idle", &runs, since, now_ms())["status"], "idle");
+        let idle = batch_prover("Idle", &runs, since, now_ms());
+        assert_eq!(idle["status"], "idle");
+        // Nothing running is 0 GPUs, not -0.
+        assert!(idle.to_string().contains(r#""gpus":0.0"#) && idle.to_string().contains(r#""gpu_hours":0.0"#), "{idle}");
         assert!(!perf.to_string().contains("machine-"), "{perf}");
     }
 
