@@ -161,7 +161,7 @@ async function provers() {
         el("th", { scope: "col", class: "num" }, "GPUs"), el("th", { scope: "col" }, "Apps"),
         ["Proofs", "Cycles", "Success", "Mean prove time"].map(h => el("th", { scope: "col", class: "num" }, h)))),
       el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 8 }, "No provers yet."))))),
-    el("p", { class: "note" }, "A prover is shown by its machine's name; its address is not public."));
+    el("p", { class: "note" }, "Each prover is shown by a public name or a pseudonym, never by its machine's name or address."));
 }
 
 async function proof(id) {

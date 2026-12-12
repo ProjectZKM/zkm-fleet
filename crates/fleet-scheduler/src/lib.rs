@@ -39,6 +39,7 @@ async fn terminated() {
 /// graceful stop on SIGTERM: listeners close, calls in flight (long polls included) finish.
 pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     let cluster_token = fleet_proto::load_token(&cfg.cluster_token_file)?;
+    let explorer_names = explorer::names_key(&cluster_token);
     let (store, _leader_lock): (Arc<dyn store::Store>, Option<store::PgLeaderLock>) =
         match &cfg.database_url {
             Some(url) => {
@@ -127,7 +128,7 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         Some(e) => {
             let listener = tokio::net::TcpListener::bind(&e.listen).await?;
             tracing::info!(explorer = %e.listen, apps = e.apps.len(), "public explorer listening");
-            Some(axum::serve(listener, explorer::router(workloads.clone(), e.clone())).with_graceful_shutdown(stopping()))
+            Some(axum::serve(listener, explorer::router(workloads.clone(), e.clone(), explorer_names)).with_graceful_shutdown(stopping()))
         }
         None => None,
     };

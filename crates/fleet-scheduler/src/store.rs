@@ -146,6 +146,14 @@ fn app_columns(apps: &[AppRef]) -> (Vec<String>, Vec<String>) {
     apps.iter().cloned().unzip()
 }
 
+/// A read-only transaction that Postgres stops after 5 s: anyone can make the explorer ask.
+async fn explorer_tx(pool: &PgPool) -> anyhow::Result<sqlx::Transaction<'_, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION READ ONLY").execute(&mut *tx).await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
+    Ok(tx)
+}
+
 /// The explorer's condition on `fleet_jobs`, its apps in $1 and $2 and its start in $3.
 const EXPLORED: &str = "(namespace, app) IN (SELECT * FROM unnest($1::text[], $2::text[])) \
      AND NOT (state = 'failed' AND attempts = 0) AND created_ms >= $3";
@@ -1059,16 +1067,17 @@ impl Store for PgStore {
     async fn job_totals(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<JobTotals> {
         let (namespaces, names) = app_columns(apps);
         let since = i64::try_from(since_ms)?;
+        let mut tx = explorer_tx(&self.pool).await?;
         let rows = sqlx::query(&format!(
             "SELECT namespace, app, count(*) FILTER (WHERE state = 'succeeded') AS proofs, \
                     count(*) FILTER (WHERE state = 'failed') AS failed, \
                     count(*) FILTER (WHERE state IN ('queued', 'running')) AS active, \
                     coalesce(sum(cycles) FILTER (WHERE state = 'succeeded'), 0)::int8 AS cycles \
              FROM fleet_jobs WHERE {EXPLORED} GROUP BY namespace, app ORDER BY namespace, app"))
-            .bind(&namespaces).bind(&names).bind(since).fetch_all(&self.pool).await?;
+            .bind(&namespaces).bind(&names).bind(since).fetch_all(&mut *tx).await?;
         let programs: i64 = sqlx::query_scalar(&format!(
             "SELECT count(DISTINCT elf_id) FROM fleet_jobs WHERE {EXPLORED} AND state = 'succeeded'"))
-            .bind(&namespaces).bind(&names).bind(since).fetch_one(&self.pool).await?;
+            .bind(&namespaces).bind(&names).bind(since).fetch_one(&mut *tx).await?;
         let apps = rows.iter().map(|r| Ok(AppTotals {
             namespace: r.try_get("namespace")?,
             app: r.try_get("app")?,
@@ -1082,10 +1091,11 @@ impl Store for PgStore {
 
     async fn job_days(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<Vec<DayTotals>> {
         let (namespaces, names) = app_columns(apps);
+        let mut tx = explorer_tx(&self.pool).await?;
         let rows = sqlx::query(&format!(
             "SELECT namespace, app, created_ms / {DAY_MS} AS day, count(*) AS proofs, coalesce(sum(cycles), 0)::int8 AS cycles \
              FROM fleet_jobs WHERE {EXPLORED} AND state = 'succeeded' GROUP BY 1, 2, 3 ORDER BY 3, 1, 2"))
-            .bind(&namespaces).bind(&names).bind(i64::try_from(since_ms)?).fetch_all(&self.pool).await?;
+            .bind(&namespaces).bind(&names).bind(i64::try_from(since_ms)?).fetch_all(&mut *tx).await?;
         rows.iter().map(|r| Ok(DayTotals {
             namespace: r.try_get("namespace")?,
             app: r.try_get("app")?,
@@ -1097,13 +1107,14 @@ impl Store for PgStore {
 
     async fn node_totals(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<Vec<NodeTotals>> {
         let (namespaces, names) = app_columns(apps);
+        let mut tx = explorer_tx(&self.pool).await?;
         let rows = sqlx::query(&format!(
             "SELECT node, namespace, app, count(*) FILTER (WHERE state = 'succeeded') AS proofs, \
                     count(*) FILTER (WHERE state = 'failed') AS failed, \
                     coalesce(sum(cycles) FILTER (WHERE state = 'succeeded'), 0)::int8 AS cycles, \
                     coalesce(sum(prove_ms) FILTER (WHERE state = 'succeeded'), 0)::int8 AS prove_ms \
              FROM fleet_jobs WHERE {EXPLORED} AND node IS NOT NULL GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"))
-            .bind(&namespaces).bind(&names).bind(i64::try_from(since_ms)?).fetch_all(&self.pool).await?;
+            .bind(&namespaces).bind(&names).bind(i64::try_from(since_ms)?).fetch_all(&mut *tx).await?;
         rows.iter().map(|r| Ok(NodeTotals {
             node: r.try_get("node")?,
             namespace: r.try_get("namespace")?,
@@ -1118,6 +1129,7 @@ impl Store for PgStore {
     async fn job_page(&self, apps: &[AppRef], state: Option<ProofJobState>, before: Option<(u64, String)>, limit: usize,
     ) -> anyhow::Result<Vec<ProofJob>> {
         let (namespaces, names) = app_columns(apps);
+        let mut tx = explorer_tx(&self.pool).await?;
         let (before_ms, before_id) = match before {
             Some((ms, id)) => (Some(i64::try_from(ms)?), Some(id)),
             None => (None, None),
@@ -1128,7 +1140,7 @@ impl Store for PgStore {
             .bind(&namespaces).bind(&names).bind(0i64)
             .bind(state.map(ProofJobState::name)).bind(before_ms).bind(before_id)
             .bind(i64::try_from(limit).unwrap_or(i64::MAX))
-            .fetch_all(&self.pool).await?;
+            .fetch_all(&mut *tx).await?;
         rows.iter().map(Self::row_to_job).collect()
     }
 
