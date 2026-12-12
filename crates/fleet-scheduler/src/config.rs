@@ -74,8 +74,16 @@ pub struct ExplorerApp {
     /// The namespace's name (or id).
     pub namespace: String,
     pub app: String,
-    /// The app's public name; its namespace and name are never shown.
-    pub label: String,
+    /// The app's public name (default: the app's own name); its namespace never shows.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+impl ExplorerApp {
+    /// The name the page shows it by.
+    pub fn shown(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.app)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,18 +115,14 @@ impl ExplorerConfig {
         anyhow::ensure!(!self.apps.is_empty() || !self.batches.is_empty(), "explorer lists no app and no batch");
         let named = |s: &str, most: usize| !s.trim().is_empty() && s.chars().count() <= most && !s.chars().any(char::is_control);
         anyhow::ensure!(self.title.as_deref().is_none_or(|t| named(t, 64)), "explorer.title must be 1-64 printable characters");
-        let mut labels = std::collections::HashSet::new();
-        let mut apps = std::collections::HashSet::new();
-        for a in &self.apps {
-            anyhow::ensure!(named(&a.label, 32), "explorer label {:?} must be 1-32 printable characters", a.label);
-            anyhow::ensure!(labels.insert(a.label.as_str()), "explorer label {} is given twice", a.label);
-            anyhow::ensure!(apps.insert((a.namespace.as_str(), a.app.as_str())), "explorer lists {}/{} twice", a.namespace, a.app);
-        }
-        let mut batches = std::collections::HashSet::new();
-        for b in &self.batches {
-            anyhow::ensure!(named(b.shown(), 64), "explorer label {:?} must be 1-64 printable characters", b.shown());
-            anyhow::ensure!(labels.insert(b.shown()), "explorer label {} is given twice", b.shown());
-            anyhow::ensure!(batches.insert((b.namespace.as_str(), b.batch.as_str())), "explorer lists batch {}/{} twice", b.namespace, b.batch);
+        // Apps and batches alike: each listed once, and each shown by a name no other has.
+        let entries = self.apps.iter().map(|a| ("app", a.namespace.as_str(), a.app.as_str(), a.shown()))
+            .chain(self.batches.iter().map(|b| ("batch", b.namespace.as_str(), b.batch.as_str(), b.shown())));
+        let (mut shown_names, mut listed) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for (kind, namespace, name, shown) in entries {
+            anyhow::ensure!(named(shown, 64), "explorer label {shown:?} must be 1-64 printable characters");
+            anyhow::ensure!(shown_names.insert(shown), "explorer label {shown} is given twice");
+            anyhow::ensure!(listed.insert((kind, namespace, name)), "explorer lists {kind} {namespace}/{name} twice");
         }
         let mut names = std::collections::HashSet::new();
         for name in self.provers.values() {
@@ -310,6 +314,9 @@ mod tests {
         let batch = "  batches:\n    - {namespace: zkm, batch: ziren-gpu-perf, label: Mandate}\n";
         assert!(with(&format!("  listen: 0.0.0.0:9300\n{batch}")).is_ok(), "batches alone");
         assert!(with("  listen: 0.0.0.0:9300\n  batches:\n    - {namespace: zkm, batch: ziren-gpu-perf}\n").is_ok(), "a batch by its own name");
+        assert!(with("  listen: 0.0.0.0:9300\n  apps:\n    - {namespace: zkm, app: ethproofs-z4}\n").is_ok(), "an app by its own name");
+        let same = "  apps:\n    - {namespace: zkm, app: perf}\n  batches:\n    - {namespace: zkm, batch: perf}\n";
+        assert!(with(&format!("  listen: 0.0.0.0:9300\n{same}")).unwrap_err().to_string().contains("twice"), "an app and a batch shown alike");
         assert!(with(&format!("  listen: 0.0.0.0:9300\n{app}{batch}")).unwrap_err().to_string().contains("twice"), "a batch's label is an app's");
         assert!(with("  listen: nowhere\n  apps: []\n").is_err());
         let twice = "  apps:\n    - {namespace: a, app: x, label: X}\n    - {namespace: b, app: y, label: X}\n";
