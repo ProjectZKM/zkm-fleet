@@ -652,8 +652,9 @@ impl RegisterAppRequest {
                     && ["port_base", "user"].iter().all(|k| !spec.contains_key(*k)))
                 && ["entrypoint", "workdir", "shm_gb"].iter().all(|k| !spec.contains_key(*k))
                 && spec.get("volumes").is_none_or(|v| v.as_array().is_some_and(|a| a.is_empty()))
-                // A native node holds no application credential: the caller sends its own.
-                && spec.get("ingress").and_then(Value::as_object).is_none_or(|i| i.values().all(|r| r.get("bearer_env").is_none_or(Value::is_null)))
+                // A native node holds no application credential: the caller sends its own. An
+                // app with pods may name one for its unbound pods; a bound pod's launch drops it.
+                && (pod || spec.get("ingress").and_then(Value::as_object).is_none_or(|i| i.values().all(|r| r.get("bearer_env").is_none_or(Value::is_null))))
                 && spec.get("service_protocol").is_none_or(|v| v == "http1" || v == "tcp")
                 && (!tcp || health == Some("/") && banner.and_then(Value::as_str).is_some_and(|s|
                     !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic() || b == b' ')))
@@ -859,6 +860,28 @@ mod tests {
     use super::*;
     use prost::Message;
     use serde_json::json;
+
+    #[test]
+    fn an_app_with_pods_may_name_a_bearer_env_for_its_unbound_pods_under_a_policy() {
+        let spec = json!({"kind":"app","image":"agent:1","port_base":0,"container_port":8080,"user":"1000:1000",
+            "access_policy_sha256":"ab".repeat(32),"runtime":{"executor":"shim","driver":"docker"},
+            "services":["chat"],"env":{"TOKEN":"x"},
+            "ingress":{"chat":{"paths":["/v1/chat"],"methods":["POST"],"bearer_env":"TOKEN"}},
+            "pods":{"max":1,"disk_target":"/home/agent","shapes":{"small":{"cpus":1,"cpu_limit":1,"memory_gb":1,"memory_limit_gb":1,"disk_gb":1}}}});
+        let request = |spec: &Value| RegisterAppRequest { name: "agents".into(), spec: spec.clone().into(), ..Default::default() };
+        request(&spec).validate().unwrap();
+        // A replica of a native app never takes one: its node holds no application credential.
+        let mut replicas = spec.clone();
+        replicas.as_object_mut().unwrap().remove("pods");
+        (replicas["cpus"], replicas["memory_gb"], replicas["gpus"]) = (json!(1), json!(1), json!(0));
+        for key in ["user", "port_base"] {
+            replicas.as_object_mut().unwrap().remove(key);
+        }
+        let mut without = replicas.clone();
+        without["ingress"]["chat"].as_object_mut().unwrap().remove("bearer_env");
+        request(&without).validate().unwrap();
+        assert!(request(&replicas).validate().is_err());
+    }
 
     #[test]
     fn packaged_provers_reuse_container_transport_but_require_new_adapter_capability() {

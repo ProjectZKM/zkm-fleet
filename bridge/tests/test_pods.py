@@ -202,6 +202,13 @@ def test_a_policy_bound_pod_reserves_its_shape_and_the_scheduler_launches_it():
             AppSpec.load({**bound, field: value})
 
 
+def test_a_bound_pod_apps_entry_may_name_a_bearer_env_for_its_unbound_pods():
+    # The node holds the app's entry; the scheduler drops bearer_env from a bound pod's launch.
+    chat = {"ingress": {"app": {"paths": ["/v1/chat"], "methods": ["POST"], "bearer_env": "A", "single_use": True}}}
+    bound = {**TEMPLATE, "access_policy_sha256": "a" * 64, "services": ["app"], **chat}
+    assert AppSpec.load(bound).native_access
+
+
 def test_an_apps_pods_may_set_idle_stop_s_of_a_minute_to_a_week():
     from fleet_bridge.model import PodMode
     mode = {"max": 1, "disk_target": "/home/agent", "shapes": {"small": {"cpus": 0.5, "memory_limit_gb": 1, "disk_gb": 1}}}
