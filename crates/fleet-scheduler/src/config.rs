@@ -58,6 +58,10 @@ pub struct ExplorerConfig {
     pub title: Option<String>,
     /// The apps it shows. An app not listed is never shown, nor counted.
     pub apps: Vec<ExplorerApp>,
+    /// Public names of provers, by their machine agent's name. A prover not named here is
+    /// shown by a pseudonym; its own name never is.
+    #[serde(default)]
+    pub provers: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,6 +91,12 @@ impl ExplorerConfig {
             anyhow::ensure!(named(&a.label, 32), "explorer label {:?} must be 1-32 printable characters", a.label);
             anyhow::ensure!(labels.insert(a.label.as_str()), "explorer label {} is given twice", a.label);
             anyhow::ensure!(apps.insert((a.namespace.as_str(), a.app.as_str())), "explorer lists {}/{} twice", a.namespace, a.app);
+        }
+        let mut names = std::collections::HashSet::new();
+        for name in self.provers.values() {
+            anyhow::ensure!(named(name, 32), "explorer prover name {name:?} must be 1-32 printable characters");
+            anyhow::ensure!(!name.starts_with("prover-"), "explorer prover name {name} looks like a pseudonym");
+            anyhow::ensure!(names.insert(name.as_str()), "explorer prover name {name} is given twice");
         }
         Ok(())
     }

@@ -3,9 +3,15 @@
 //!
 //! It answers GETs only, and only about the listed apps: an app that is not listed is never
 //! shown nor counted. Of a job it shows the app's label, the program, the proof kind, state,
-//! cycles, times, attempts and the prover's machine name; never its owner, namespace, tag,
-//! client id, inputs, outputs or error text. Answers are kept 10 s, so a busy page costs the
-//! database a few queries every 10 s, whatever its traffic.
+//! cycles, times, attempts and the prover's public name; never its owner, namespace, tag,
+//! client id, inputs, outputs or error text. A prover is never shown by its machine's, agent's
+//! or node's name: by the name `explorer.provers` gives it, else by a pseudonym keyed with a
+//! secret only the scheduler holds, so that guessing a machine's name cannot confirm it.
+//!
+//! Anyone can ask, so what anyone can cost the database is capped, whatever they ask: an
+//! answer is kept 10 s, and the answers not kept are made at most 2 at once and 10 a second
+//! across all callers, each query in a read-only transaction that Postgres stops after 5 s.
+//! Past the cap a caller gets the last answer kept for its question, however old, or a 503.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -20,6 +26,7 @@ use axum::{
 };
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::config::ExplorerConfig;
 use crate::fleet::now_ms;
@@ -33,17 +40,43 @@ const STYLE: &str = include_str!("../explorer/app.css");
 const LOGO: &str = include_str!("../explorer/logo.svg");
 
 const DAY_MS: u64 = 86_400_000;
-const KEEP: Duration = Duration::from_secs(10);
-/// Distinct answers kept at once; past it the cache starts over.
+/// Distinct answers kept at once; past it, only fresh ones stay and a new one is not kept.
 const KEPT_MOST: usize = 512;
 const PAGE: usize = 25;
 const PAGE_MOST: usize = 100;
 const DAYS_MOST: u64 = 90;
 
+/// What answering anyone may cost.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// How long an answer is kept.
+    keep: Duration,
+    /// Answers made at once (each holds one of the store's connections, of 8).
+    at_once: usize,
+    /// Answers made a second, on average, across all callers.
+    per_second: f64,
+    /// How long a caller waits for its turn before it is told to come back.
+    wait: Duration,
+}
+
+const LIMITS: Limits = Limits { keep: Duration::from_secs(10), at_once: 2, per_second: 10.0, wait: Duration::from_secs(2) };
+
 struct Explorer {
     w: Arc<WorkloadController>,
     cfg: ExplorerConfig,
+    /// Keys the provers' pseudonyms; derived from the cluster token (`names_key`).
+    names: [u8; 32],
+    limits: Limits,
     kept: Mutex<HashMap<String, (Instant, Value)>>,
+    making: tokio::sync::Semaphore,
+    /// Answers that may still be made now, and when that was last counted.
+    budget: Mutex<(f64, Instant)>,
+}
+
+/// The key of the provers' pseudonyms: a secret only the scheduler holds, the same across its
+/// restarts. A new cluster token gives every prover a new pseudonym.
+pub fn names_key(cluster_token: &str) -> [u8; 32] {
+    Sha256::new().chain_update(b"zkm-fleet explorer prover names v1\0").chain_update(cluster_token.as_bytes()).finalize().into()
 }
 
 /// A listed app as it is now: its namespace's id and its public label.
@@ -52,8 +85,17 @@ struct Listed {
     label: String,
 }
 
-pub fn router(w: Arc<WorkloadController>, cfg: ExplorerConfig) -> Router {
-    let state = Arc::new(Explorer { w, cfg, kept: Mutex::new(HashMap::new()) });
+pub fn router(w: Arc<WorkloadController>, cfg: ExplorerConfig, names: [u8; 32]) -> Router {
+    limited(w, cfg, names, LIMITS)
+}
+
+fn limited(w: Arc<WorkloadController>, cfg: ExplorerConfig, names: [u8; 32], limits: Limits) -> Router {
+    let state = Arc::new(Explorer {
+        w, cfg, names, limits,
+        kept: Mutex::new(HashMap::new()),
+        making: tokio::sync::Semaphore::new(limits.at_once),
+        budget: Mutex::new((limits.per_second, Instant::now())),
+    });
     Router::new()
         .route("/", get(|| async { page("text/html; charset=utf-8", INDEX) }))
         .route("/app.js", get(|| async { page("text/javascript; charset=utf-8", SCRIPT) }))
@@ -96,43 +138,83 @@ impl Explorer {
         }).collect()
     }
 
-    /// The answer kept for `key` if it is fresh, else `make`'s, kept. A `null` answer is a
-    /// 404: what the page asked for is not there, or not shown.
+    /// The answer kept for `key` while it is fresh, else `make`'s, kept, within the limits:
+    /// past them, the last answer kept for `key` however old, or a 503.
     async fn kept<F, Fut>(&self, key: String, make: F) -> Response
     where F: FnOnce() -> Fut, Fut: std::future::Future<Output = anyhow::Result<Value>> {
-        let fresh = self.kept.lock().get(&key).filter(|(at, _)| at.elapsed() < KEEP).map(|(_, v)| v.clone());
-        let v = match fresh {
-            Some(v) => v,
-            None => match make().await {
-                Ok(v) => {
-                    let mut kept = self.kept.lock();
-                    if kept.len() >= KEPT_MOST {
-                        kept.clear();
-                    }
-                    kept.insert(key, (Instant::now(), v.clone()));
-                    v
-                }
-                Err(e) => {
-                    tracing::warn!("explorer: {e:#}");
-                    return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "the explorer cannot answer now"}))).into_response();
-                }
-            },
-        };
-        if v.is_null() {
-            return (StatusCode::NOT_FOUND, Json(json!({"error": "no such proof"}))).into_response();
+        let kept = |fresh: bool| self.kept.lock().get(&key)
+            .filter(|(at, _)| !fresh || at.elapsed() < self.limits.keep).map(|(_, v)| v.clone());
+        if let Some(v) = kept(true) {
+            return respond(v);
         }
-        answer(v)
+        let busy = || match kept(false) {
+            Some(v) => respond(v),
+            None => ([(header::RETRY_AFTER, "2")], unavailable("the explorer is busy: try again shortly")).into_response(),
+        };
+        if !self.spend() {
+            return busy();
+        }
+        let Ok(Ok(_turn)) = tokio::time::timeout(self.limits.wait, self.making.acquire()).await else {
+            return busy();
+        };
+        // Another caller may have made it while this one waited.
+        if let Some(v) = kept(true) {
+            return respond(v);
+        }
+        match make().await {
+            Ok(v) => {
+                let mut kept = self.kept.lock();
+                if kept.len() >= KEPT_MOST {
+                    let keep = self.limits.keep;
+                    kept.retain(|_, (at, _)| at.elapsed() < keep);
+                }
+                if kept.len() < KEPT_MOST {
+                    kept.insert(key, (Instant::now(), v.clone()));
+                }
+                drop(kept);
+                respond(v)
+            }
+            Err(e) => {
+                tracing::warn!("explorer: {e:#}");
+                unavailable("the explorer cannot answer now")
+            }
+        }
     }
 
-    /// The machine a job ran on, by its agent's name.
-    fn prover(&self, j: &ProofJob, machines: &HashMap<String, String>) -> Option<String> {
-        let machine = j.outputs.as_ref().map(|o| o.machine.clone()).filter(|m| !m.is_empty())
-            .or_else(|| j.node.as_ref().and_then(|n| machines.get(n).cloned()));
-        match machine {
-            Some(m) => self.w.machine_name(None, Some(&m)),
-            // A node that is gone keeps the name it ran under, as on the provers page.
-            None => j.node.as_deref().map(|n| self.w.machine_name(Some(n), None).unwrap_or_else(|| n.to_owned())),
+    /// Takes one answer from the budget, which refills at `per_second` up to one second's.
+    fn spend(&self) -> bool {
+        let mut b = self.budget.lock();
+        let now = Instant::now();
+        let rate = self.limits.per_second;
+        b.0 = (b.0 + now.duration_since(b.1).as_secs_f64() * rate).min(rate.max(1.0));
+        b.1 = now;
+        if b.0 < 1.0 {
+            return false;
         }
+        b.0 -= 1.0;
+        true
+    }
+
+    /// A prover's public name: the operator's (`explorer.provers`), else a pseudonym.
+    fn public_name(&self, agent: &str) -> String {
+        if let Some(name) = self.cfg.provers.get(agent) {
+            return name.clone();
+        }
+        let digest = Sha256::new().chain_update(self.names).chain_update(agent.as_bytes()).finalize();
+        format!("prover-{}", &hex::encode(digest)[..8])
+    }
+
+    /// The machine a job ran on, by its agent's name (internal: shown only as `public_name`).
+    fn agent(&self, node: &str, machine: Option<&str>) -> String {
+        self.w.machine_name(Some(node), machine.filter(|m| !m.is_empty())).unwrap_or_else(|| node.to_owned())
+    }
+
+    /// The public name of the prover a job ran on.
+    fn prover(&self, j: &ProofJob, machines: &HashMap<String, String>) -> Option<String> {
+        let node = j.node.as_deref()?;
+        let machine = j.outputs.as_ref().map(|o| o.machine.as_str()).filter(|m| !m.is_empty())
+            .or_else(|| machines.get(node).map(String::as_str));
+        Some(self.public_name(&self.agent(node, machine)))
     }
 
     /// Each prover node's machine, by the node's name.
@@ -170,7 +252,7 @@ impl Explorer {
         let refs: Vec<AppRef> = listed.iter().map(|l| l.app.clone()).collect();
         let nodes = self.w.fleet().status().nodes;
         let machines: HashMap<String, String> = nodes.iter().map(|n| (n.name.clone(), n.machine.clone())).collect();
-        let name = |node: &str, machine: Option<&str>| self.w.machine_name(Some(node), machine).unwrap_or_else(|| node.to_owned());
+        let name = |node: &str, machine: Option<&str>| self.agent(node, machine);
         let mut out: BTreeMap<String, Prover> = BTreeMap::new();
         for n in &nodes {
             let p = out.entry(name(&n.name, Some(&n.machine))).or_default();
@@ -195,17 +277,20 @@ impl Explorer {
             p.cycles += t.cycles;
             p.prove_ms += t.prove_ms;
         }
-        Ok(out.into_iter().filter(|(_, p)| p.serves).map(|(name, p)| {
+        let mut shown: Vec<Value> = out.into_iter().filter(|(_, p)| p.serves).map(|(agent, p)| {
             let status = if p.nodes == 0 { "offline" } else if p.busy { "proving" }
                 else if p.draining == p.nodes { "draining" } else if p.ready { "idle" } else { "starting" };
             let ended = p.proofs + p.failed;
             json!({
-                "name": name, "status": status, "gpus": p.gpus, "apps": p.apps,
+                "name": self.public_name(&agent), "status": status, "gpus": p.gpus, "apps": p.apps,
                 "proofs": p.proofs, "failed": p.failed, "cycles": p.cycles,
                 "mean_prove_ms": (p.proofs > 0).then(|| p.prove_ms / p.proofs),
                 "success_rate": (ended > 0).then(|| p.proofs as f64 / ended as f64),
             })
-        }).collect())
+        }).collect();
+        // By public name: the order of the internal names would hint at them.
+        shown.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        Ok(shown)
     }
 }
 
@@ -224,8 +309,16 @@ fn state_named(s: &str) -> Option<ProofJobState> {
         .into_iter().find(|v| public_state(*v) == s)
 }
 
-fn answer(v: Value) -> Response {
+/// An answer; a `null` one is a 404: what the page asked for is not there, or not shown.
+fn respond(v: Value) -> Response {
+    if v.is_null() {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "no such proof"}))).into_response();
+    }
     ([(header::CACHE_CONTROL, "public, max-age=10")], Json(v)).into_response()
+}
+
+fn unavailable(msg: &str) -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": msg}))).into_response()
 }
 
 fn refused(msg: &str) -> Response {
@@ -361,14 +454,21 @@ mod tests {
             client_id: format!("client-{id}"), elf_id: "cd".repeat(32), kind: ProofKind::Compressed as i32, priority: 0,
             state: state as i32,
             fail_status: (state == ProofJobState::Failed).then_some(StageStatus::InternalError as i32),
-            error: "secret detail".into(), node: (state != ProofJobState::Queued).then(|| "prover-1".into()), attempts: 1,
+            error: "secret detail".into(), node: (state != ProofJobState::Queued).then(|| "gpu-box-7".into()), attempts: 1,
             failed_on: vec![], cycles: if proven { 1_000 } else { 0 }, prove_ms: if proven { 2_000 } else { 0 }, created_ms,
             started_ms: (state != ProofJobState::Queued).then_some(created_ms + 10),
             finished_ms: ended.then_some(created_ms + 2_010), inputs: None, outputs: None,
         }
     }
 
+    /// Room for every request a test makes: the limits are tested on their own.
+    const ROOMY: Limits = Limits { keep: Duration::from_secs(10), at_once: 2, per_second: 1000.0, wait: Duration::from_secs(5) };
+
     async fn explorer() -> (tempfile::TempDir, String, String) {
+        explorer_with("", ROOMY).await
+    }
+
+    async fn explorer_with(more: &str, limits: Limits) -> (tempfile::TempDir, String, String) {
         let dir = tempfile::tempdir().unwrap();
         let cfg: SchedulerConfig = serde_yaml::from_str(&format!("data_dir: {}\ncluster_token_file: unused\n", dir.path().display())).unwrap();
         let fleet = Scheduler::new(cfg, Arc::new(MemoryStore::default()), "cluster".into());
@@ -391,10 +491,10 @@ mod tests {
         fleet.store.upsert(&refused).await.unwrap();
         let w = Arc::new(WorkloadController::new(fleet.clone(), "cluster".into()).unwrap());
         let cfg: ExplorerConfig = serde_yaml::from_str(
-            "listen: 127.0.0.1:0\ntitle: Test Explorer\napps:\n  - {namespace: zkm-public, app: mandate, label: Mandate}\n").unwrap();
+            &format!("listen: 127.0.0.1:0\ntitle: Test Explorer\napps:\n  - {{namespace: zkm-public, app: mandate, label: Mandate}}\n{more}")).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(axum::serve(listener, router(w, cfg)).into_future());
+        tokio::spawn(axum::serve(listener, limited(w, cfg, names_key("cluster-token"), limits)).into_future());
         (dir, url, private)
     }
 
@@ -454,8 +554,50 @@ mod tests {
         let (_, body) = get(&format!("{url}/api/v1/provers")).await;
         let p: Value = serde_json::from_str(&body).unwrap();
         let one = &p["provers"][0];
-        assert_eq!((one["name"].as_str(), one["status"].as_str(), one["proofs"].as_u64(), one["failed"].as_u64()),
-            (Some("prover-1"), Some("offline"), Some(1), Some(1)), "{body}");
+        assert_eq!((one["status"].as_str(), one["proofs"].as_u64(), one["failed"].as_u64()), (Some("offline"), Some(1), Some(1)), "{body}");
+        // A pseudonym, the same on every page, keyed by the cluster token: never the machine's name.
+        let name = one["name"].as_str().unwrap().to_owned();
+        assert!(name.starts_with("prover-") && name.len() == 15 && name != "prover-1", "{name}");
+        assert!(!body.contains("gpu-box-7"), "{body}");
+        let (_, body) = get(&format!("{url}/api/v1/proofs")).await;
+        assert!(!body.contains("gpu-box-7") && body.contains(&name), "{body}");
+        let other = Sha256::new().chain_update(names_key("another-token")).chain_update(b"gpu-box-7").finalize();
+        assert_ne!(name, format!("prover-{}", &hex::encode(other)[..8]), "another cluster names it otherwise");
+    }
+
+    #[tokio::test]
+    async fn the_operator_names_a_prover_publicly() {
+        let (_dir, url, _) = explorer_with("provers:\n  gpu-box-7: Ziren GPU 1\n", ROOMY).await;
+        let (_, body) = get(&format!("{url}/api/v1/provers")).await;
+        assert!(body.contains("Ziren GPU 1") && !body.contains("gpu-box-7"), "{body}");
+        let (_, body) = get(&format!("{url}/api/v1/proofs/p-2")).await;
+        assert!(body.contains("Ziren GPU 1"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn anyone_costs_the_store_at_most_the_limits() {
+        // Two answers a second at most, and none of them kept past 300 ms.
+        let tight = Limits { keep: Duration::from_millis(300), at_once: 1, per_second: 2.0, wait: Duration::from_millis(200) };
+        let (_dir, url, _) = explorer_with("", tight).await;
+        assert_eq!(get(&format!("{url}/api/v1/summary")).await.0, 200);
+        // Questions never asked before are each an answer to make: past the budget, 503.
+        let mut codes = Vec::new();
+        for i in 0..6 {
+            let r = reqwest::get(format!("{url}/api/v1/proofs/p-x{i}")).await.unwrap();
+            if r.status() == 503 {
+                assert_eq!(r.headers()[header::RETRY_AFTER], "2");
+            }
+            codes.push(r.status().as_u16());
+        }
+        assert!(codes.contains(&503) && codes.iter().filter(|c| **c == 404).count() <= 2, "{codes:?}");
+        // A question asked before still gets its last answer, however old, while the budget is spent.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        for _ in 0..4 {
+            let _ = reqwest::get(format!("{url}/api/v1/proofs/p-y")).await.unwrap();
+        }
+        let (status, body) = get(&format!("{url}/api/v1/summary")).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("Test Explorer"));
     }
 
     #[tokio::test]

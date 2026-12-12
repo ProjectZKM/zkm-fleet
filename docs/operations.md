@@ -207,9 +207,8 @@ the scheduler writes the apps it places. SDK clients use their app's endpoint;
 
 The scheduler can serve a public explorer of the proofs some apps have made, for
 anyone and with no token: the totals, proofs per day, the latest proofs (state, program,
-kind, cycles, times, the machine that proved it) and the provers. It reads the
-scheduler's own records when asked (answers are kept 10 seconds), so it adds no
-database, table or indexer.
+kind, cycles, times, the prover that proved it) and the provers. It reads the
+scheduler's own records when asked, so it adds no database, table or indexer.
 
 List the apps it shows in `fleet.yaml`; an app not listed is never shown nor counted:
 
@@ -221,11 +220,25 @@ explorer:
     - {namespace: clawup-mandate, app: clawup-mandate-prover, label: Mandate}
     - {namespace: NAMESPACE, app: APP, label: GOAT}
     - {namespace: ethproofs, app: ethproofs-z4, label: EthProofs}
+  provers:                          # optional public names, by machine agent name
+    ant-5090-2: Ziren GPU 1
 ```
 
 `namespace` is the namespace's name (or id). The page shows each app by its `label`:
 never its namespace or name, nor any job's owner, client id, inputs, outputs or error
 text. A request refused before it ran is not shown.
+
+A prover is never shown by its machine's, agent's or node's name: by its name in
+`provers`, else by a pseudonym such as `prover-3f9a2c1d`. The pseudonym is the same
+across restarts but keyed with a secret derived from the cluster token, so guessing a
+machine's name cannot confirm it; a new cluster token renames every prover.
+
+What anyone can cost the database is capped whatever they ask: an answer is kept 10
+seconds, the answers not kept are made at most 2 at once (of the store's 8 connections)
+and 10 a second across all callers, and each query runs read-only and is stopped by
+Postgres after 5 seconds. Past the cap a caller gets the last answer kept for the same
+question, however old, or a 503 with `Retry-After`. The cap is shared, so one caller
+can still keep others waiting: limit requests per client at the TLS proxy too.
 
 The Compose file publishes only the API. To serve the explorer, publish its port on
 loopback with an override next to `docker-compose.yml`:
