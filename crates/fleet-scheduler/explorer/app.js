@@ -6,7 +6,7 @@
 const COLORS = ["#ffa800", "#ffffff", "#8a5b00", "#ffd98a", "#707070", "#c47f00"];
 const REFRESH_MS = 15000;
 let timer = null;
-let view = { state: "", app: "", cursors: [], batch: "", runCursors: [] };
+let view = { state: "", prover: "", cursors: [] };
 
 function el(tag, attrs, ...children) {
   const e = document.createElement(tag);
@@ -76,41 +76,51 @@ async function titled() {
   return s;
 }
 
-// The listed batches' runs: their filters, table and pager.
-function runsPanel(s, page) {
-  const pill = (label, on, pick) => el("button", { type: "button", class: "pill" + (on ? " on" : ""), onclick: pick }, label);
+const pill = (label, on, pick) => el("button", { type: "button", class: "pill" + (on ? " on" : ""), onclick: pick }, label);
+const proverLink = name => el("a", { href: "#/provers/" + encodeURIComponent(name) }, name);
+const jobLink = (id, n) => el("a", { href: "#/jobs/" + encodeURIComponent(id) }, short(id, n));
+function rate(r) { return r === null || r === undefined ? "—" : (100 * r).toFixed(1) + "%"; }
+
+// The latest jobs, proofs and runs alike: of one prover when `only` names it, else of all
+// `provers`, with their filters, table and pager.
+async function jobsPanel(provers, only) {
+  const prover = only || view.prover;
+  const page = await api("jobs?" + new URLSearchParams({ state: view.state, prover, before: view.cursors.at(-1) || "" }));
+  const states = [["", "All"], ["running", "Running"], ["queued", "Queued"], ["succeeded", "Succeeded"], ["failed", "Failed"], ["cancelled", "Cancelled"]];
   const filters = el("div", { class: "filters" },
-    el("h2", {}, "Latest batch runs"), el("span", { class: "sep" }),
-    [["", "All batches"], ...s.batches.map(b => [b.label, b.label])].map(([k, l]) =>
-      pill(l, view.batch === k, () => { view = { ...view, batch: k, runCursors: [] }; route(); })));
-  const rows = page.runs.map(r => el("tr", {},
-    el("td", {}, chip(r.state)),
-    el("td", { class: "mono" }, r.id),
-    el("td", {}, r.batch),
-    el("td", { class: "num" }, count(r.gpus)),
-    el("td", { class: "num" }, duration(r.run_ms)),
-    el("td", { class: "mono" }, r.prover || "—"),
-    el("td", { class: "num", title: when(r.created_ms) }, r.created_ms ? ago(r.created_ms) : "—")));
+    el("h2", {}, only ? "Jobs" : "Latest jobs"), el("span", { class: "sep" }),
+    states.map(([k, l]) => pill(l, view.state === k, () => { view = { ...view, state: k, cursors: [] }; route(); })),
+    only ? null : el("span", { class: "sep" }),
+    only ? null : [["", "All provers"], ...provers.map(p => [p, p])].map(([k, l]) =>
+      pill(l, view.prover === k, () => { view = { ...view, prover: k, cursors: [] }; route(); })));
+  // A proof shows its program, kind and cycles; a run, its GPUs.
+  const proof = j => j.type === "proof";
+  const rows = page.jobs.map(j => el("tr", {},
+    el("td", {}, chip(j.state)),
+    el("td", { class: "mono" }, jobLink(j.id, 6)),
+    el("td", {}, proverLink(j.prover)),
+    el("td", { class: "mono", title: j.program || "" }, proof(j) ? short(j.program, 6) : "—"),
+    el("td", {}, proof(j) ? j.kind : "batch run"),
+    el("td", { class: "num" }, proof(j) ? big(j.cycles) : "—"),
+    el("td", { class: "num" }, proof(j) ? "—" : count(j.gpus)),
+    el("td", { class: "num" }, duration(proof(j) ? j.prove_ms : j.run_ms)),
+    el("td", { class: "num", title: when(j.created_ms) }, j.created_ms ? ago(j.created_ms) : "—")));
   const table = el("div", { class: "scroll" }, el("table", {},
-    el("thead", {}, el("tr", {}, ["Status", "Run", "Batch"].map(h => el("th", { scope: "col" }, h)),
-      ["GPUs", "Run time"].map(h => el("th", { scope: "col", class: "num" }, h)),
-      el("th", { scope: "col" }, "Prover"), el("th", { scope: "col", class: "num" }, "Submitted"))),
-    el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 7 }, "No runs yet.")))));
+    el("thead", {}, el("tr", {}, ["Status", "Job", "Prover", "Program", "Kind"].map(h => el("th", { scope: "col" }, h)),
+      ["Cycles", "GPUs", "Time", "Created"].map(h => el("th", { scope: "col", class: "num" }, h)))),
+    el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 9 }, "No jobs yet.")))));
   const pager = el("div", { class: "pager" },
-    el("span", {}, view.runCursors.length ? "Page " + (view.runCursors.length + 1) : "Newest first"),
-    el("button", { type: "button", class: "pill", disabled: !view.runCursors.length, onclick: () => { view.runCursors.pop(); route(); } }, "Newer"),
-    el("button", { type: "button", class: "pill", disabled: !page.next, onclick: () => { view.runCursors.push(page.next); route(); } }, "Older"));
+    el("span", {}, view.cursors.length ? "Page " + (view.cursors.length + 1) : "Newest first"),
+    el("button", { type: "button", class: "pill", disabled: !view.cursors.length, onclick: () => { view.cursors.pop(); route(); } }, "Newer"),
+    el("button", { type: "button", class: "pill", disabled: !page.next, onclick: () => { view.cursors.push(page.next); route(); } }, "Older"));
   return [el("section", { class: "filters-wrap" }, filters), table, pager];
 }
 
-// The home page: totals, proofs by day, the latest proofs and the latest batch runs.
+// The home page: totals, proofs by day and the latest jobs.
 async function home() {
-  nav("proofs");
-  const [s, d, page] = await Promise.all([
-    titled(), api("daily?days=14"),
-    api("proofs?" + new URLSearchParams({ state: view.state, app: view.app, before: view.cursors.at(-1) || "" })),
-  ]);
-  const runs = s.batches.length ? await api("runs?" + new URLSearchParams({ batch: view.batch, before: view.runCursors.at(-1) || "" })) : null;
+  nav("jobs");
+  const [s, d] = await Promise.all([titled(), api("daily?days=14")]);
+  const jobs = await jobsPanel([...s.apps.map(a => a.label), ...s.batches.map(b => b.label)]);
   const colors = Object.fromEntries(d.apps.map((a, i) => [a, COLORS[i % COLORS.length]]));
   const most = Math.max(1, ...d.days.map(x => Object.values(x.apps).reduce((n, a) => n + a.proofs, 0)));
   const chart = el("div", { class: "chart", role: "img", "aria-label": "Proofs per day, last 14 days, by app" },
@@ -126,34 +136,8 @@ async function home() {
       }
       return col;
     }));
-  const pill = (label, on, pick) => el("button", { type: "button", class: "pill" + (on ? " on" : ""), onclick: pick }, label);
-  const states = [["", "All"], ["proving", "Proving"], ["queued", "Queued"], ["proven", "Proven"], ["failed", "Failed"]];
-  const filters = el("div", { class: "filters" },
-    el("h2", {}, "Latest proofs"), el("span", { class: "sep" }),
-    states.map(([k, l]) => pill(l, view.state === k, () => { view = { ...view, state: k, cursors: [] }; route(); })),
-    el("span", { class: "sep" }),
-    [["", "All apps"], ...d.apps.map(a => [a, a])].map(([k, l]) => pill(l, view.app === k, () => { view = { ...view, app: k, cursors: [] }; route(); })));
-  const rows = page.proofs.map(p => el("tr", {},
-    el("td", {}, chip(p.state)),
-    el("td", { class: "mono" }, el("a", { href: "#/proofs/" + encodeURIComponent(p.id) }, short(p.id, 6))),
-    el("td", {}, p.app),
-    el("td", { class: "mono", title: p.program }, short(p.program, 6)),
-    el("td", {}, p.kind),
-    el("td", { class: "num" }, big(p.cycles)),
-    el("td", { class: "num" }, duration(p.prove_ms)),
-    el("td", { class: "mono" }, p.prover || "—"),
-    el("td", { class: "num", title: when(p.created_ms) }, ago(p.created_ms))));
-  const table = el("div", { class: "scroll" }, el("table", {},
-    el("thead", {}, el("tr", {}, ["Status", "Proof", "App", "Program", "Kind"].map(h => el("th", { scope: "col" }, h)),
-      ["Cycles", "Prove time"].map(h => el("th", { scope: "col", class: "num" }, h)),
-      el("th", { scope: "col" }, "Prover"), el("th", { scope: "col", class: "num" }, "Created"))),
-    el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 9 }, "No proofs yet.")))));
-  const pager = el("div", { class: "pager" },
-    el("span", {}, view.cursors.length ? "Page " + (view.cursors.length + 1) : "Newest first"),
-    el("button", { type: "button", class: "pill", disabled: !view.cursors.length, onclick: () => { view.cursors.pop(); route(); } }, "Newer"),
-    el("button", { type: "button", class: "pill", disabled: !page.next, onclick: () => { view.cursors.push(page.next); route(); } }, "Older"));
   show(
-    el("div", { class: "head" }, el("h1", {}, "Proofs"), el("span", { class: "lede" }, "The latest proofs of the public apps.")),
+    el("div", { class: "head" }, el("h1", {}, "Jobs"), el("span", { class: "lede" }, "The latest proofs and batch runs of the public provers.")),
     el("div", { class: "cards" },
       card("Total proofs", count(s.proofs), "+" + count(s.proofs_24h) + " in 24 h"),
       card("Total cycles", big(s.cycles), big(s.cycles_24h) + " in 24 h"),
@@ -165,65 +149,87 @@ async function home() {
         el("div", { class: "legend" }, d.apps.map(a => { const sw = el("i", { class: "sw" }); sw.style.background = colors[a]; return el("span", {}, sw, a); }))),
       chart,
       el("div", { class: "axis" }, el("span", {}, day(d.days[0].day_ms)), el("span", {}, day(d.days.at(-1).day_ms)))),
-    el("section", { class: "filters-wrap" }, filters), table, pager,
-    runs ? runsPanel(s, runs) : null);
+    jobs);
 }
 
+// What a prover did: an app proves, a batch runs. `cycles` for an app, GPU hours for a batch.
+function work(x) { return x.kind === "batch" ? count(x.gpu_hours) + " GPU h" : big(x.cycles); }
+
+// The provers: each listed app and batch, what it runs now and what it did in all.
 async function provers() {
   nav("provers");
   const [s, p] = await Promise.all([titled(), api("provers")]);
   const rows = p.provers.map(x => el("tr", {},
-    el("th", { scope: "row", class: "mono" }, x.name),
+    el("th", { scope: "row" }, proverLink(x.name)),
+    el("td", {}, x.kind === "batch" ? "Batch" : "App"),
     el("td", {}, chip(x.status)),
     el("td", { class: "num" }, count(x.gpus)),
-    el("td", {}, x.apps.join(", ") || "—"),
-    el("td", { class: "num" }, count(x.proofs)),
-    el("td", { class: "num" }, big(x.cycles)),
-    el("td", { class: "num" }, x.success_rate === null ? "—" : (100 * x.success_rate).toFixed(1) + "%"),
-    el("td", { class: "num" }, duration(x.mean_prove_ms)),
-    el("td", { class: "num" }, count(x.runs))));
+    el("td", { class: "num" }, count(x.replicas)),
+    el("td", { class: "num" }, count(x.done)),
+    el("td", { class: "num" }, count(x.done_24h)),
+    el("td", { class: "num" }, work(x)),
+    el("td", { class: "num" }, rate(x.success_rate)),
+    el("td", { class: "num" }, duration(x.mean_ms))));
   show(
-    el("div", { class: "head" }, el("h1", {}, "Provers"), el("span", { class: "lede" }, "The machines proving for the public apps and batches, last 24 hours.")),
+    el("div", { class: "head" }, el("h1", {}, "Provers"), el("span", { class: "lede" }, "The public apps and batches: what each runs now, and what it has done.")),
     el("div", { class: "cards" },
       card("Provers online", count(s.provers_online) + " / " + count(s.provers)),
       card("GPUs online", count(s.gpus_online)),
       card("Proofs in 24 h", count(s.proofs_24h)),
-      card("Success rate, 24 h", s.proofs_24h + s.failed_24h ? (100 * s.proofs_24h / (s.proofs_24h + s.failed_24h)).toFixed(1) + "%" : "—")),
+      card("Batch runs in 24 h", count(s.runs_24h))),
     el("div", { class: "scroll" }, el("table", {},
-      el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Prover"), el("th", { scope: "col" }, "Status"),
-        el("th", { scope: "col", class: "num" }, "GPUs"), el("th", { scope: "col" }, "Apps"),
-        ["Proofs", "Cycles", "Success", "Mean prove time", "Batch runs"].map(h => el("th", { scope: "col", class: "num" }, h)))),
-      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 9 }, "No provers yet."))))),
-    el("p", { class: "note" }, "Each prover is shown by a public name or a pseudonym, never by its machine's name or address."));
+      el("thead", {}, el("tr", {}, ["Prover", "Kind", "Status"].map(h => el("th", { scope: "col" }, h)),
+        ["GPUs", "Replicas", "Done", "Done, 24 h", "Work", "Success", "Mean time"].map(h => el("th", { scope: "col", class: "num" }, h)))),
+      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 10 }, "No provers yet."))))),
+    el("p", { class: "note" }, "A prover is a public app or batch; done counts its proofs or its succeeded runs. GPUs and replicas are what it runs now, and a batch's replicas are its running runs. Machines are never shown."));
 }
 
-async function proof(id) {
-  nav("proofs");
+// One prover: its cards and its jobs.
+async function prover(name) {
+  nav("provers");
+  const [, p] = await Promise.all([titled(), api("provers")]);
+  const x = p.provers.find(v => v.name === name);
+  const crumb = el("nav", { "aria-label": "Breadcrumb", class: "crumb" }, el("a", { href: "#/provers" }, "Provers"), " / ", name);
+  if (!x) return show(crumb, el("p", { class: "empty" }, "No such prover."));
+  const jobs = await jobsPanel([], name);
+  show(crumb,
+    el("div", { class: "head" }, el("h1", {}, x.name), chip(x.status), el("span", { class: "lede" }, x.kind === "batch" ? "Batch" : "App")),
+    el("div", { class: "cards" },
+      card("GPUs now", count(x.gpus), count(x.replicas) + (x.kind === "batch" ? " running runs" : " replicas")),
+      card(x.kind === "batch" ? "Succeeded runs" : "Proofs", count(x.done), "+" + count(x.done_24h) + " in 24 h"),
+      card("Success rate", rate(x.success_rate), count(x.failed) + " failed"),
+      card(x.kind === "batch" ? "GPU hours" : "Cycles", work(x), "mean time " + duration(x.mean_ms))),
+    jobs);
+}
+
+// One job: a proof or a batch run.
+async function job(id) {
+  nav("jobs");
   await titled();
-  const p = await api("proofs/" + encodeURIComponent(id));
-  if (!p) return show(el("p", {}, el("a", { href: "#/" }, "Proofs"), " / ", id), el("p", { class: "empty" }, "No such proof among the public apps."));
+  const j = await api("jobs/" + encodeURIComponent(id));
+  const crumb = el("nav", { "aria-label": "Breadcrumb", class: "crumb" }, el("a", { href: "#/" }, "Jobs"), " / ", short(id, 6));
+  if (!j) return show(crumb, el("p", { class: "empty" }, "No such job among the public provers."));
   const field = (k, v, mono) => el("div", {}, el("div", { class: "k" }, k), el("div", { class: "v" + (mono ? " mono" : "") }, v));
-  const waited = p.started_ms ? p.started_ms - p.created_ms : null;
-  show(
-    el("nav", { "aria-label": "Breadcrumb", class: "crumb" }, el("a", { href: "#/" }, "Proofs"), " / ", short(p.id, 6)),
-    el("div", { class: "head" }, el("h1", { class: "mono" }, short(p.id, 12)), chip(p.state)),
+  const proof = j.type === "proof";
+  const waited = j.started_ms ? j.started_ms - j.created_ms : null;
+  show(crumb,
+    el("div", { class: "head" }, el("h1", { class: "mono" }, short(j.id, 12)), chip(j.state)),
     el("section", { class: "panel" }, el("h2", {}, "Timeline"),
       el("div", { class: "steps" },
-        field("Requested", when(p.created_ms), true),
+        field(proof ? "Requested" : "Submitted", when(j.created_ms), true),
         field("Waited", duration(waited), true),
-        field("Proving started", when(p.started_ms), true),
-        field("Proved in", duration(p.prove_ms), true),
-        field(p.state === "failed" ? "Failed" : "Finished", when(p.finished_ms), true))),
+        field("Started", when(j.started_ms), true),
+        field(proof ? "Proved in" : "Ran for", duration(proof ? j.prove_ms : j.run_ms), true),
+        field(j.state === "failed" ? "Failed" : "Finished", when(j.finished_ms), true))),
     el("section", { class: "panel" }, el("h2", {}, "Details"),
       el("div", { class: "fields" },
-        field("Proof ID", p.id, true),
-        field("App", p.app),
-        field("Program", p.program || "—", true),
-        field("Proof kind", p.kind),
-        field("Cycles", count(p.cycles), true),
-        field("Prover", p.prover || "—", true),
-        field("Attempts", count(p.attempts), true),
-        p.failure ? field("Failure", p.failure) : null)));
+        field(proof ? "Proof ID" : "Run", j.id, true),
+        field("Prover", proverLink(j.prover)),
+        proof ? field("Program", j.program || "—", true) : null,
+        field("Kind", proof ? j.kind : "batch run"),
+        proof ? field("Cycles", count(j.cycles), true) : field("GPUs", count(j.gpus), true),
+        proof ? field("Attempts", count(j.attempts), true) : null,
+        j.failure ? field("Failure", j.failure) : null)));
 }
 
 async function route() {
@@ -231,21 +237,22 @@ async function route() {
   const hash = location.hash.replace(/^#/, "") || "/";
   try {
     if (hash === "/provers") await provers();
-    else if (hash.startsWith("/proofs/")) await proof(decodeURIComponent(hash.slice(8)));
+    else if (hash.startsWith("/provers/")) await prover(decodeURIComponent(hash.slice(9)));
+    else if (hash.startsWith("/jobs/")) await job(decodeURIComponent(hash.slice(6)));
     else await home();
   } catch (e) {
     failed(e);
   }
   // Refresh the newest pages only: an older page stays as it was read.
-  if (!view.cursors.length && !view.runCursors.length) timer = setTimeout(route, REFRESH_MS);
+  if (!view.cursors.length) timer = setTimeout(route, REFRESH_MS);
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("search").addEventListener("submit", ev => {
     ev.preventDefault();
     const q = document.getElementById("q").value.trim();
-    if (q) location.hash = "#/proofs/" + encodeURIComponent(q);
+    if (q) location.hash = "#/jobs/" + encodeURIComponent(q);
   });
-  window.addEventListener("hashchange", () => { view = { ...view, cursors: [], runCursors: [] }; route(); });
+  window.addEventListener("hashchange", () => { view = { ...view, cursors: [] }; route(); });
   route();
 });

@@ -706,7 +706,6 @@ async fn explorer_queries_match() {
         let totals = pg.job_totals(&apps, since).await.unwrap();
         assert_eq!(totals, memory.job_totals(&apps, since).await.unwrap(), "totals since {since}");
         assert_eq!(pg.job_days(&apps, since).await.unwrap(), memory.job_days(&apps, since).await.unwrap(), "days since {since}");
-        assert_eq!(pg.node_totals(&apps, since).await.unwrap(), memory.node_totals(&apps, since).await.unwrap(), "nodes since {since}");
     }
     let all = pg.job_totals(&apps, 0).await.unwrap();
     let mandate = all.apps.iter().find(|a| a.app == "mandate").unwrap();

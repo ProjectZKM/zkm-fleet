@@ -82,8 +82,6 @@ pub trait Store: Send + Sync {
     async fn job_totals(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<JobTotals>;
     /// The apps' proven jobs created since `since_ms`, by app and UTC day.
     async fn job_days(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<Vec<DayTotals>>;
-    /// The apps' jobs created since `since_ms` that ran on a node, by node and app.
-    async fn node_totals(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<Vec<NodeTotals>>;
     /// The apps' newest jobs, in `state` if given, older than `before` = (created_ms, id).
     async fn job_page(&self, apps: &[AppRef], state: Option<ProofJobState>, before: Option<(u64, String)>, limit: usize,
     ) -> anyhow::Result<Vec<ProofJob>>;
@@ -96,7 +94,7 @@ pub type AppRef = (String, String);
 
 const DAY_MS: u64 = 86_400_000;
 
-/// One app's jobs, counted. `proofs` and `cycles` are its succeeded jobs'.
+/// One app's jobs, counted. `proofs`, `cycles` and `prove_ms` are its succeeded jobs'.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppTotals {
     pub namespace: String,
@@ -105,6 +103,7 @@ pub struct AppTotals {
     pub failed: u64,
     pub active: u64,
     pub cycles: u64,
+    pub prove_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -123,17 +122,6 @@ pub struct DayTotals {
     pub cycles: u64,
 }
 
-/// What one node did for one app: `prove_ms` is summed over its `proofs`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NodeTotals {
-    pub node: String,
-    pub namespace: String,
-    pub app: String,
-    pub proofs: u64,
-    pub failed: u64,
-    pub cycles: u64,
-    pub prove_ms: u64,
-}
 
 /// Whether the explorer counts `j`, a job of one of `apps`: a refusal it does not.
 fn explored(apps: &[AppRef], j: &ProofJob) -> bool {
@@ -405,6 +393,7 @@ impl Store for MemoryStore {
                 ProofJobState::Succeeded => {
                     t.proofs += 1;
                     t.cycles += j.cycles;
+                    t.prove_ms += j.prove_ms;
                     programs.insert(j.elf_id.clone());
                 }
                 ProofJobState::Failed => t.failed += 1,
@@ -427,27 +416,6 @@ impl Store for MemoryStore {
             t.cycles += j.cycles;
         }
         Ok(by_day.into_values().collect())
-    }
-
-    async fn node_totals(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<Vec<NodeTotals>> {
-        let jobs = self.jobs.lock();
-        let mut by_node: std::collections::BTreeMap<(String, String, String), NodeTotals> = Default::default();
-        for j in jobs.values().filter(|j| explored(apps, j) && j.created_ms >= since_ms) {
-            let Some(node) = &j.node else { continue };
-            let t = by_node.entry((node.clone(), j.namespace.clone(), j.app.clone())).or_insert_with(|| NodeTotals {
-                node: node.clone(), namespace: j.namespace.clone(), app: j.app.clone(), ..Default::default()
-            });
-            match j.state() {
-                ProofJobState::Succeeded => {
-                    t.proofs += 1;
-                    t.cycles += j.cycles;
-                    t.prove_ms += j.prove_ms;
-                }
-                ProofJobState::Failed => t.failed += 1,
-                _ => {}
-            }
-        }
-        Ok(by_node.into_values().collect())
     }
 
     async fn job_page(&self, apps: &[AppRef], state: Option<ProofJobState>, before: Option<(u64, String)>, limit: usize,
@@ -1072,7 +1040,8 @@ impl Store for PgStore {
             "SELECT namespace, app, count(*) FILTER (WHERE state = 'succeeded') AS proofs, \
                     count(*) FILTER (WHERE state = 'failed') AS failed, \
                     count(*) FILTER (WHERE state IN ('queued', 'running')) AS active, \
-                    coalesce(sum(cycles) FILTER (WHERE state = 'succeeded'), 0)::int8 AS cycles \
+                    coalesce(sum(cycles) FILTER (WHERE state = 'succeeded'), 0)::int8 AS cycles, \
+                    coalesce(sum(prove_ms) FILTER (WHERE state = 'succeeded'), 0)::int8 AS prove_ms \
              FROM fleet_jobs WHERE {EXPLORED} GROUP BY namespace, app ORDER BY namespace, app"))
             .bind(&namespaces).bind(&names).bind(since).fetch_all(&mut *tx).await?;
         let programs: i64 = sqlx::query_scalar(&format!(
@@ -1085,6 +1054,7 @@ impl Store for PgStore {
             failed: r.try_get::<i64, _>("failed")? as u64,
             active: r.try_get::<i64, _>("active")? as u64,
             cycles: r.try_get::<i64, _>("cycles")? as u64,
+            prove_ms: r.try_get::<i64, _>("prove_ms")? as u64,
         })).collect::<anyhow::Result<_>>()?;
         Ok(JobTotals { apps, programs: programs as u64 })
     }
@@ -1102,27 +1072,6 @@ impl Store for PgStore {
             day: r.try_get::<i64, _>("day")? as u64,
             proofs: r.try_get::<i64, _>("proofs")? as u64,
             cycles: r.try_get::<i64, _>("cycles")? as u64,
-        })).collect()
-    }
-
-    async fn node_totals(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<Vec<NodeTotals>> {
-        let (namespaces, names) = app_columns(apps);
-        let mut tx = explorer_tx(&self.pool).await?;
-        let rows = sqlx::query(&format!(
-            "SELECT node, namespace, app, count(*) FILTER (WHERE state = 'succeeded') AS proofs, \
-                    count(*) FILTER (WHERE state = 'failed') AS failed, \
-                    coalesce(sum(cycles) FILTER (WHERE state = 'succeeded'), 0)::int8 AS cycles, \
-                    coalesce(sum(prove_ms) FILTER (WHERE state = 'succeeded'), 0)::int8 AS prove_ms \
-             FROM fleet_jobs WHERE {EXPLORED} AND node IS NOT NULL GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"))
-            .bind(&namespaces).bind(&names).bind(i64::try_from(since_ms)?).fetch_all(&mut *tx).await?;
-        rows.iter().map(|r| Ok(NodeTotals {
-            node: r.try_get("node")?,
-            namespace: r.try_get("namespace")?,
-            app: r.try_get("app")?,
-            proofs: r.try_get::<i64, _>("proofs")? as u64,
-            failed: r.try_get::<i64, _>("failed")? as u64,
-            cycles: r.try_get::<i64, _>("cycles")? as u64,
-            prove_ms: r.try_get::<i64, _>("prove_ms")? as u64,
         })).collect()
     }
 
