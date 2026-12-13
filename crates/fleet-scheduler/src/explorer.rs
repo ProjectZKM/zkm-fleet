@@ -7,11 +7,11 @@
 //! never by its namespace. Of a proof job it shows the app's label, the program, the proof
 //! kind, state, cycles, times and attempts; never its owner, namespace, tag, client id, inputs,
 //! outputs or error text. Of a batch run it shows the batch's label, a pseudonym for the run,
-//! its state, GPUs and times; never its id, owner, request, logs or error text. Of a prover it
-//! shows its status, GPUs and replicas now and what it did in the last day: an app's from its
-//! live replicas and deployments (so one that proves outside Fleet's proof jobs shows too) and
-//! its proof jobs, a batch's from its runs. No machine, node or agent is ever shown, named or
-//! counted on its own.
+//! its state and times; never its id, owner, request, logs or error text. Of a prover it shows
+//! its status and replicas now and what it has done: an app's from its live replicas and
+//! deployments (so one that proves outside Fleet's proof jobs shows too) and its proof jobs, a
+//! batch's from its runs. No machine, node or agent is ever shown, named or counted on its own,
+//! nor the GPUs anything runs on: only a batch's GPU hours, the work its runs did.
 //!
 //! Anyone can ask, so what anyone can cost the database is capped, whatever they ask: an
 //! answer is kept 10 s, and the answers not kept are made at most 2 at once and 10 a second
@@ -178,7 +178,6 @@ impl Explorer {
             "type": "run",
             "prover": label,
             "state": run_state(j),
-            "gpus": j.gpus(),
             "created_ms": created,
             "started_ms": started,
             "finished_ms": finished,
@@ -294,7 +293,6 @@ impl Explorer {
                 .filter(|d| (&d.namespace, &d.app) == (&l.key.0, &l.key.1) && d.state != "offline" && !on.contains(&d.worker))
                 .collect();
             let count = replicas.len() + others.len();
-            let gpus = total(replicas.iter().map(|n| f64::from(n.gpus)).chain(others.iter().map(|d| d.gpus)));
             let status = if count == 0 { "offline" }
                 else if replicas.iter().any(|n| n.busy.is_some()) { "proving" }
                 else if others.iter().any(|d| d.state == "running") { "running" }
@@ -310,7 +308,7 @@ impl Explorer {
             let figure = |v: u64| if proves { json!(v) } else { Value::Null };
             let ended = t.proofs + t.failed;
             json!({
-                "name": l.label, "kind": "app", "status": status, "gpus": gpus, "replicas": count,
+                "name": l.label, "kind": "app", "status": status, "replicas": count,
                 "done": figure(t.proofs), "done_24h": figure(d.proofs), "failed": figure(t.failed),
                 "success_rate": (ended > 0).then(|| t.proofs as f64 / ended as f64),
                 "mean_ms": (t.proofs > 0).then(|| t.prove_ms / t.proofs),
@@ -335,7 +333,7 @@ fn batch_prover(label: &str, runs: &[(String, Job)], since: u64, now: u64) -> Va
     let gpu_ms = total(mine.iter().map(|j| gpu_ms(j, now)));
     json!({
         "name": label, "kind": "batch", "status": status,
-        "gpus": total(running.iter().map(|j| j.gpus())), "replicas": running.len(),
+        "replicas": running.len(),
         "done": succeeded.len(), "done_24h": done_24h, "failed": failed,
         "success_rate": (judged > 0).then(|| succeeded.len() as f64 / judged as f64),
         "mean_ms": (!succeeded.is_empty()).then(|| succeeded.iter().sum::<u64>() / succeeded.len() as u64),
@@ -452,7 +450,6 @@ async fn summary(State(e): State<Arc<Explorer>>) -> Response {
             "active": sum(&all, |a| a.active),
             "proofs_24h": sum(&day, |a| a.proofs), "failed_24h": sum(&day, |a| a.failed), "cycles_24h": sum(&day, |a| a.cycles),
             "provers": provers.len(), "provers_online": online.len(),
-            "gpus_online": total(online.iter().map(|p| p["gpus"].as_f64().unwrap_or(0.0))),
             "batches": batches.iter().map(|b| batch(&b.label)).collect::<Vec<_>>(),
             "runs": runs.len(),
             "runs_24h": runs.iter().filter(|(_, j)| ms(j.submitted_at()).is_some_and(|c| c >= since)).count(),
@@ -765,7 +762,7 @@ mod tests {
         };
         // Mandate has a live replica on machine-one, beside a busy unlisted app's.
         let nodes = [node("m1-a", "machine-one", "mandate", 1, false), node("m1-b", "machine-one", "private-app", 4, true)];
-        let deployed = |app: &str, worker: &str, state| Deployed { namespace: ns.clone(), app: app.into(), worker: worker.into(), gpus: 4.0, state };
+        let deployed = |app: &str, worker: &str, state| Deployed { namespace: ns.clone(), app: app.into(), worker: worker.into(), state };
         let deployed = [
             // GOAT proves outside Fleet's proof jobs; its past proof jobs don't stand for its
             // running deployment. An unlisted app's deployment is never shown.
@@ -779,12 +776,13 @@ mod tests {
         let shown = e.app_provers(&listed, &nodes, &day, &day, &deployed);
         assert_eq!(shown.iter().map(|p| p["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Mandate", "GOAT"], "the listed apps, in order");
         let (mandate, goat) = (&shown[0], &shown[1]);
-        assert_eq!((mandate["status"].as_str(), mandate["gpus"].as_f64(), mandate["replicas"].as_u64(), mandate["done"].as_u64()),
-            (Some("idle"), Some(1.0), Some(1), Some(0)), "its own replica only, not the busy one beside it: {mandate}");
-        assert_eq!((goat["status"].as_str(), goat["gpus"].as_f64(), goat["done"].as_u64(), goat["mean_ms"].as_u64()),
-            (Some("running"), Some(4.0), Some(3), Some(2_000)), "{goat}");
+        assert_eq!((mandate["status"].as_str(), mandate["replicas"].as_u64(), mandate["done"].as_u64()),
+            (Some("idle"), Some(1), Some(0)), "its own replica only, not the busy one beside it: {mandate}");
+        assert_eq!((goat["status"].as_str(), goat["replicas"].as_u64(), goat["done"].as_u64(), goat["mean_ms"].as_u64()),
+            (Some("running"), Some(1), Some(3), Some(2_000)), "{goat}");
         let body = serde_json::to_string(&shown).unwrap();
         assert!(!body.contains("machine-") && !body.contains("private") && !body.contains("m1-"), "{body}");
+        assert!(!body.contains("gpus"), "no GPUs shown: {body}");
     }
 
     /// An explorer with no apps' proof jobs, for the provers made of replicas, deployments and runs.
@@ -824,16 +822,17 @@ mod tests {
         let perf = batch_prover("Perf", &runs, since, now_ms());
         // One running run now. Of all its runs, two succeeded (in 300 s and 1000 s) and one
         // failed; of the last day's, one succeeded.
-        assert_eq!((perf["kind"].as_str(), perf["status"].as_str(), perf["gpus"].as_f64(), perf["replicas"].as_u64()),
-            (Some("batch"), Some("running"), Some(2.0), Some(1)), "{perf}");
+        assert_eq!((perf["kind"].as_str(), perf["status"].as_str(), perf["replicas"].as_u64()),
+            (Some("batch"), Some("running"), Some(1)), "{perf}");
+        assert!(perf.get("gpus").is_none(), "no GPUs shown: {perf}");
         assert_eq!((perf["done"].as_u64(), perf["done_24h"].as_u64(), perf["failed"].as_u64(), perf["mean_ms"].as_u64()),
             (Some(2), Some(1), Some(1), Some(650_000)), "{perf}");
         assert!(perf["cycles"].is_null() && perf["gpu_hours"].as_f64().unwrap() > 0.0, "GPU hours, not cycles, for a batch: {perf}");
         assert_eq!(batch_prover("Test", &runs, since, now_ms())["status"], "queued");
         let idle = batch_prover("Idle", &runs, since, now_ms());
         assert_eq!(idle["status"], "idle");
-        // Nothing running is 0 GPUs, not -0.
-        assert!(idle.to_string().contains(r#""gpus":0.0"#) && idle.to_string().contains(r#""gpu_hours":0.0"#), "{idle}");
+        // No GPU hours is 0, not -0.
+        assert!(idle.to_string().contains(r#""gpu_hours":0.0"#), "{idle}");
         assert!(!perf.to_string().contains("machine-"), "{perf}");
     }
 
@@ -848,7 +847,7 @@ mod tests {
         let v = e.run_value("Perf", &run("rep-gpu-c124-4c81ebf0", "failed", Some("machine-b"), Some(1_500.0), Some(1_501.5)));
         assert_eq!((v["state"].as_str(), v["run_ms"].as_u64(), v["created_ms"].as_u64()), (Some("failed"), Some(1_500), Some(1_000_000)));
         let body = v.to_string();
-        for secret in ["rep-gpu", "machine-b", "secret", "abab"] {
+        for secret in ["rep-gpu", "machine-b", "secret", "abab", "\"gpus\""] {
             assert!(!body.contains(secret), "{secret}: {body}");
         }
         assert!(v["id"].as_str().unwrap().starts_with("run-"));

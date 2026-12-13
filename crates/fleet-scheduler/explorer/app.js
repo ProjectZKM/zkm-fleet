@@ -93,7 +93,7 @@ async function jobsPanel(provers, only) {
     only ? null : el("span", { class: "sep" }),
     only ? null : [["", "All provers"], ...provers.map(p => [p, p])].map(([k, l]) =>
       pill(l, view.prover === k, () => { view = { ...view, prover: k, cursors: [] }; route(); })));
-  // A proof shows its program, kind and cycles; a run, its GPUs.
+  // A proof shows its program, kind and cycles.
   const proof = j => j.type === "proof";
   const rows = page.jobs.map(j => el("tr", {},
     el("td", {}, chip(j.state)),
@@ -102,13 +102,12 @@ async function jobsPanel(provers, only) {
     el("td", { class: "mono", title: j.program || "" }, proof(j) ? short(j.program, 6) : "—"),
     el("td", {}, proof(j) ? j.kind : "batch run"),
     el("td", { class: "num" }, proof(j) ? big(j.cycles) : "—"),
-    el("td", { class: "num" }, proof(j) ? "—" : count(j.gpus)),
     el("td", { class: "num" }, duration(proof(j) ? j.prove_ms : j.run_ms)),
     el("td", { class: "num", title: when(j.created_ms) }, j.created_ms ? ago(j.created_ms) : "—")));
   const table = el("div", { class: "scroll" }, el("table", {},
     el("thead", {}, el("tr", {}, ["Status", "Job", "Prover", "Program", "Kind"].map(h => el("th", { scope: "col" }, h)),
-      ["Cycles", "GPUs", "Time", "Created"].map(h => el("th", { scope: "col", class: "num" }, h)))),
-    el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 9 }, "No jobs yet.")))));
+      ["Cycles", "Time", "Created"].map(h => el("th", { scope: "col", class: "num" }, h)))),
+    el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 8 }, "No jobs yet.")))));
   const pager = el("div", { class: "pager" },
     el("span", {}, view.cursors.length ? "Page " + (view.cursors.length + 1) : "Newest first"),
     el("button", { type: "button", class: "pill", disabled: !view.cursors.length, onclick: () => { view.cursors.pop(); route(); } }, "Newer"),
@@ -143,7 +142,7 @@ async function home() {
       card("Total cycles", big(s.cycles), big(s.cycles_24h) + " in 24 h"),
       card("Programs", count(s.programs), "across " + s.apps.length + " apps"),
       s.batches.length ? card("Batch runs", count(s.runs), "+" + count(s.runs_24h) + " in 24 h") : null,
-      card("Provers online", count(s.provers_online) + " / " + count(s.provers), count(s.gpus_online) + " GPUs")),
+      card("Provers online", count(s.provers_online) + " / " + count(s.provers))),
     el("section", { class: "panel", "aria-label": "Proofs per day" },
       el("div", { class: "filters" }, el("h2", {}, "Proofs per day, last 14 days"),
         el("div", { class: "legend" }, d.apps.map(a => { const sw = el("i", { class: "sw" }); sw.style.background = colors[a]; return el("span", {}, sw, a); }))),
@@ -163,7 +162,6 @@ async function provers() {
     el("th", { scope: "row" }, proverLink(x.name)),
     el("td", {}, x.kind === "batch" ? "Batch" : "App"),
     el("td", {}, chip(x.status)),
-    el("td", { class: "num" }, count(x.gpus)),
     el("td", { class: "num" }, count(x.replicas)),
     el("td", { class: "num" }, count(x.done)),
     el("td", { class: "num" }, count(x.done_24h)),
@@ -174,14 +172,13 @@ async function provers() {
     el("div", { class: "head" }, el("h1", {}, "Provers"), el("span", { class: "lede" }, "The public apps and batches: what each runs now, and what it has done.")),
     el("div", { class: "cards" },
       card("Provers online", count(s.provers_online) + " / " + count(s.provers)),
-      card("GPUs online", count(s.gpus_online)),
       card("Proofs in 24 h", count(s.proofs_24h)),
       card("Batch runs in 24 h", count(s.runs_24h))),
     el("div", { class: "scroll" }, el("table", {},
       el("thead", {}, el("tr", {}, ["Prover", "Kind", "Status"].map(h => el("th", { scope: "col" }, h)),
-        ["GPUs", "Replicas", "Done", "Done, 24 h", "Work", "Success", "Mean time"].map(h => el("th", { scope: "col", class: "num" }, h)))),
-      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 10 }, "No provers yet."))))),
-    el("p", { class: "note" }, "A prover is a public app or batch; done counts its proofs or its succeeded runs. GPUs and replicas are what it runs now, and a batch's replicas are its running runs. Machines are never shown."));
+        ["Replicas", "Done", "Done, 24 h", "Work", "Success", "Mean time"].map(h => el("th", { scope: "col", class: "num" }, h)))),
+      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 9 }, "No provers yet."))))),
+    el("p", { class: "note" }, "A prover is a public app or batch; done counts its proofs or its succeeded runs. Replicas are what it runs now, and a batch's replicas are its running runs. Machines are never shown."));
 }
 
 // One prover: its cards and its jobs.
@@ -195,7 +192,7 @@ async function prover(name) {
   show(crumb,
     el("div", { class: "head" }, el("h1", {}, x.name), chip(x.status), el("span", { class: "lede" }, x.kind === "batch" ? "Batch" : "App")),
     el("div", { class: "cards" },
-      card("GPUs now", count(x.gpus), count(x.replicas) + (x.kind === "batch" ? " running runs" : " replicas")),
+      card(x.kind === "batch" ? "Running runs" : "Replicas", count(x.replicas)),
       card(x.kind === "batch" ? "Succeeded runs" : "Proofs", count(x.done), "+" + count(x.done_24h) + " in 24 h"),
       card("Success rate", rate(x.success_rate), count(x.failed) + " failed"),
       card(x.kind === "batch" ? "GPU hours" : "Cycles", work(x), "mean time " + duration(x.mean_ms))),
@@ -227,7 +224,7 @@ async function job(id) {
         field("Prover", proverLink(j.prover)),
         proof ? field("Program", j.program || "—", true) : null,
         field("Kind", proof ? j.kind : "batch run"),
-        proof ? field("Cycles", count(j.cycles), true) : field("GPUs", count(j.gpus), true),
+        proof ? field("Cycles", count(j.cycles), true) : null,
         proof ? field("Attempts", count(j.attempts), true) : null,
         j.failure ? field("Failure", j.failure) : null)));
 }
