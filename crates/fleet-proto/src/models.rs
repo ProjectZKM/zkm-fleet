@@ -209,7 +209,10 @@ impl NodeReport {
             let entry = self.entry(&instance.entry_name).ok_or_else(|| anyhow::anyhow!("runtime instance has no app"))?;
             // A pod is bound by its own launch, not by its app's entry on the node, which its
             // node made once: the scheduler admits a pod's native launch only when it is bound.
-            let native = entry.native_access() || entry.pods().is_some() && instance.native_observation_base64.is_some();
+            // A bound pod's reservation reports no observation until its sandbox exists, which
+            // only its launch makes: not ready and serving nothing, it is a reservation too.
+            let reserved = entry.pods().is_some() && !instance.ready && instance.services.is_empty();
+            let native = entry.native_access() || entry.pods().is_some() && (instance.native_observation_base64.is_some() || reserved);
             anyhow::ensure!(instance.native_observation_base64.is_none() || native, "native observation requires an access-policy allocation");
             // A native reservation reports exactly the devices its node claimed.
             let mut ids = std::collections::HashSet::new();

@@ -645,7 +645,8 @@ async fn bound_pod_reservation_old_entry() {
         "services":services,"native_observation_base64":observed,"execution":{"namespace":ns,"workload":"agents",
         "allocation_id":key,"lease_id":"lease","generation":1,"node_id":"agents-machine"}});
     node.runtime_instances = serde_json::from_value(json!([
-        instance("bound", false, json!([]), Some("eA==")),
+        // Reserved, not launched yet: no sandbox, so no observation (#224).
+        instance("bound", false, json!([]), None),
         instance("unbound", true, json!(["agent"]), None),
         // Not an allocation the app has: only this one is quarantined.
         instance("Bad_Key", true, json!(["agent"]), None),
@@ -655,4 +656,16 @@ async fn bound_pod_reservation_old_entry() {
     let kept: Vec<&str> = report.runtime_instances.iter().map(|r| r.execution.allocation_id.as_str()).collect();
     assert_eq!(kept, ["bound", "unbound"]);
     assert_eq!(report.entry("agents").unwrap().0["ready"], json!(true), "its other pods stay reachable");
+    // Started, the bound pod's reservation is one the scheduler launches; the unbound pod's is not.
+    c.inner.lock().apps.get_mut("agents").unwrap().set_disabled(false);
+    c.inner.lock().deployments.get_mut("agents-node-agents").unwrap().disabled = false;
+    let (status, started) = admin("POST", format!("/apps/agents/pods/bound/start?namespace={ns}"), json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let reserved: Vec<String> = c.native_reservations().into_iter().map(|r| r.execution.allocation_id).collect();
+    assert_eq!(reserved, ["bound"]);
+
+    // Once launched, it reports its observation, and is kept as before.
+    node.runtime_instances = serde_json::from_value(json!([instance("bound", false, json!([]), Some("eA=="))])).unwrap();
+    c.report("agents-node", "session", node.clone()).await.unwrap();
+    assert_eq!(c.inner.lock().workers["agents-node"].report.runtime_instances.len(), 1);
 }
