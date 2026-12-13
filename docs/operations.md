@@ -207,8 +207,9 @@ the scheduler writes the apps it places. SDK clients use their app's endpoint;
 
 The scheduler can serve a public explorer of some provers, for anyone and with no
 token. A prover is an app or a batch, and its jobs are the app's proofs or the batch's
-runs. The explorer shows the totals, proofs per day and the latest jobs of all listed
-provers in one list; the provers, each with a page of its own and its jobs; and a page
+runs. The explorer shows the totals, a pie of each prover's proofs in the last 14 days
+and the latest jobs of all listed provers in one list; the provers, each with a page of
+its own and its jobs; and a page
 for each job. It reads the scheduler's own records when asked,
 so it adds no database, table or indexer.
 
