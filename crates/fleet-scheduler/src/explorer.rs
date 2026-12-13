@@ -307,8 +307,12 @@ impl Explorer {
             let (t, d) = (t.unwrap_or_default(), d.unwrap_or_default());
             let figure = |v: u64| if proves { json!(v) } else { Value::Null };
             let ended = t.proofs + t.failed;
+            // The Ziren release its live replicas prove with, as their SDK reports it. An app
+            // that proves outside Fleet's proof jobs reports none.
+            let ziren: BTreeSet<&str> = replicas.iter().map(|n| n.zkm_version.as_str()).filter(|v| !v.is_empty()).collect();
+            let ziren = (!ziren.is_empty()).then(|| ziren.into_iter().collect::<Vec<_>>().join(", "));
             json!({
-                "name": l.label, "kind": "app", "status": status, "replicas": count,
+                "name": l.label, "kind": "app", "status": status, "replicas": count, "ziren": ziren,
                 "done": figure(t.proofs), "done_24h": figure(d.proofs), "failed": figure(t.failed),
                 "success_rate": (ended > 0).then(|| t.proofs as f64 / ended as f64),
                 "mean_ms": (t.proofs > 0).then(|| t.prove_ms / t.proofs),
@@ -332,7 +336,7 @@ fn batch_prover(label: &str, runs: &[(String, Job)], since: u64, now: u64) -> Va
     let judged = succeeded.len() + failed;
     let gpu_ms = total(mine.iter().map(|j| gpu_ms(j, now)));
     json!({
-        "name": label, "kind": "batch", "status": status,
+        "name": label, "kind": "batch", "status": status, "ziren": Value::Null,
         "replicas": running.len(),
         "done": succeeded.len(), "done_24h": done_24h, "failed": failed,
         "success_rate": (judged > 0).then(|| succeeded.len() as f64 / judged as f64),
@@ -758,7 +762,8 @@ mod tests {
         ];
         let node = |name: &str, machine: &str, app: &str, gpus: u32, busy: bool| NodeStatus {
             id: name.into(), name: name.into(), machine: machine.into(), gpus, ready: true,
-            app: Some(crate::placement::app_key(&ns, app)), busy: busy.then(|| "p-other".into()), ..Default::default()
+            app: Some(crate::placement::app_key(&ns, app)), busy: busy.then(|| "p-other".into()),
+            zkm_version: "v2.1.0".into(), ..Default::default()
         };
         // Mandate has a live replica on machine-one, beside a busy unlisted app's.
         let nodes = [node("m1-a", "machine-one", "mandate", 1, false), node("m1-b", "machine-one", "private-app", 4, true)];
@@ -780,6 +785,8 @@ mod tests {
             (Some("idle"), Some(1), Some(0)), "its own replica only, not the busy one beside it: {mandate}");
         assert_eq!((goat["status"].as_str(), goat["replicas"].as_u64(), goat["done"].as_u64(), goat["mean_ms"].as_u64()),
             (Some("running"), Some(1), Some(3), Some(2_000)), "{goat}");
+        // The Ziren release its replicas report; GOAT has no replica to report one.
+        assert_eq!((mandate["ziren"].as_str(), goat["ziren"].as_str()), (Some("v2.1.0"), None));
         let body = serde_json::to_string(&shown).unwrap();
         assert!(!body.contains("machine-") && !body.contains("private") && !body.contains("m1-"), "{body}");
         assert!(!body.contains("gpus"), "no GPUs shown: {body}");
