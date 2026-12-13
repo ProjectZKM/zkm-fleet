@@ -685,12 +685,14 @@ storage path: references are `file://`, with owner-managed shared mounts for
 replicas on different machines. Fleet keeps admission, quotas, placement, retries and
 execution leases, and stores no proof inputs or outputs.
 
-The generic `fleet-ziren-node` SDK and CUDA client follow Ziren's `main` branch
-in the manifest. `Cargo.lock` fixes both at the validated Ziren 2.0 revision
-`c9988a098d92bc55a85ca9307c470d1f97be3337`, matching GPU image
-`ziren-gpu:c9988a0-8f3c7fb6`. Pin the guest and its receipt verifier to that same
-revision. The circuit label `v2.0.0` alone does not establish CUDA wire compatibility:
-older 2.0 clients can fail decoding the newer server's compressed proof. Upgrade
+The workspace builds with one Ziren release, which the workspace `Cargo.toml` names,
+v2.1.0, and `Cargo.lock` fixes at its commit; `trusted-shim`'s receipt verifier is
+at the same commit, since one Ziren links into a build. `deploy/build-proof-image.sh`
+reads the revision from `Cargo.lock`, refuses a lock with more than one Ziren commit,
+and refuses a GPU image whose `io.projectzkm.ziren.revision` label names another.
+The image's label and build record carry the revision. Pin the guest to the same
+release. A circuit label alone does not establish CUDA wire compatibility: a client
+of another revision can fail decoding the server's compressed proof. Upgrade
 the client binary with the image; do not mix their proof representations. CI
 compiles the full SDK/CUDA adapter as well as testing storage without the runtime.
 Use locked builds. Dependency updates must revalidate this tuple; regenerating
@@ -1725,7 +1727,7 @@ TEE execution proofs. No existing application is rescheduled by a policy update.
 ### Central policy ledger
 
 The optional `policy_gateway` section in the existing `fleet.yaml` pins an
-approved Ziren 2.0 policy guest ELF, its SHA-256 and its `vk.bytes32()` value.
+approved policy guest ELF, built with the Ziren release the workspace pins, its SHA-256 and its `vk.bytes32()` value.
 `fleet-scheduler` embeds the ledger in its existing HTTP listener; the existing
 HTTPS gateway forwards `/trusted.ledger.v1.AuthorizationLedger/` using HTTP/2.
 There is no new public port, standalone Rail server or local prover.

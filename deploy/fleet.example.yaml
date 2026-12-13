@@ -16,7 +16,7 @@ control_tls:
 
 # Optional proof-backed policy authority, on the existing HTTPS gateway. Omit
 # this section for unchanged legacy jobs. Use the ELF and vk.bytes32() from one
-# reviewed Ziren 2.0 guest build; never choose them from a node's request.
+# reviewed guest build of the Ziren release Cargo.toml names; never choose them from a node's request.
 # policy_gateway:
 #   program_elf: /etc/zkm-fleet/policy-guest.elf
 #   program_sha256: <sha256-of-elf>
