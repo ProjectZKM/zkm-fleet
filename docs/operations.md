@@ -232,17 +232,18 @@ optional `label`, or else by its own name: never a namespace, nor any job's owne
 client id, inputs, outputs or error text. Labels and names shown must be unique, of 1-64
 printable characters. A request refused before it ran is not shown.
 
-Each prover shows its status, GPUs and replicas now, and what it has done in all and in
-the last 24 hours:
+Each prover shows its status and replicas now, and what it has done in all and in the
+last 24 hours:
 
 - **An app** counts its live proof replicas and its deployments, so an app that proves
-  outside Fleet's proof jobs, such as a container app, still shows its status and GPUs,
-  with no proof figures. Its figures are its proof jobs': proofs, cycles, success rate
+  outside Fleet's proof jobs, such as a container app, still shows its status and
+  replicas, with no proof figures. Its figures are its proof jobs': proofs, cycles, success rate
   and mean prove time.
 - **A batch** counts its running runs as its replicas. Its figures are its runs':
   succeeded runs, GPU hours, success rate and mean run time.
 
-No machine, node or agent is ever shown, named or counted on its own. Jobs share one set
+No machine, node or agent is ever shown, named or counted on its own, nor the GPUs
+anything runs on. Jobs share one set
 of states: `queued`, `running`, `succeeded`, `failed` and `cancelled` (runs only). A
 batch run shows under a pseudonym such as `run-3f9a2c1d0b4e`, never its own id (the
 submitter's choice), request, logs or error. The pseudonym is the same across restarts,

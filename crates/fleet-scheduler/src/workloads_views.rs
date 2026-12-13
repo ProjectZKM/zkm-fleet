@@ -330,15 +330,14 @@ impl WorkloadController {
 pub(crate) struct Deployed {
     pub namespace: String,
     pub app: String,
-    /// Its machine agent: internal, shown only by its public name.
+    /// Its machine agent: internal, never shown.
     pub worker: String,
-    pub gpus: f64,
     /// `running`, `starting` or `offline`.
     pub state: &'static str,
 }
 
 impl WorkloadController {
-    /// The enabled deployments of `apps`, each (namespace id, app): where, with what and how.
+    /// The enabled deployments of `apps`, each (namespace id, app): where and how.
     pub(crate) fn deployed(&self, apps: &[(String, String)]) -> Vec<Deployed> {
         let i = self.inner.read();
         i.deployments.values()
@@ -356,8 +355,7 @@ impl WorkloadController {
                     "starting"
                 };
                 Deployed {
-                    namespace: entry.namespace().to_owned(), app: entry.app().to_owned(), worker: d.worker.clone(),
-                    gpus: entry.gpus_or_default() * entry.replicas() as f64, state,
+                    namespace: entry.namespace().to_owned(), app: entry.app().to_owned(), worker: d.worker.clone(), state,
                 }
             })
             .collect()
