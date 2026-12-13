@@ -37,10 +37,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 alloy-primitives = { version = "1", features = ["k256"] }
 
-# Cargo.lock records the validated SDK/CUDA revision and transitive proof crates.
-zkm-sdk = { git = "https://github.com/ProjectZKM/Ziren", tag = "v2.1.0" }
-zkm-prover = { git = "https://github.com/ProjectZKM/Ziren", tag = "v2.1.0" }
-zkm-cuda = { git = "https://github.com/ProjectZKM/Ziren", tag = "v2.1.0" }
+# Ziren follows its main branch; Cargo.lock fixes the one commit every Ziren crate builds
+# with, and everything else reads it from there (deploy/build-proof-image.sh).
+zkm-sdk = { git = "https://github.com/ProjectZKM/Ziren", branch = "main" }
+zkm-prover = { git = "https://github.com/ProjectZKM/Ziren", branch = "main" }
+zkm-cuda = { git = "https://github.com/ProjectZKM/Ziren", branch = "main" }
 
 [profile.release]
 debug = 1

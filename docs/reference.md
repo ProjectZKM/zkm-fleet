@@ -685,9 +685,11 @@ storage path: references are `file://`, with owner-managed shared mounts for
 replicas on different machines. Fleet keeps admission, quotas, placement, retries and
 execution leases, and stores no proof inputs or outputs.
 
-The workspace builds with one Ziren release, which the workspace `Cargo.toml` names,
-v2.1.0, and `Cargo.lock` fixes at its commit; `trusted-shim`'s receipt verifier is
-at the same commit, since one Ziren links into a build. `deploy/build-proof-image.sh`
+The workspace builds with one Ziren commit: the workspace `Cargo.toml` follows Ziren's
+`main` branch, and `Cargo.lock` fixes the commit, `f3e69bb2` (Ziren 2.2.0, the build of
+GPU image `ziren-gpu:v2.1.0`); `trusted-shim`'s receipt verifier is at the same
+commit, since one Ziren links into a build. Moving to another commit is
+`cargo update -p zkm-sdk --precise COMMIT` with a GPU image of that commit. `deploy/build-proof-image.sh`
 reads the revision from `Cargo.lock`, refuses a lock with more than one Ziren commit,
 and refuses a GPU image whose `io.projectzkm.ziren.revision` label names another.
 The image's label and build record carry the revision. Pin the guest to the same
