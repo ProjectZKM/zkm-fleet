@@ -114,7 +114,6 @@ fn limited(w: Arc<WorkloadController>, cfg: ExplorerConfig, names: [u8; 32], lim
         .route("/api/v1/jobs/:id", get(job))
         .route("/api/v1/provers", get(provers))
         .route("/api/v1/daily", get(daily))
-        .route("/api/v1/proofs", get(proofs))
         .with_state(state)
         .layer(axum::middleware::map_response(secure))
 }
@@ -586,22 +585,6 @@ async fn daily(State(e): State<Arc<Explorer>>, Query(q): Query<BTreeMap<String, 
     }).await
 }
 
-/// Each listed app's proofs in the last `days` × 24 hours, counted to now: the page's pie.
-async fn proofs(State(e): State<Arc<Explorer>>, Query(q): Query<BTreeMap<String, String>>) -> Response {
-    let days = q.get("days").and_then(|n| n.parse::<u64>().ok()).unwrap_or(1).clamp(1, DAYS_MOST);
-    e.clone().kept(format!("proofs {days}"), || async move {
-        let listed = e.listed();
-        let refs: Vec<AppRef> = listed.iter().map(|l| l.key.clone()).collect();
-        let since = now_ms().saturating_sub(days * DAY_MS);
-        let totals = e.w.fleet().store.job_totals(&refs, since).await?;
-        let apps: Vec<Value> = listed.iter().map(|l| {
-            let t = totals.apps.iter().find(|t| (&t.namespace, &t.app) == (&l.key.0, &l.key.1));
-            json!({"name": l.label, "proofs": t.map_or(0, |t| t.proofs)})
-        }).collect();
-        Ok(json!({"days": days, "since_ms": since, "apps": apps}))
-    }).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,12 +709,6 @@ mod tests {
         let proofs: Vec<u64> = days.iter().map(|x| x["apps"]["Mandate"]["proofs"].as_u64().unwrap()).collect();
         assert_eq!(proofs.iter().sum::<u64>(), 2);
         assert_eq!(*proofs.last().unwrap(), 1, "today's proof is in today's bar");
-        // The pie's windows end now: the last day has one proof, the last week both.
-        for (days, want) in [(1, 1), (7, 2)] {
-            let (_, body) = get(&format!("{url}/api/v1/proofs?days={days}")).await;
-            let d: Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(d["apps"], json!([{"name": "Mandate", "proofs": want}]), "{body}");
-        }
 
         let (_, body) = get(&format!("{url}/api/v1/provers")).await;
         let p: Value = serde_json::from_str(&body).unwrap();

@@ -23,6 +23,8 @@ function el(tag, attrs, ...children) {
   return e;
 }
 
+function day(ms) { return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }); }
+
 async function api(path) {
   const r = await fetch("/api/v1/" + path, { headers: { accept: "application/json" } });
   if (r.status === 404) return null;
@@ -125,10 +127,12 @@ async function jobsPanel(s, only) {
 // The home page: totals, proofs by day and the latest jobs.
 async function home() {
   nav("jobs");
-  const [s, d] = await Promise.all([titled(), api("proofs?days=" + view.days)]);
+  // The last 24 hours come from the summary; longer periods are whole UTC days, today's included.
+  const [s, d] = await Promise.all([titled(), view.days > 1 ? api("daily?days=" + view.days) : null]);
   const jobs = await jobsPanel(s);
-  const span = n => n === 1 ? "24 hours" : n + " days";
-  const chart = pie(d.apps.map((a, i) => ({ ...a, color: COLORS[i % COLORS.length] })), "Proofs by prover, last " + span(d.days));
+  const span = n => n === 1 ? "24 hours" : n + " days (UTC)";
+  const counts = d ? d.apps.map(a => [a, d.days.reduce((n, x) => n + x.apps[a].proofs, 0)]) : s.apps.map(a => [a.label, a.proofs_24h]);
+  const chart = pie(counts.map(([name, proofs], i) => ({ name, proofs, color: COLORS[i % COLORS.length] })), "Proofs by prover, last " + span(view.days));
   show(
     el("div", { class: "head" }, el("h1", {}, "Jobs"), el("span", { class: "lede" }, "The latest proofs and batch runs of the public provers.")),
     el("div", { class: "cards" },
@@ -140,7 +144,8 @@ async function home() {
     el("section", { class: "panel", "aria-label": "Proofs by prover" },
       el("div", { class: "filters" }, el("h2", {}, "Proofs by prover"),
         choice("Period", [1, 3, 7].map(n => [String(n), "Last " + span(n)]), String(view.days),
-          v => { view.days = Number(v); route(); })),
+          v => { view.days = Number(v); route(); }),
+        d ? el("span", { class: "legend" }, day(d.days[0].day_ms) + " – " + day(d.days.at(-1).day_ms)) : null),
       chart),
     jobs);
 }
