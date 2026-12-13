@@ -312,6 +312,9 @@ async fn main() -> Result<()> {
                     for id in response.acknowledged_results {
                         send(&input, json!({"ack":id})).await?;
                     }
+                    for proof in response.acknowledged_proofs {
+                        send(&input, json!({"proof_ack":proof})).await?;
+                    }
                     for command in response.commands {
                         let parameters =
                             command.parameters.context("missing command parameters")?;

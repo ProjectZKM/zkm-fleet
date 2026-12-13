@@ -100,7 +100,9 @@ fn response_error(e: anyhow::Error) -> Response {
     }
 }
 
-use fleet_proto::model::v1::{WorkloadTemplate, Job, CommandRecord, NodeReport, ScaleStatus, AppDeployment};
+use fleet_proto::model::v1::{WorkloadTemplate, Job, CommandRecord, NodeReport, ScaleStatus, AppDeployment, ProofJob, ProofJobState, ProofRecord};
+use fleet_proto::fleet::v1::ProofKind;
+use fleet_proto::stage::v1::Status as StageStatus;
 use fleet_proto::workload::{command as message, Batch, Entry, EntryMut, Resources, Submission, SubmissionMut};
 
 use records::{Record, Records};
@@ -159,6 +161,8 @@ pub struct WorkloadController {
     notify: tokio::sync::Notify,
     pub(crate) policy: Option<Arc<crate::policy_gateway::PolicyGateway>>,
     pub(crate) deliveries: crate::runtime_delivery::DeliveryQueue,
+    /// Reported proofs stored today, by app ("namespace/app"): (UTC day, count).
+    reported: Mutex<std::collections::HashMap<String, (u64, u32)>>,
 }
 /// Workload state behind the scheduler's execution fence. `lock` is for any
 /// change: it takes the fence exclusively, so it waits for in-flight execution
@@ -242,6 +246,7 @@ impl WorkloadController {
         let policy = crate::policy_gateway::PolicyGateway::open(&fleet.cfg)?;
         let controller = Self {
             deliveries: crate::runtime_delivery::DeliveryQueue::open(&dir.join("runtime-deliveries"))?,
+            reported: Mutex::default(),
             inner: WorkloadLock { fleet: fleet.clone(), state: Mutex::new(inner) },
             fleet,
             cluster,
@@ -1937,6 +1942,82 @@ impl WorkloadController {
     }
 }
 
+/// The most proofs an app may report in a UTC day; more stay on their node until the next.
+const MAX_REPORTED_PER_DAY: u32 = 10_000;
+
+impl WorkloadController {
+    /// Stores the proofs `worker`'s apps proved and reported themselves, as jobs the explorer
+    /// shows reported by their entry, and returns those to acknowledge as ENTRY/ID: each
+    /// stored, already stored or malformed. One of an entry the scheduler does not know yet,
+    /// or beyond its app's day, stays on the node.
+    async fn record_proofs(&self, worker: &str, records: &[ProofRecord]) -> Vec<String> {
+        let now = crate::fleet::now_ms();
+        let mut acknowledged = vec![];
+        for record in records.iter().take(64) {
+            let Some(spec) = self.inner.lock().deployments.get(&format!("{worker}-{}", record.entry)).map(|d| d.spec.clone()) else {
+                continue;
+            };
+            let entry = Entry(&spec);
+            let key = format!("{}/{}", record.entry, record.id);
+            let Some(job) = reported_job(worker, entry, record, now) else {
+                tracing::warn!(worker, entry = %record.entry, "a malformed proof report was dropped");
+                acknowledged.push(key);
+                continue;
+            };
+            match self.fleet.store.get(&job.id).await {
+                Ok(Some(_)) => { acknowledged.push(key); continue; }
+                Ok(None) => {}
+                Err(e) => { tracing::error!(error = %e, "reported proofs retained"); break; }
+            }
+            let app = format!("{}/{}", job.namespace, job.app);
+            let day = now / 86_400_000;
+            if self.reported.lock().get(&app).is_some_and(|&(d, n)| d == day && n >= MAX_REPORTED_PER_DAY) {
+                continue;
+            }
+            if let Err(e) = self.fleet.store.upsert(&job).await {
+                tracing::error!(error = %e, "reported proofs retained");
+                break;
+            }
+            let mut counts = self.reported.lock();
+            let count = counts.entry(app).or_insert((day, 0));
+            *count = if count.0 == day { (day, count.1 + 1) } else { (day, 1) };
+            acknowledged.push(key);
+        }
+        acknowledged
+    }
+}
+
+/// The job that stands for a proof `entry` reported on `worker`, or None when the report
+/// is malformed. Its id is derived from the app and the report's id, so a report sent again
+/// is the same job.
+fn reported_job(worker: &str, entry: Entry, r: &ProofRecord, now: u64) -> Option<ProofJob> {
+    use sha2::Digest;
+    let name = |v: &str, n: usize| (1..=n).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b));
+    let kind = ProofKind::from_str_name(&format!("PROOF_KIND_{}", r.kind.to_ascii_uppercase())).filter(|k| *k != ProofKind::Unspecified)?;
+    let state = match r.state.as_str() { "succeeded" => ProofJobState::Succeeded, "failed" => ProofJobState::Failed, _ => return None };
+    let program = r.program.as_deref().unwrap_or(entry.0["elf_id"].as_str().unwrap_or_default());
+    let fits = [r.cycles, r.prove_ms, r.finished_ms].iter().all(|&v| i64::try_from(v).is_ok());
+    if !name(&r.id, 128) || !name(&r.entry, 128) || r.entry.contains('+') || !(program.is_empty() || name(program, 64))
+        || r.ziren.as_deref().is_some_and(|z| !name(z, 32)) || !fits || r.finished_ms > now + 60_000 || r.prove_ms > r.finished_ms {
+        return None;
+    }
+    let (namespace, app) = (entry.namespace(), entry.app());
+    let id = format!("r-{}", hex::encode(sha2::Sha256::digest(format!("{namespace}\0{app}\0{}", r.id))));
+    let started = r.finished_ms - r.prove_ms;
+    let job = ProofJob {
+        client_id: id.clone(), id,
+        app: app.into(), namespace: namespace.into(), tag: String::new(),
+        // No token submitted it.
+        owner: "0".repeat(40),
+        elf_id: program.into(), priority: 0, kind: kind as i32, state: state as i32,
+        fail_status: (state == ProofJobState::Failed).then_some(StageStatus::ProveError as i32),
+        error: String::new(), node: Some(worker.into()), attempts: 1, failed_on: vec![],
+        cycles: r.cycles, prove_ms: r.prove_ms, created_ms: started, started_ms: Some(started), finished_ms: Some(r.finished_ms),
+        inputs: None, outputs: None, reported_by: Some(r.entry.clone()), zkm_version: r.ziren.clone(),
+    };
+    job.validate().ok().map(|_| job)
+}
+
 /// The commands one heartbeat hands `worker`: at most 16.
 fn heartbeat_commands(i: &WorkloadState, worker: &str) -> Vec<NodeCommand> {
     i.commands.open()
@@ -1973,9 +2054,10 @@ impl WorkerService for NodeControlService {
         request: tonic::Request<WorkerHeartbeatRequest>,
     ) -> Result<tonic::Response<WorkerHeartbeatResponse>, tonic::Status> {
         let r = request.into_inner();
-        let report = r.report
+        let mut report = r.report
             .ok_or_else(|| tonic::Status::invalid_argument("missing worker report"))?;
         let machine = report.machine.clone();
+        let records = std::mem::take(&mut report.proof_records);
         let reported = report
             .jobs
             .iter()
@@ -1987,6 +2069,7 @@ impl WorkerService for NodeControlService {
             .report(&r.worker_id, &r.session, report)
             .await
             .map_err(|e| tonic::Status::failed_precondition(e.to_string()))?;
+        let acknowledged_proofs = self.0.record_proofs(&r.worker_id, &records).await;
         let r_worker = r.worker_id.clone();
         if !ack.is_empty() {
             if let Err(e) = self.0.advance_apps().await {
@@ -2008,6 +2091,7 @@ impl WorkerService for NodeControlService {
             heartbeat_secs: if commands.is_empty() { 2 } else { 1 },
             commands,
             acknowledged_results: ack,
+            acknowledged_proofs,
             acknowledged_jobs: reported
                 .into_iter()
                 .filter(|(id, lease)| {

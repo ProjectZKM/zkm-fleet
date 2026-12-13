@@ -168,4 +168,6 @@ message WorkerHeartbeatResponse {
   repeated ProofFetch proof_fetches = 5;
   repeated LogRequest log_requests = 6;
   repeated fleet.model.v1.RuntimeDeliveryOffer runtime_deliveries = 7;
+  // Reported proofs that are durable, as ENTRY/ID: their node deletes them.
+  repeated string acknowledged_proofs = 8;
 }

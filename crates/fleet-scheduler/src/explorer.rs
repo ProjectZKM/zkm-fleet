@@ -259,6 +259,9 @@ impl Explorer {
             "state": public_state(j.state()),
             "failure": (j.state() == ProofJobState::Failed).then(|| j.failure_name()).flatten(),
             "attempts": j.attempts,
+            // Proved and reported by its app: Fleet never ran or verified it.
+            "reported": j.reported_by.is_some(),
+            "ziren": j.zkm_version,
             "cycles": proven.then_some(j.cycles),
             "prove_ms": proven.then_some(j.prove_ms),
             "created_ms": j.created_ms,
@@ -307,9 +310,10 @@ impl Explorer {
             let (t, d) = (t.unwrap_or_default(), d.unwrap_or_default());
             let figure = |v: u64| if proves { json!(v) } else { Value::Null };
             let ended = t.proofs + t.failed;
-            // The Ziren release its live replicas prove with, as their SDK reports it. An app
-            // that proves outside Fleet's proof jobs reports none.
-            let ziren: BTreeSet<&str> = replicas.iter().map(|n| n.zkm_version.as_str()).filter(|v| !v.is_empty()).collect();
+            // The Ziren release its live replicas prove with, as their SDK reports it, and those
+            // its reported proofs of the last day name.
+            let ziren: BTreeSet<&str> = replicas.iter().map(|n| n.zkm_version.as_str()).filter(|v| !v.is_empty())
+                .chain(d.ziren.iter().map(String::as_str)).collect();
             let ziren = (!ziren.is_empty()).then(|| ziren.into_iter().collect::<Vec<_>>().join(", "));
             json!({
                 "name": l.label, "kind": "app", "status": status, "replicas": count, "ziren": ziren,
@@ -596,6 +600,7 @@ mod tests {
             failed_on: vec![], cycles: if proven { 1_000 } else { 0 }, prove_ms: if proven { 2_000 } else { 0 }, created_ms,
             started_ms: (state != ProofJobState::Queued).then_some(created_ms + 10),
             finished_ms: ended.then_some(created_ms + 2_010), inputs: None, outputs: None,
+            reported_by: None, zkm_version: None,
         }
     }
 
@@ -775,7 +780,8 @@ mod tests {
             deployed("private-app", "machine-x", "running"),
         ];
         let day = JobTotals { apps: vec![
-            crate::store::AppTotals { namespace: ns.clone(), app: "goat".into(), proofs: 3, prove_ms: 6_000, ..Default::default() },
+            crate::store::AppTotals { namespace: ns.clone(), app: "goat".into(), proofs: 3, prove_ms: 6_000,
+                ziren: vec!["v2.0.0".into()], ..Default::default() },
             crate::store::AppTotals { namespace: ns.clone(), app: "private-app".into(), proofs: 9, ..Default::default() },
         ], programs: 1 };
         let shown = e.app_provers(&listed, &nodes, &day, &day, &deployed);
@@ -785,8 +791,8 @@ mod tests {
             (Some("idle"), Some(1), Some(0)), "its own replica only, not the busy one beside it: {mandate}");
         assert_eq!((goat["status"].as_str(), goat["replicas"].as_u64(), goat["done"].as_u64(), goat["mean_ms"].as_u64()),
             (Some("running"), Some(1), Some(3), Some(2_000)), "{goat}");
-        // The Ziren release its replicas report; GOAT has no replica to report one.
-        assert_eq!((mandate["ziren"].as_str(), goat["ziren"].as_str()), (Some("v2.1.0"), None));
+        // The Ziren release its replicas report, and GOAT's that its reported proofs name.
+        assert_eq!((mandate["ziren"].as_str(), goat["ziren"].as_str()), (Some("v2.1.0"), Some("v2.0.0")));
         let body = serde_json::to_string(&shown).unwrap();
         assert!(!body.contains("machine-") && !body.contains("private") && !body.contains("m1-"), "{body}");
         assert!(!body.contains("gpus"), "no GPUs shown: {body}");

@@ -104,6 +104,8 @@ pub struct AppTotals {
     pub active: u64,
     pub cycles: u64,
     pub prove_ms: u64,
+    /// The Ziren releases its reported proofs name, sorted.
+    pub ziren: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -399,6 +401,10 @@ impl Store for MemoryStore {
                 ProofJobState::Failed => t.failed += 1,
                 ProofJobState::Queued | ProofJobState::Running => t.active += 1,
             }
+            if let Some(v) = j.zkm_version.as_ref().filter(|v| !t.ziren.contains(v)) {
+                t.ziren.push(v.clone());
+                t.ziren.sort();
+            }
         }
         Ok(JobTotals { apps: by_app.into_values().collect(), programs: programs.len() as u64 })
     }
@@ -450,7 +456,17 @@ pub const SYSTEM_NAMESPACE: &str = "00000000000000000000000000000000";
 /// The schema this scheduler writes; `fleet_schema` records what a database has.
 // Schema 20 fences rollback to schedulers that cannot read scoped revocations.
 // Previous migrations normalize the JSONB records used by router CAS updates.
-const SCHEMA_VERSION: i32 = 21;
+const SCHEMA_VERSION: i32 = 22;
+/// A proof its app proved and reported through its node: the entry that reported it, and
+/// the Ziren release it names.
+const REPORTED_COLUMNS: &str = "reported_by TEXT CONSTRAINT fleet_jobs_reported_by_named CHECK (reported_by ~ '^[A-Za-z0-9_.-]{1,128}$'),
+    zkm_version TEXT CONSTRAINT fleet_jobs_zkm_version_short CHECK (zkm_version ~ '^[A-Za-z0-9_.+-]{1,32}$')";
+const REPORTED_COMMENTS: &str = "COMMENT ON COLUMN fleet_jobs.reported_by IS 'The node entry that reported a proof its app proved itself; Fleet never ran or verified it. NULL for a job Fleet ran.';
+COMMENT ON COLUMN fleet_jobs.zkm_version IS 'The Ziren release a reported proof names.';";
+
+fn migrate_21() -> String {
+    format!("ALTER TABLE fleet_jobs ADD COLUMN {};\n{REPORTED_COMMENTS}", REPORTED_COLUMNS.replace(",\n    zkm_version", ", ADD COLUMN zkm_version"))
+}
 const ROUTERS: &str = "CREATE TABLE fleet_routers (id TEXT PRIMARY KEY, state JSONB NOT NULL);";
 const MIGRATE_18: &str = r#"UPDATE fleet_routers SET state =
     '{"authorization":null,"delivered_authorization_revision":null,"applied_authorization_revision":null,"capabilities":[]}'::jsonb || state;"#;
@@ -517,6 +533,7 @@ CREATE TABLE fleet_jobs (
     created_ms  BIGINT  NOT NULL,
     started_ms  BIGINT,
     finished_ms BIGINT,
+    {REPORTED_COLUMNS},
     CONSTRAINT fleet_jobs_failed_has_status CHECK ((state = 'failed') = (fail_status IS NOT NULL)),
     CONSTRAINT fleet_jobs_ended_has_finish CHECK ((state IN ('succeeded', 'failed')) = (finished_ms IS NOT NULL))
 );
@@ -537,6 +554,7 @@ COMMENT ON COLUMN fleet_jobs.elf_id IS 'Hex SHA-256 of the guest ELF; empty for 
 COMMENT ON COLUMN fleet_jobs.fail_status IS 'The stage status a failed job ended with (what GetStatus answers).';
 COMMENT ON COLUMN fleet_jobs.node IS 'Name of the node it runs or ran on (stable across node restarts).';
 COMMENT ON COLUMN fleet_jobs.failed_on IS 'Nodes an attempt failed on; a retry avoids them.';
+{REPORTED_COMMENTS}
 COMMENT ON COLUMN fleet_jobs.started_ms IS 'Unix ms the current (or last) attempt started; cleared when it is queued again.';
 
 CREATE TABLE fleet_tokens (
@@ -677,7 +695,7 @@ impl PgStore {
             (Some(SCHEMA_VERSION), true) => Ok(()),
             // Every migration from the database's schema on, in one transaction.
             (Some(from @ 14..), true) if from < SCHEMA_VERSION => {
-                let steps = [(14, MIGRATE_14.to_string()), (15, migrate_15()), (16, format!("{ROUTERS} ALTER TABLE fleet_tokens DROP CONSTRAINT fleet_tokens_permissions_known, ADD {PERMISSIONS};")), (17, format!("ALTER TABLE fleet_tokens DROP CONSTRAINT fleet_tokens_permissions_known, ADD {PERMISSIONS};")), (18, MIGRATE_18.to_string()), (20, migrate_20())];
+                let steps = [(14, MIGRATE_14.to_string()), (15, migrate_15()), (16, format!("{ROUTERS} ALTER TABLE fleet_tokens DROP CONSTRAINT fleet_tokens_permissions_known, ADD {PERMISSIONS};")), (17, format!("ALTER TABLE fleet_tokens DROP CONSTRAINT fleet_tokens_permissions_known, ADD {PERMISSIONS};")), (18, MIGRATE_18.to_string()), (20, migrate_20()), (21, migrate_21())];
                 let sql: String = steps.into_iter().filter(|(v, _)| *v >= from).map(|(_, sql)| sql + "\n").collect();
                 sqlx::raw_sql(&format!("BEGIN;\n{sql}{stamp}\nCOMMIT;")).execute(pool).await?;
                 tracing::info!(from, schema = SCHEMA_VERSION, "database migrated");
@@ -723,6 +741,8 @@ impl PgStore {
             finished_ms: row
                 .try_get::<Option<i64>, _>("finished_ms")?
                 .map(|v| v as u64),
+            reported_by: row.try_get("reported_by")?,
+            zkm_version: row.try_get("zkm_version")?,
         })
     }
 }
@@ -762,8 +782,9 @@ impl Store for PgStore {
         j.validate()?;
         sqlx::query(
             "INSERT INTO fleet_jobs (id, app, elf_id, kind, state, fail_status, error, node, attempts, failed_on, \
-             cycles, prove_ms, created_ms, started_ms, finished_ms, owner, namespace, client_id, tag, priority, inputs, outputs) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) \
+             cycles, prove_ms, created_ms, started_ms, finished_ms, owner, namespace, client_id, tag, priority, inputs, outputs, \
+             reported_by, zkm_version) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) \
              ON CONFLICT (id) DO UPDATE SET state=$5, fail_status=$6, error=$7, node=$8, attempts=$9, failed_on=$10, \
              cycles=$11, prove_ms=$12, started_ms=$14, finished_ms=$15, outputs=$22",
         )
@@ -789,6 +810,8 @@ impl Store for PgStore {
         .bind(j.priority)
         .bind(j.inputs.as_ref().map(serde_json::to_value).transpose()?)
         .bind(j.outputs.as_ref().map(serde_json::to_value).transpose()?)
+        .bind(&j.reported_by)
+        .bind(&j.zkm_version)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1041,7 +1064,8 @@ impl Store for PgStore {
                     count(*) FILTER (WHERE state = 'failed') AS failed, \
                     count(*) FILTER (WHERE state IN ('queued', 'running')) AS active, \
                     coalesce(sum(cycles) FILTER (WHERE state = 'succeeded'), 0)::int8 AS cycles, \
-                    coalesce(sum(prove_ms) FILTER (WHERE state = 'succeeded'), 0)::int8 AS prove_ms \
+                    coalesce(sum(prove_ms) FILTER (WHERE state = 'succeeded'), 0)::int8 AS prove_ms, \
+                    coalesce(array_agg(DISTINCT zkm_version ORDER BY zkm_version) FILTER (WHERE zkm_version IS NOT NULL), '{{}}') AS ziren \
              FROM fleet_jobs WHERE {EXPLORED} GROUP BY namespace, app ORDER BY namespace, app"))
             .bind(&namespaces).bind(&names).bind(since).fetch_all(&mut *tx).await?;
         let programs: i64 = sqlx::query_scalar(&format!(
@@ -1055,6 +1079,7 @@ impl Store for PgStore {
             active: r.try_get::<i64, _>("active")? as u64,
             cycles: r.try_get::<i64, _>("cycles")? as u64,
             prove_ms: r.try_get::<i64, _>("prove_ms")? as u64,
+            ziren: r.try_get("ziren")?,
         })).collect::<anyhow::Result<_>>()?;
         Ok(JobTotals { apps, programs: programs as u64 })
     }

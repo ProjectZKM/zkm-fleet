@@ -804,6 +804,9 @@ class AppSpec(Record):
     # GPU prover, optional for a CPU one.
     elf_id: str = ""
     proof_storage_root: str | None = None
+    # Where the app's workers write a JSON file per proof they made themselves, which the node
+    # reports and then deletes: a directory inside one of the entry's writable volumes.
+    reports: str | None = None
     # What the node ledger reserves for each replica.
     gpus: float = 1
     cpus: float = 1
@@ -851,6 +854,10 @@ class AppSpec(Record):
             raise ModelError("TCP banner health requires native OpenShell TCP services")
         if self.mounts and not self.native_access:
             raise ModelError("durable mounts require native OpenShell")
+        if self.reports is not None and not (os.path.isabs(self.reports) and os.path.normpath(self.reports) == self.reports
+                and any("{" not in path and "ro" not in options.split(",") and os.path.commonpath([path, self.reports]) == path
+                        for path, _, options in (v.partition(":") for v in self.volumes))):
+            raise ModelError(f"{self.name}: reports must be a directory inside one of the entry's writable volumes")
         if (self.cpu_limit is not None or self.memory_limit_gb is not None) and self.native_access:
             raise ModelError("cpu_limit and memory_limit_gb don't apply to a native OpenShell app: its cpus and memory_gb are its limits")
         if self.cpu_limit is not None and not (MIN_CPU_LIMIT <= self.cpu_limit <= MAX_CPUS and self.cpu_limit >= self.cpus):

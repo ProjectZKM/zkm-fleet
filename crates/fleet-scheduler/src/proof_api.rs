@@ -166,7 +166,7 @@ async fn submit(fleet: &Scheduler, req: SubmitProofRequest, caller: &Token, app:
             return Err((StageStatus::InvalidParameter, format!("app {} is disabled: it takes no new jobs", registered.name)));
         }
         Ok(ProofJob {
-            inputs: Some(req.inputs.clone()), outputs: None,
+            inputs: Some(req.inputs.clone()), outputs: None, reported_by: None, zkm_version: None,
             id: job_id.clone(),
             namespace: namespace.clone(),
             tag: tag.clone().unwrap_or_default(),
@@ -209,7 +209,7 @@ async fn record_refusal(fleet: &Scheduler, job_id: &str, client_id: &str, (statu
         return;
     }
     let job = ProofJob {
-        inputs: None, outputs: None,
+        inputs: None, outputs: None, reported_by: None, zkm_version: None,
         id: job_id.to_string(),
         client_id: client_id.to_string(),
         namespace: caller.namespace.clone().unwrap_or_default(),

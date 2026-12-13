@@ -278,7 +278,7 @@ async fn proof_replica_location_is_diagnostic_and_resolves_without_a_live_actor(
     use fleet_proto::fleet::v1::ProofKind;
     let (_dir,c,ns)=setup().await;
     c.report("gpu", "session", scale_inventory(&ns,true,true)).await.unwrap();
-    let mut job=ProofJob{inputs:None,outputs:None,id:"proof".into(),app:PROOF.into(),owner:"b".repeat(40),namespace:ns.clone(),tag:String::new(),client_id:"proof".into(),elf_id:"a".repeat(64),kind:ProofKind::Compressed as i32,priority:0,state:ProofJobState::Running as i32,
+    let mut job=ProofJob{inputs:None,outputs:None,reported_by:None,zkm_version:None,id:"proof".into(),app:PROOF.into(),owner:"b".repeat(40),namespace:ns.clone(),tag:String::new(),client_id:"proof".into(),elf_id:"a".repeat(64),kind:ProofKind::Compressed as i32,priority:0,state:ProofJobState::Running as i32,
         fail_status: None,error:String::new(),node:Some("model-0".into()),attempts:1,failed_on:vec!["model-1".into()],cycles:0,prove_ms:0,created_ms:1,started_ms:Some(1),finished_ms:None,
     };
     for control in [&*c, &WorkloadController::new(c.fleet.clone(), "cluster".into()).unwrap(),
@@ -1706,7 +1706,7 @@ async fn app_stops_drain_live_and_disconnected_proofs_regardless_of_runtime() {
         assert!(!c.inner.lock().commands[&stop].admitted, "{kind}: live proof");
 
         let mut job = ProofJob {
-            inputs: None, outputs: None, id: "active-proof".into(), app: "model".into(),
+            inputs: None, outputs: None, reported_by: None, zkm_version: None, id: "active-proof".into(), app: "model".into(),
             owner: "b".repeat(40), namespace: ns.clone(), tag: String::new(),
             client_id: "active-proof".into(), elf_id: proof_elf(),
             kind: ProofKind::Compressed as i32, priority: 0,
@@ -1735,7 +1735,7 @@ async fn proof_scale_drains_running_execution_before_delivery_and_keeps_disabled
     let (_dir,c,ns)=setup().await;let elf="a".repeat(64);
     register(&c, &ns, PROOF, &elf).await;
     c.report("gpu","session",scale_inventory(&ns,true,false)).await.unwrap();
-    let mut job=ProofJob{inputs:None,outputs:None,id:"active-proof".into(),app:PROOF.into(),owner:"b".repeat(40),namespace:ns.clone(),tag:String::new(),client_id:"active-proof".into(),elf_id:elf.clone(),kind:ProofKind::Compressed as i32,priority:0,state:ProofJobState::Running as i32,
+    let mut job=ProofJob{inputs:None,outputs:None,reported_by:None,zkm_version:None,id:"active-proof".into(),app:PROOF.into(),owner:"b".repeat(40),namespace:ns.clone(),tag:String::new(),client_id:"active-proof".into(),elf_id:elf.clone(),kind:ProofKind::Compressed as i32,priority:0,state:ProofJobState::Running as i32,
         fail_status: None,error:String::new(),node:Some("model-0".into()),attempts:1,failed_on:vec![],cycles:0,prove_ms:0,created_ms:1,started_ms:Some(1),finished_ms:None,
     };
     c.fleet.store.upsert(&job).await.unwrap();
@@ -2245,7 +2245,7 @@ async fn deleting_a_proof_app_tells_its_nodes_the_files_its_jobs_left() {
     for (id,app,elf,input) in [("p1",PROOF,proof_elf(),"inputs/a"),("p2",PROOF,proof_elf(),"inputs/shared"),("o1","other",other_elf.clone(),"inputs/shared")] {
         c.fleet.store.upsert(&ProofJob{
             inputs:Some(ProofInputs{input:Some(file(input,&"1".repeat(64))),elf:Some(file(&format!("elf/{elf}"),&elf)),output_root:"file:///store/outputs/".into()}),
-            outputs:None,id:id.into(),app:app.into(),owner:"b".repeat(40),namespace:ns.clone(),tag:String::new(),client_id:id.into(),elf_id:elf.clone(),
+            outputs:None,reported_by:None,zkm_version:None,id:id.into(),app:app.into(),owner:"b".repeat(40),namespace:ns.clone(),tag:String::new(),client_id:id.into(),elf_id:elf.clone(),
             kind:ProofKind::Compressed as i32,priority:0,state:ProofJobState::Failed as i32,fail_status:Some(StageStatus::InternalError as i32),
             error:String::new(),node:None,attempts:1,failed_on:vec![],cycles:0,prove_ms:0,created_ms:1,started_ms:Some(1),finished_ms:Some(2),
         }).await.unwrap();
@@ -3509,4 +3509,30 @@ async fn placement_names_a_missing_capability_apart_from_missing_room() {
     c.report("tee", "session", tee).await.unwrap();
     let wide = json!({"name":"wide","namespace":ns,"gpus":0,"cpus":2,"cpu_limit":64,"runtime":{"executor":"shim","driver":"tee"}});
     assert_eq!(placement_refusal(&c, &wide), (409, "no ready node supports this app: its cpu_limit 64 exceeds every TEE node's CPUs".into()));
+}
+
+// A proof an app proved itself is stored once, as a job of its app reported by its entry; a
+// malformed report is acknowledged and dropped, and one of an unknown entry waits.
+#[tokio::test]
+async fn reported_proofs() {
+    let (_dir, c, ns) = setup().await;
+    let mut report = scale_inventory(&ns, false, false);
+    report.apps[0]["volumes"] = json!(["/srv/model"]);
+    report.apps[0]["reports"] = json!("/srv/model/reports");
+    c.report("gpu", "session", report).await.unwrap();
+    assert_eq!(c.inner.lock().deployments["gpu-model"].spec["reports"], "/srv/model/reports");
+    let record = |entry: &str, id: &str, kind: &str| fleet_proto::model::v1::ProofRecord {
+        entry: entry.into(), id: id.into(), state: "succeeded".into(), kind: kind.into(), program: Some("reth".into()),
+        ziren: Some("v2.0.0".into()), cycles: 812, prove_ms: 41_250, finished_ms: 1_765_600_000_000,
+    };
+    let records = [record("model", "block-1", "compressed"), record("model", "bad", "snark"), record("other", "block-2", "core")];
+    assert_eq!(c.record_proofs("gpu", &records).await, ["model/block-1", "model/bad"]);
+    // Sent again before its node deleted it: the same job.
+    assert_eq!(c.record_proofs("gpu", &records[..1]).await, ["model/block-1"]);
+    let jobs = c.fleet.store.recent(&Default::default(), 10).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job = &jobs[0];
+    assert_eq!((job.app.as_str(), job.namespace.as_str(), job.elf_id.as_str()), ("model", ns.as_str(), "reth"));
+    assert_eq!((job.reported_by.as_deref(), job.zkm_version.as_deref()), (Some("model"), Some("v2.0.0")));
+    assert_eq!((job.state(), job.created_ms, job.attempts), (ProofJobState::Succeeded, 1_765_600_000_000 - 41_250, 1));
 }

@@ -1210,3 +1210,32 @@ def test_a_restarted_bridge_adopts_its_running_pods(agents):
     restarted.adopt()
     assert restarted.supervisor.names() == {"agents@m1"}
     assert sorted(c.holder for c in restarted.ledger.claims()) == ["disk:agents@m1", "disk:agents@m2", "pod:agents@m1"]
+
+
+def test_reported_proofs(executor, tmp_path):
+    # An app's own proofs, each a file in its entry's reports directory, go out with the
+    # report until the scheduler acknowledges them; a file that is no report is set aside.
+    data = tmp_path / "data"
+    reports = data / "reports"
+    reports.mkdir(parents=True)
+    enable(executor, volumes=[str(data)], reports=str(reports))
+    good = {"id": "block-1", "program": "reth", "kind": "compressed", "ziren": "v2.0.0",
+            "state": "succeeded", "cycles": 812, "prove_ms": 41250, "finished_ms": 1765600000000}
+    (reports / "a.json").write_text(node.json.dumps(good))
+    (reports / "b.json").write_text(node.json.dumps({**good, "id": "x", "kind": "snark"}))
+    (reports / "c.tmp").write_text("half written")
+    assert executor.report()["proof_records"] == [{"entry": "proof", **good}]
+    assert sorted(p.name for p in reports.iterdir()) == ["a.json", "b.bad", "c.tmp"]
+    executor.proof_acknowledged("proof/block-1")
+    assert not (reports / "a.json").exists()
+    assert "proof_records" not in executor.report()
+
+
+def test_reports_inside_writable_volumes(tmp_path):
+    from fleet_bridge.model import AppSpec, ModelError, from_dict as load
+    entry = packaged(name="proof", namespace="a"*32, app="eth", elf_id="b"*64)
+    for volumes, reports in [(["/srv/a"], "/srv/b/reports"), (["/srv/a:ro"], "/srv/a/reports"),
+                             (["/srv/a"], "/srv/a/../b"), (["{proof_storage_root}"], "/srv/a/r")]:
+        with pytest.raises(ModelError, match="reports"):
+            load(AppSpec, {**entry, "volumes": volumes, "reports": reports})
+    assert load(AppSpec, {**entry, "volumes": ["/srv/a:rw"], "reports": "/srv/a/reports"}).reports == "/srv/a/reports"

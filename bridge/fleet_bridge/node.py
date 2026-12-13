@@ -249,6 +249,31 @@ def app_holder(name: str) -> str:
     return f"pod:{name}" if "@" in name else f"app:{name}"
 
 
+MAX_PROOF_RECORDS = 64
+PROOF_STATES = ("succeeded", "failed")
+PROOF_KINDS = ("core", "compressed", "groth16", "plonk", "compress_to_groth16")
+
+
+def proof_record(entry: str, path: Path) -> dict[str, Any] | None:
+    """The report in `path` as the heartbeat carries it, or None when it is none: a JSON
+    object of at most 4 KiB with an id, a state, a kind and counts. The scheduler checks
+    the rest."""
+    try:
+        with path.open("rb") as f:
+            report = json.loads(f.read(4097))
+    except (OSError, ValueError):
+        return None
+    count = lambda v: type(v) is int and 0 <= v < 2**63
+    name = lambda v, n: isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.+-]{1,%d}" % n, v) is not None
+    if (not isinstance(report, dict) or not name(report.get("id"), 128)
+            or report.get("state") not in PROOF_STATES or report.get("kind") not in PROOF_KINDS
+            or not all(count(report.get(k)) for k in ("cycles", "prove_ms", "finished_ms"))
+            or not all(report.get(k) is None or name(report[k], n) for k, n in (("program", 64), ("ziren", 32)))):
+        return None
+    return {"entry": entry, **{k: report[k] for k in ("id", "state", "kind", "program", "ziren", "cycles", "prove_ms", "finished_ms")
+                               if report.get(k) is not None}}
+
+
 class NodeExecutor:
     def __init__(self, apps: str, batches: str, jobs_dir: str, *, capacity: Capacity | None = None) -> None:
         self.apps_file, self.batches, self.jobs_dir = Path(apps), batches, Path(jobs_dir)
@@ -266,6 +291,8 @@ class NodeExecutor:
         self.pods = Pods(self.jobs_dir / ".node" / "pods")
         # Job directories with nothing left to report, by the modification time each had then.
         self.settled: dict[str, int] = {}
+        # The report files in the last report, by ENTRY/ID: each is deleted once acknowledged.
+        self.proof_files: dict[str, Path] = {}
         # Set when a command finishes, so its result is reported without waiting.
         self.finished = threading.Event()
         # Reports this session; the first, and one in FULL_LISTING_EVERY, lists every pod.
@@ -1108,7 +1135,52 @@ class NodeExecutor:
             "total_disk_bytes": total.disk_bytes, "free_disk_bytes": max(0, free.disk_bytes),
             "pods": self.pods.rows(pods, full=full, now=now), "pods_full": full,
             "batches": {k: v.dump() for k, v in config.batches.items()},
-            "apps": apps, "jobs": job_reports, "results": results}
+            "apps": apps, "jobs": job_reports, "results": results,
+            **({"proof_records": records} if (records := self._proof_records(cfg)) else {})}
+
+    def _proof_records(self, cfg: AppsConfig) -> list[dict[str, Any]]:
+        """The proofs apps made themselves and reported in their entry's `reports` directory,
+        oldest first and at most MAX_PROOF_RECORDS. A file that is no report is renamed
+        `.bad`, so it is read once."""
+        found = []
+        for app in cfg.apps:
+            if app.reports is None:
+                continue
+            root = os.path.realpath(app.reports)
+            writable = [os.path.realpath(path) for path, _, options in (v.partition(":") for v in app.volumes)
+                        if "{" not in path and "ro" not in options.split(",")]
+            # The entry checks the path; a symbolic link must not lead the node elsewhere.
+            if not any(os.path.commonpath([path, root]) == path for path in writable):
+                log.warning("reports of %s are outside its writable volumes", app.name)
+                continue
+            try:
+                with os.scandir(root) as listing:
+                    for f in listing:
+                        if f.name.endswith(".json") and f.is_file(follow_symlinks=False):
+                            found.append((f.stat().st_mtime_ns, app.name, Path(f.path)))
+            except OSError:
+                pass  # not created yet, or a file deleted meanwhile
+        records, files = [], {}
+        for _, entry, path in sorted(found):
+            if len(records) == MAX_PROOF_RECORDS:
+                break
+            record = proof_record(entry, path)
+            if record is None:
+                log.warning("%s is no proof report", path)
+                path.replace(path.with_suffix(".bad"))
+            elif (key := f"{entry}/{record['id']}") not in files:
+                records.append(record)
+                files[key] = path
+        with self.lock:
+            self.proof_files = files
+        return records
+
+    def proof_acknowledged(self, key: str) -> None:
+        """The scheduler has the report `key` (ENTRY/ID) of the last report: its file goes."""
+        with self.lock:
+            path = self.proof_files.pop(key, None)
+        if path is not None:
+            path.unlink(missing_ok=True)
 
     def _job_directories(self) -> list[tuple[Path, int]]:
         """Each job directory with its modification time, which changes whenever a file
@@ -1156,6 +1228,8 @@ def main() -> None:
         elif "ack" in message:
             with executor.lock:
                 (executor.journal / f"{message['ack']}.json").unlink(missing_ok=True)
+        elif "proof_ack" in message:
+            executor.proof_acknowledged(message["proof_ack"])
         elif "reported" in message:
             (executor.jobs_dir / message["reported"] / f".fleet-reported-{message['lease']}").touch()
         elif "logs_ready" in message:

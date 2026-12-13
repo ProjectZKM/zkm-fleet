@@ -245,6 +245,40 @@ last 24 hours:
 - **A batch** counts its running runs as its replicas. Its figures are its runs':
   succeeded runs, GPU hours, success rate and mean run time.
 
+**Reported proofs.** An app that proves with its own workers, outside Fleet's proof jobs,
+can report each proof it made, so the page counts and lists it. Its node entry in
+`apps.yaml` names a directory inside one of its writable `volumes`:
+
+```yaml
+- name: goat-proof-builder
+  volumes: ["/mnt_zkm/data/proof-builder-app"]
+  reports: /mnt_zkm/data/proof-builder-app/.fleet/reports
+```
+
+A worker writes one JSON file per proof there, named `*.json` (write it under another
+name and rename it, so the agent never reads half of it):
+
+```json
+{"id": "block-21000000", "program": "reth", "kind": "compressed", "ziren": "v2.0.0",
+ "state": "succeeded", "cycles": 812345678, "prove_ms": 41250, "finished_ms": 1765600000000}
+```
+
+- `id`: the worker's own id for the proof, unique within the entry; 1-128 of
+  `A-Z a-z 0-9 _ . + -`.
+- `state`: `succeeded` or `failed`. `kind`: `core`, `compressed`, `groth16`, `plonk` or
+  `compress_to_groth16`.
+- `program` (optional): the program's name or ELF SHA-256, up to 64 characters; the
+  entry's `elf_id` when absent. `ziren` (optional): the Ziren release, up to 32 characters.
+- `cycles`, `prove_ms` and `finished_ms` (Unix ms): whole numbers.
+
+The agent sends the oldest 64 files with each heartbeat. The scheduler stores each as a
+finished job of the entry's app, once (a report sent again is the same job), and the
+agent then deletes the file. It renames a file that is not such a report to `.bad`. The
+scheduler stores at most 10,000 reports per app per UTC day; the rest stay on the node
+until the next day. A reported job is marked as reported by its app on the page: Fleet
+never ran or verified it. The Ziren column also shows the releases the app's reports of
+the last 24 hours name.
+
 No machine, node or agent is ever shown, named or counted on its own, nor the GPUs
 anything runs on. Jobs share one set
 of states: `queued`, `running`, `succeeded`, `failed` and `cancelled` (runs only). A
