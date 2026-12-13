@@ -238,7 +238,10 @@ last 24 hours:
 - **An app** counts its live proof replicas and its deployments, so an app that proves
   outside Fleet's proof jobs, such as a container app, still shows its status and
   replicas, with no proof figures. Its figures are its proof jobs': proofs, cycles, success rate
-  and mean prove time.
+  and mean prove time. It also shows the Ziren release its live proof replicas report,
+  their SDK's `ZKM_CIRCUIT_VERSION` (such as `v2.1.0`); an app with no proof replica
+  shows none. The release doesn't tell builds of one release apart: an image's
+  `io.projectzkm.ziren.revision` label names its commit.
 - **A batch** counts its running runs as its replicas. Its figures are its runs':
   succeeded runs, GPU hours, success rate and mean run time.
 

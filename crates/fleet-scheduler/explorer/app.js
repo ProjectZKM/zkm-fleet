@@ -162,6 +162,7 @@ async function provers() {
     el("th", { scope: "row" }, proverLink(x.name)),
     el("td", {}, x.kind === "batch" ? "Batch" : "App"),
     el("td", {}, chip(x.status)),
+    el("td", {}, x.ziren || "—"),
     el("td", { class: "num" }, count(x.replicas)),
     el("td", { class: "num" }, count(x.done)),
     el("td", { class: "num" }, count(x.done_24h)),
@@ -175,10 +176,10 @@ async function provers() {
       card("Proofs in 24 h", count(s.proofs_24h)),
       card("Batch runs in 24 h", count(s.runs_24h))),
     el("div", { class: "scroll" }, el("table", {},
-      el("thead", {}, el("tr", {}, ["Prover", "Kind", "Status"].map(h => el("th", { scope: "col" }, h)),
+      el("thead", {}, el("tr", {}, ["Prover", "Kind", "Status", "Ziren"].map(h => el("th", { scope: "col" }, h)),
         ["Replicas", "Done", "Done, 24 h", "Work", "Success", "Mean time"].map(h => el("th", { scope: "col", class: "num" }, h)))),
-      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 9 }, "No provers yet."))))),
-    el("p", { class: "note" }, "A prover is a public app or batch; done counts its proofs or its succeeded runs. Replicas are what it runs now, and a batch's replicas are its running runs. Machines are never shown."));
+      el("tbody", {}, rows.length ? rows : el("tr", {}, el("td", { class: "empty", colspan: 10 }, "No provers yet."))))),
+    el("p", { class: "note" }, "A prover is a public app or batch; done counts its proofs or its succeeded runs. Replicas are what it runs now, and a batch's replicas are its running runs. Ziren is the release its replicas prove with, as they report it; an app that proves outside Fleet's proof jobs, and a batch, report none. Machines are never shown."));
 }
 
 // One prover: its cards and its jobs.
@@ -193,6 +194,7 @@ async function prover(name) {
     el("div", { class: "head" }, el("h1", {}, x.name), chip(x.status), el("span", { class: "lede" }, x.kind === "batch" ? "Batch" : "App")),
     el("div", { class: "cards" },
       card(x.kind === "batch" ? "Running runs" : "Replicas", count(x.replicas)),
+      x.kind === "batch" ? null : card("Ziren", x.ziren || "—"),
       card(x.kind === "batch" ? "Succeeded runs" : "Proofs", count(x.done), "+" + count(x.done_24h) + " in 24 h"),
       card("Success rate", rate(x.success_rate), count(x.failed) + " failed"),
       card(x.kind === "batch" ? "GPU hours" : "Cycles", work(x), "mean time " + duration(x.mean_ms))),
