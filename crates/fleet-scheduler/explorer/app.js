@@ -2,11 +2,11 @@
 // (textContent), never as markup.
 "use strict";
 
-// zkm.io's amber and white, each a different lightness so stacked bars stay apart.
+// zkm.io's amber and white, each a different lightness so neighbouring pie slices stay apart.
 const COLORS = ["#ffa800", "#ffffff", "#8a5b00", "#ffd98a", "#707070", "#c47f00"];
 const REFRESH_MS = 15000;
 let timer = null;
-let view = { state: "", prover: "", program: "", cursors: [] };
+let view = { state: "", prover: "", program: "", cursors: [], days: 1 };
 
 function el(tag, attrs, ...children) {
   const e = document.createElement(tag);
@@ -22,6 +22,8 @@ function el(tag, attrs, ...children) {
   }
   return e;
 }
+
+function day(ms) { return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }); }
 
 async function api(path) {
   const r = await fetch("/api/v1/" + path, { headers: { accept: "application/json" } });
@@ -55,7 +57,6 @@ function ago(ms) {
 }
 function when(ms) { return ms ? new Date(ms).toISOString().replace("T", " ").slice(0, 19) + " UTC" : "—"; }
 function short(id, n) { return id && id.length > 2 * n + 1 ? id.slice(0, n) + "…" + id.slice(-n) : (id || "—"); }
-function day(ms) { return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }); }
 function chip(state) { return el("span", { class: "chip st-" + state }, state[0].toUpperCase() + state.slice(1)); }
 function card(k, v, s) { return el("div", { class: "card" }, el("div", { class: "k" }, k), el("div", { class: "v" }, v), s ? el("div", { class: "s" }, s) : null); }
 // Draws `nodes` as the page: an array among them is drawn as its elements, and null or
@@ -126,23 +127,12 @@ async function jobsPanel(s, only) {
 // The home page: totals, proofs by day and the latest jobs.
 async function home() {
   nav("jobs");
-  const [s, d] = await Promise.all([titled(), api("daily?days=14")]);
+  // The last 24 hours come from the summary; longer periods are whole UTC days, today's included.
+  const [s, d] = await Promise.all([titled(), view.days > 1 ? api("daily?days=" + view.days) : null]);
   const jobs = await jobsPanel(s);
-  const colors = Object.fromEntries(d.apps.map((a, i) => [a, COLORS[i % COLORS.length]]));
-  const most = Math.max(1, ...d.days.map(x => Object.values(x.apps).reduce((n, a) => n + a.proofs, 0)));
-  const chart = el("div", { class: "chart", role: "img", "aria-label": "Proofs per day, last 14 days, by app" },
-    d.days.map(x => {
-      const col = el("div", { class: "col", title: day(x.day_ms) });
-      for (const a of d.apps) {
-        const p = x.apps[a].proofs;
-        if (!p) continue;
-        const bar = el("div", { title: a + ": " + count(p) });
-        bar.style.height = (100 * p / most) + "%";
-        bar.style.background = colors[a];
-        col.append(bar);
-      }
-      return col;
-    }));
+  const span = n => n === 1 ? "24 hours" : n + " days (UTC)";
+  const counts = d ? d.apps.map(a => [a, d.days.reduce((n, x) => n + x.apps[a].proofs, 0)]) : s.apps.map(a => [a.label, a.proofs_24h]);
+  const chart = pie(counts.map(([name, proofs], i) => ({ name, proofs, color: COLORS[i % COLORS.length] })), "Proofs by prover, last " + span(view.days));
   show(
     el("div", { class: "head" }, el("h1", {}, "Jobs"), el("span", { class: "lede" }, "The latest proofs and batch runs of the public provers.")),
     el("div", { class: "cards" },
@@ -151,12 +141,56 @@ async function home() {
       card("Programs", count(s.programs), "across " + s.apps.length + " apps"),
       s.batches.length ? card("Batch runs", count(s.runs), "+" + count(s.runs_24h) + " in 24 h") : null,
       card("Provers online", count(s.provers_online) + " / " + count(s.provers))),
-    el("section", { class: "panel", "aria-label": "Proofs per day" },
-      el("div", { class: "filters" }, el("h2", {}, "Proofs per day, last 14 days"),
-        el("div", { class: "legend" }, d.apps.map(a => { const sw = el("i", { class: "sw" }); sw.style.background = colors[a]; return el("span", {}, sw, a); }))),
-      chart,
-      el("div", { class: "axis" }, el("span", {}, day(d.days[0].day_ms)), el("span", {}, day(d.days.at(-1).day_ms)))),
+    el("section", { class: "panel", "aria-label": "Proofs by prover" },
+      el("div", { class: "filters" }, el("h2", {}, "Proofs by prover"),
+        choice("Period", [1, 3, 7].map(n => [String(n), "Last " + span(n)]), String(view.days),
+          v => { view.days = Number(v); route(); }),
+        d ? el("span", { class: "legend" }, day(d.days[0].day_ms) + " – " + day(d.days.at(-1).day_ms)) : null),
+      chart),
     jobs);
+}
+
+// A pie of each prover's proofs, with a legend; hovering or tapping a slice shows its
+// prover and count. Values go in as text, the slices as SVG paths.
+function pie(provers, title) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
+  const total = provers.reduce((n, p) => n + p.proofs, 0);
+  const shown = provers.filter(p => p.proofs > 0);
+  const share = p => (100 * p.proofs / total).toFixed(p.proofs * 1000 < total ? 2 : 1) + "%";
+  const label = p => p.name + ": " + count(p.proofs) + " proofs (" + share(p) + ")";
+  const tip = el("div", { class: "tip", role: "status" });
+  const svg = svgEl("svg", { viewBox: "-1 -1 2 2", class: "pie", role: "img",
+    "aria-label": title + ": " + (shown.map(label).join("; ") || "none") });
+  let at = -Math.PI / 2;
+  for (const p of shown) {
+    const turn = 2 * Math.PI * p.proofs / total;
+    const slice = shown.length === 1 ? svgEl("circle", { r: 1 })
+      : svgEl("path", { d: `M0 0L${Math.cos(at)} ${Math.sin(at)}A1 1 0 ${turn > Math.PI ? 1 : 0} 1 ${Math.cos(at + turn)} ${Math.sin(at + turn)}Z` });
+    at += turn;
+    slice.setAttribute("fill", p.color);
+    slice.append(svgEl("title", {}));
+    slice.firstChild.textContent = label(p);
+    const point = ev => {
+      tip.replaceChildren(el("b", {}, p.name), el("span", {}, count(p.proofs) + " proofs · " + share(p)));
+      const box = svg.parentElement.getBoundingClientRect(), x = ev.clientX - box.left;
+      // Right of the cursor in the pie's left half, left of it in its right half.
+      tip.style.left = (x < box.width / 2 ? x + 14 : x - 14) + "px";
+      tip.style.top = (ev.clientY - box.top + 14) + "px";
+      tip.style.transform = x < box.width / 2 ? "" : "translateX(-100%)";
+      tip.classList.add("on");
+    };
+    slice.addEventListener("pointermove", point);
+    slice.addEventListener("pointerdown", point);
+    slice.addEventListener("pointerleave", () => tip.classList.remove("on"));
+    svg.append(slice);
+  }
+  if (!shown.length) svg.append(svgEl("circle", { r: 1, class: "empty" }));
+  const legend = el("ul", { class: "pie-legend" }, provers.map(p => {
+    const sw = el("i", { class: "sw" }); sw.style.background = p.color;
+    return el("li", {}, sw, el("span", {}, p.name), el("span", { class: "num" }, count(p.proofs)));
+  }));
+  return el("div", { class: "pie-wrap" }, el("div", { class: "pie-box" }, svg, tip), legend);
 }
 
 // What a prover did: an app proves, a batch runs. `cycles` for an app, GPU hours for a batch.
