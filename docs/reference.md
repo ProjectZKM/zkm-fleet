@@ -1030,6 +1030,10 @@ The startup flow is synchronous through proof verification and native creation:
    Fleet returns only fresh, allocation-owned observations to the gateway;
    an observation cannot bypass proof/delivery, cross workspaces, or replace a
    pinned native instance. The gateway still owns supervisor/fence readiness.
+   After a scheduler restart, a pinned sandbox shows as starting until its node's
+   first report, then as that report observes it; a pinned sandbox whose node has
+   reported since but no longer observes it fails, and only a stop and start
+   bring it back.
 
 `GET /policy/openshell/launches/<name>` exposes phase, execution, sandbox ID and
 proof job ID, never credentials or launch inputs. Phases are `prepared`, `bound`,

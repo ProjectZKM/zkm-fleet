@@ -746,11 +746,18 @@ async fn startup(forged: bool, through_gateway: bool, driver: &str) {
         ));
         recovered_controller.policy = Some(recovered_policy);
         let recovered_controller = Arc::new(recovered_controller);
+        let mut recovered = Driver::new(recovered_controller.clone());
+        let get = GetSandboxRequest { sandbox_id: sandbox.id.clone(), name: sandbox.name.clone() };
+        // Until its node reports to the restarted scheduler, the pinned sandbox is waiting,
+        // not failed: a terminal reason would leave it in Error for good (#233).
+        let waiting = recovered.get_sandbox(get.clone()).await.unwrap().into_inner().sandbox.unwrap();
+        assert_eq!(waiting.status.unwrap().conditions[0].reason, "Starting");
         recovered_controller
             .report("gpu", "session", report)
             .await
             .unwrap();
-        let mut recovered = Driver::new(recovered_controller);
+        let observed = recovered.get_sandbox(get).await.unwrap().into_inner().sandbox.unwrap();
+        assert_eq!(observed.status.unwrap().instance_id, "native-instance");
         recovered
             .create_sandbox(CreateSandboxRequest {
                 sandbox: Some(sandbox),
