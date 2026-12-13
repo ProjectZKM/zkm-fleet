@@ -122,12 +122,14 @@ fn page(kind: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "public, max-age=300")], body).into_response()
 }
 
-/// The page runs only its own script and loads nothing from elsewhere but zkm.io's fonts.
+/// The page runs its own script, and Cloudflare Web Analytics' beacon when Cloudflare adds it
+/// in front of the explorer; it loads nothing else from elsewhere but zkm.io's fonts.
 async fn secure(mut r: Response) -> Response {
     let h = r.headers_mut();
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-        "default-src 'none'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; \
-         font-src https://fonts.gstatic.com; connect-src 'self'; img-src 'self'; \
+        "default-src 'none'; script-src 'self' https://static.cloudflareinsights.com; \
+         style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; \
+         connect-src 'self' https://cloudflareinsights.com; img-src 'self'; \
          base-uri 'none'; form-action 'none'; frame-ancestors 'none'"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -739,6 +741,9 @@ mod tests {
         let r = reqwest::get(format!("{url}/")).await.unwrap();
         let csp = r.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_owned();
         assert!(csp.contains("default-src 'none'") && csp.contains("script-src 'self'") && !csp.contains("unsafe"), "{csp}");
+        // Cloudflare Web Analytics' beacon may load and report; nothing else from elsewhere runs.
+        assert!(csp.contains("script-src 'self' https://static.cloudflareinsights.com;")
+            && csp.contains("connect-src 'self' https://cloudflareinsights.com;"), "{csp}");
         assert!(r.text().await.unwrap().contains("/app.js"));
         assert_eq!(reqwest::get(format!("{url}/app.js")).await.unwrap().status(), 200);
         let post = reqwest::Client::new().post(format!("{url}/api/v1/summary")).send().await.unwrap();
