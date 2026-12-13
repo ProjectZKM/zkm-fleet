@@ -6,7 +6,7 @@
 const COLORS = ["#ffa800", "#ffffff", "#8a5b00", "#ffd98a", "#707070", "#c47f00"];
 const REFRESH_MS = 15000;
 let timer = null;
-let view = { state: "", prover: "", cursors: [] };
+let view = { state: "", prover: "", program: "", cursors: [] };
 
 function el(tag, attrs, ...children) {
   const e = document.createElement(tag);
@@ -76,31 +76,39 @@ async function titled() {
   return s;
 }
 
-const pill = (label, on, pick) => el("button", { type: "button", class: "pill" + (on ? " on" : ""), onclick: pick }, label);
+// A drop-down of [value, label] options, `value` chosen; `pick` gets the one picked.
+const choice = (label, options, value, pick) => el("label", { class: "choice" }, el("span", {}, label),
+  el("select", { onchange: e => pick(e.target.value) }, options.map(([k, l]) => el("option", { value: k, selected: k === value }, l))));
+// A program is a name its app reports, or the digest of an ELF Fleet proves.
+const programName = p => /^[0-9a-f]{64}$/.test(p) ? short(p, 6) : p;
 const proverLink = name => el("a", { href: "#/provers/" + encodeURIComponent(name) }, name);
 const jobLink = (id, n) => el("a", { href: "#/jobs/" + encodeURIComponent(id) }, short(id, n));
 function rate(r) { return r === null || r === undefined ? "—" : (100 * r).toFixed(1) + "%"; }
 
-// The latest jobs, proofs and runs alike: of one prover when `only` names it, else of all
-// `provers`, with their filters, table and pager.
-async function jobsPanel(provers, only) {
+// The latest jobs, proofs and runs alike: of one prover when `only` names it, else of all the
+// summary `s` lists (its apps and batches), with their filters, table and pager.
+async function jobsPanel(s, only) {
   const prover = only || view.prover;
-  const page = await api("jobs?" + new URLSearchParams({ state: view.state, prover, before: view.cursors.at(-1) || "" }));
+  // The programs of the chosen prover, or of every app; a batch has none.
+  const programs = [...new Set(s.apps.filter(a => !prover || a.label === prover).flatMap(a => a.programs))].sort();
+  const program = programs.includes(view.program) ? view.program : "";
+  const page = await api("jobs?" + new URLSearchParams({ state: view.state, prover, program, before: view.cursors.at(-1) || "" }));
   const states = [["", "All"], ["running", "Running"], ["queued", "Queued"], ["succeeded", "Succeeded"], ["failed", "Failed"], ["cancelled", "Cancelled"]];
+  const pick = change => { view = { ...view, ...change, cursors: [] }; route(); };
   const filters = el("div", { class: "filters" },
     el("h2", {}, only ? "Jobs" : "Latest jobs"), el("span", { class: "sep" }),
-    states.map(([k, l]) => pill(l, view.state === k, () => { view = { ...view, state: k, cursors: [] }; route(); })),
-    only ? null : el("span", { class: "sep" }),
-    only ? null : [["", "All provers"], ...provers.map(p => [p, p])].map(([k, l]) =>
-      pill(l, view.prover === k, () => { view = { ...view, prover: k, cursors: [] }; route(); })));
+    choice("Status", states, view.state, v => pick({ state: v })),
+    only ? null : choice("Prover", [["", "All"], ...[...s.apps, ...s.batches].map(p => [p.label, p.label])], view.prover,
+      v => pick({ prover: v, program: "" })),
+    programs.length ? choice("Program", [["", "All"], ...programs.map(p => [p, programName(p)])], program, v => pick({ program: v })) : null);
   // A proof shows its program, kind and cycles.
   const proof = j => j.type === "proof";
   const rows = page.jobs.map(j => el("tr", {},
     el("td", {}, chip(j.state)),
     el("td", { class: "mono" }, jobLink(j.id, 6)),
     el("td", {}, proverLink(j.prover)),
-    el("td", { class: "mono", title: j.program || "" }, proof(j) ? short(j.program, 6) : "—"),
-    el("td", j.reported ? { title: "Proved and reported by its app" } : {}, proof(j) ? j.kind + (j.reported ? " · reported" : "") : "batch run"),
+    el("td", { class: "mono", title: j.program || "" }, proof(j) ? programName(j.program) : "—"),
+    el("td", {}, proof(j) ? j.kind : "batch run"),
     el("td", { class: "num" }, proof(j) ? big(j.cycles) : "—"),
     el("td", { class: "num" }, duration(proof(j) ? j.prove_ms : j.run_ms)),
     el("td", { class: "num", title: when(j.created_ms) }, j.created_ms ? ago(j.created_ms) : "—")));
@@ -119,7 +127,7 @@ async function jobsPanel(provers, only) {
 async function home() {
   nav("jobs");
   const [s, d] = await Promise.all([titled(), api("daily?days=14")]);
-  const jobs = await jobsPanel([...s.apps.map(a => a.label), ...s.batches.map(b => b.label)]);
+  const jobs = await jobsPanel(s);
   const colors = Object.fromEntries(d.apps.map((a, i) => [a, COLORS[i % COLORS.length]]));
   const most = Math.max(1, ...d.days.map(x => Object.values(x.apps).reduce((n, a) => n + a.proofs, 0)));
   const chart = el("div", { class: "chart", role: "img", "aria-label": "Proofs per day, last 14 days, by app" },
@@ -185,11 +193,11 @@ async function provers() {
 // One prover: its cards and its jobs.
 async function prover(name) {
   nav("provers");
-  const [, p] = await Promise.all([titled(), api("provers")]);
+  const [s, p] = await Promise.all([titled(), api("provers")]);
   const x = p.provers.find(v => v.name === name);
   const crumb = el("nav", { "aria-label": "Breadcrumb", class: "crumb" }, el("a", { href: "#/provers" }, "Provers"), " / ", name);
   if (!x) return show(crumb, el("p", { class: "empty" }, "No such prover."));
-  const jobs = await jobsPanel([], name);
+  const jobs = await jobsPanel(s, name);
   show(crumb,
     el("div", { class: "head" }, el("h1", {}, x.name), chip(x.status), el("span", { class: "lede" }, x.kind === "batch" ? "Batch" : "App")),
     el("div", { class: "cards" },

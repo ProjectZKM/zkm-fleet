@@ -709,16 +709,16 @@ async fn explorer_queries_match() {
     }
     let all = pg.job_totals(&apps, 0).await.unwrap();
     let mandate = all.apps.iter().find(|a| a.app == "mandate").unwrap();
-    assert_eq!((mandate.proofs, mandate.failed, mandate.active, all.programs), (3, 1, 2, 2), "the refusal a5 is not counted");
+    assert_eq!((mandate.proofs, mandate.failed, mandate.active, all.programs()), (3, 1, 2, 2), "the refusal a5 is not counted");
     let days: Vec<(u64, String, u64)> = pg.job_days(&apps, 0).await.unwrap().into_iter().map(|d| (d.day, d.app, d.proofs)).collect();
     assert_eq!(days, [(20_000, "mandate".to_string(), 3), (20_001, "goat".to_string(), 1)]);
     // Pages walk every shown job once, newest first, ties broken by id.
     for state in [None, Some(ProofJobState::Succeeded), Some(ProofJobState::Failed)] {
         let (mut seen, mut before) = (Vec::new(), None);
         loop {
-            let page = pg.job_page(&apps, state, before.clone(), 2).await.unwrap();
+            let page = pg.job_page(&apps, state, None, before.clone(), 2).await.unwrap();
             assert_eq!(page.iter().map(|j| &j.id).collect::<Vec<_>>(),
-                memory.job_page(&apps, state, before.clone(), 2).await.unwrap().iter().map(|j| &j.id).collect::<Vec<_>>());
+                memory.job_page(&apps, state, None, before.clone(), 2).await.unwrap().iter().map(|j| &j.id).collect::<Vec<_>>());
             let Some(last) = page.last() else { break };
             before = Some((last.created_ms, last.id.clone()));
             seen.extend(page.iter().map(|j| j.id.clone()));
@@ -730,5 +730,9 @@ async fn explorer_queries_match() {
         };
         assert_eq!(seen, expected, "{state:?}");
     }
+    let goat = Some("ef".repeat(32));
+    let page = pg.job_page(&apps, None, goat.as_deref(), None, 10).await.unwrap();
+    assert_eq!(page.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(), ["g1"], "one program's jobs");
+    assert_eq!(page, memory.job_page(&apps, None, goat.as_deref(), None, 10).await.unwrap());
     admin.execute("DROP SCHEMA explorer CASCADE").await.unwrap();
 }

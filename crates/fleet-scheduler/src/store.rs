@@ -77,14 +77,13 @@ pub trait Store: Send + Sync {
     // given as (namespace id, app name). None of them counts a refusal (a job that failed
     // before any attempt ran): it proved nothing and no prover saw it.
 
-    /// The apps' jobs created since `since_ms`, counted by app; `programs` are the distinct
-    /// programs among their proven jobs.
+    /// The apps' jobs created since `since_ms`, counted by app.
     async fn job_totals(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<JobTotals>;
     /// The apps' proven jobs created since `since_ms`, by app and UTC day.
     async fn job_days(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<Vec<DayTotals>>;
-    /// The apps' newest jobs, in `state` if given, older than `before` = (created_ms, id).
-    async fn job_page(&self, apps: &[AppRef], state: Option<ProofJobState>, before: Option<(u64, String)>, limit: usize,
-    ) -> anyhow::Result<Vec<ProofJob>>;
+    /// The apps' newest jobs, in `state` and of `program` if given, older than `before` = (created_ms, id).
+    async fn job_page(&self, apps: &[AppRef], state: Option<ProofJobState>, program: Option<&str>,
+        before: Option<(u64, String)>, limit: usize) -> anyhow::Result<Vec<ProofJob>>;
 }
 
 pub use fleet_proto::model::v1::ProofJobFilter;
@@ -106,12 +105,20 @@ pub struct AppTotals {
     pub prove_ms: u64,
     /// The Ziren releases its reported proofs name, sorted.
     pub ziren: Vec<String>,
+    /// The programs of its succeeded jobs, sorted.
+    pub programs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobTotals {
     pub apps: Vec<AppTotals>,
-    pub programs: u64,
+}
+
+impl JobTotals {
+    /// The distinct programs of all the apps' succeeded jobs.
+    pub fn programs(&self) -> usize {
+        self.apps.iter().flat_map(|a| &a.programs).collect::<HashSet<_>>().len()
+    }
 }
 
 /// One app's proven jobs created on one UTC day (`day`: days since 1970-01-01).
@@ -386,7 +393,6 @@ impl Store for MemoryStore {
     async fn job_totals(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<JobTotals> {
         let jobs = self.jobs.lock();
         let mut by_app: std::collections::BTreeMap<AppRef, AppTotals> = Default::default();
-        let mut programs = HashSet::new();
         for j in jobs.values().filter(|j| explored(apps, j) && j.created_ms >= since_ms) {
             let t = by_app.entry((j.namespace.clone(), j.app.clone())).or_insert_with(|| AppTotals {
                 namespace: j.namespace.clone(), app: j.app.clone(), ..Default::default()
@@ -396,7 +402,10 @@ impl Store for MemoryStore {
                     t.proofs += 1;
                     t.cycles += j.cycles;
                     t.prove_ms += j.prove_ms;
-                    programs.insert(j.elf_id.clone());
+                    if !t.programs.contains(&j.elf_id) {
+                        t.programs.push(j.elf_id.clone());
+                        t.programs.sort();
+                    }
                 }
                 ProofJobState::Failed => t.failed += 1,
                 ProofJobState::Queued | ProofJobState::Running => t.active += 1,
@@ -406,7 +415,7 @@ impl Store for MemoryStore {
                 t.ziren.sort();
             }
         }
-        Ok(JobTotals { apps: by_app.into_values().collect(), programs: programs.len() as u64 })
+        Ok(JobTotals { apps: by_app.into_values().collect() })
     }
 
     async fn job_days(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<Vec<DayTotals>> {
@@ -424,10 +433,10 @@ impl Store for MemoryStore {
         Ok(by_day.into_values().collect())
     }
 
-    async fn job_page(&self, apps: &[AppRef], state: Option<ProofJobState>, before: Option<(u64, String)>, limit: usize,
-    ) -> anyhow::Result<Vec<ProofJob>> {
+    async fn job_page(&self, apps: &[AppRef], state: Option<ProofJobState>, program: Option<&str>,
+        before: Option<(u64, String)>, limit: usize) -> anyhow::Result<Vec<ProofJob>> {
         let mut v: Vec<ProofJob> = self.jobs.lock().values()
-            .filter(|j| explored(apps, j) && state.is_none_or(|s| j.state() == s)
+            .filter(|j| explored(apps, j) && state.is_none_or(|s| j.state() == s) && program.is_none_or(|p| j.elf_id == p)
                 && before.as_ref().is_none_or(|(ms, id)| (j.created_ms, &j.id) < (*ms, id)))
             .cloned().collect();
         v.sort_by(|a, b| (b.created_ms, &b.id).cmp(&(a.created_ms, &a.id)));
@@ -1066,12 +1075,10 @@ impl Store for PgStore {
                     count(*) FILTER (WHERE state IN ('queued', 'running')) AS active, \
                     coalesce(sum(cycles) FILTER (WHERE state = 'succeeded'), 0)::int8 AS cycles, \
                     coalesce(sum(prove_ms) FILTER (WHERE state = 'succeeded'), 0)::int8 AS prove_ms, \
-                    coalesce(array_agg(DISTINCT zkm_version ORDER BY zkm_version) FILTER (WHERE zkm_version IS NOT NULL), '{{}}') AS ziren \
+                    coalesce(array_agg(DISTINCT zkm_version ORDER BY zkm_version) FILTER (WHERE zkm_version IS NOT NULL), '{{}}') AS ziren, \
+                    coalesce(array_agg(DISTINCT elf_id ORDER BY elf_id) FILTER (WHERE state = 'succeeded'), '{{}}') AS programs \
              FROM fleet_jobs WHERE {EXPLORED} GROUP BY namespace, app ORDER BY namespace, app"))
             .bind(&namespaces).bind(&names).bind(since).fetch_all(&mut *tx).await?;
-        let programs: i64 = sqlx::query_scalar(&format!(
-            "SELECT count(DISTINCT elf_id) FROM fleet_jobs WHERE {EXPLORED} AND state = 'succeeded'"))
-            .bind(&namespaces).bind(&names).bind(since).fetch_one(&mut *tx).await?;
         let apps = rows.iter().map(|r| Ok(AppTotals {
             namespace: r.try_get("namespace")?,
             app: r.try_get("app")?,
@@ -1081,8 +1088,9 @@ impl Store for PgStore {
             cycles: r.try_get::<i64, _>("cycles")? as u64,
             prove_ms: r.try_get::<i64, _>("prove_ms")? as u64,
             ziren: r.try_get("ziren")?,
+            programs: r.try_get("programs")?,
         })).collect::<anyhow::Result<_>>()?;
-        Ok(JobTotals { apps, programs: programs as u64 })
+        Ok(JobTotals { apps })
     }
 
     async fn job_days(&self, apps: &[AppRef], since_ms: u64) -> anyhow::Result<Vec<DayTotals>> {
@@ -1101,8 +1109,8 @@ impl Store for PgStore {
         })).collect()
     }
 
-    async fn job_page(&self, apps: &[AppRef], state: Option<ProofJobState>, before: Option<(u64, String)>, limit: usize,
-    ) -> anyhow::Result<Vec<ProofJob>> {
+    async fn job_page(&self, apps: &[AppRef], state: Option<ProofJobState>, program: Option<&str>,
+        before: Option<(u64, String)>, limit: usize) -> anyhow::Result<Vec<ProofJob>> {
         let (namespaces, names) = app_columns(apps);
         let mut tx = explorer_tx(&self.pool).await?;
         let (before_ms, before_id) = match before {
@@ -1111,10 +1119,11 @@ impl Store for PgStore {
         };
         let rows = sqlx::query(&format!(
             "SELECT * FROM fleet_jobs WHERE {EXPLORED} AND ($4::text IS NULL OR state = $4) \
-             AND ($5::int8 IS NULL OR (created_ms, id) < ($5, $6::text)) ORDER BY created_ms DESC, id DESC LIMIT $7"))
+             AND ($5::int8 IS NULL OR (created_ms, id) < ($5, $6::text)) AND ($8::text IS NULL OR elf_id = $8) \
+             ORDER BY created_ms DESC, id DESC LIMIT $7"))
             .bind(&namespaces).bind(&names).bind(0i64)
             .bind(state.map(ProofJobState::name)).bind(before_ms).bind(before_id)
-            .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+            .bind(i64::try_from(limit).unwrap_or(i64::MAX)).bind(program)
             .fetch_all(&mut *tx).await?;
         rows.iter().map(Self::row_to_job).collect()
     }
