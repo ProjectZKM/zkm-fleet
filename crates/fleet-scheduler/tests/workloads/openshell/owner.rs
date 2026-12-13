@@ -509,6 +509,23 @@ async fn pod_chooses_bound() {
     // One that never started has no disk yet.
     let (status, now) = admin("PUT", pod_path("follows"), json!({"bound":false})).await;
     assert_eq!((status, &now["bound"]), (StatusCode::OK, &json!(false)), "{now}");
+
+    // A bound pod's command and env are filled as an unbound one's: escaped braces are braces.
+    let (status, set) = admin("PUT", pod_path("unbound"), json!({"command":["sh","-c","echo ${{HOME}} {name} {index}"],
+        "env":{"J":"{{\"a\":1}}"}})).await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    c.inner.lock().pods.get_mut("agents.unbound").unwrap().desired = "running".into();
+    // Its node runs the app's entry.
+    let entry = { let i = c.inner.read(); i.revisions[&i.pods["agents.unbound"].revision].template.clone() };
+    c.inner.lock().deployments.insert("agents-node-agents".into(),
+        fleet_proto::model::v1::AppDeployment { worker: "agents-node".into(), spec: entry.into(), ..Default::default() });
+    let (spec, _) = crate::workloads::policy::admitted(&c.inner.read(), "agents-node", "agents", &ns, "unbound").unwrap();
+    assert_eq!(spec["command"], json!(["sh", "-c", "echo ${HOME} agents@unbound 0"]));
+    assert_eq!(spec["env"]["J"], json!("{\"a\":1}"));
+    // The node's own values are none of a bound launch's: refused when set, not at its start.
+    let (status, refused) = admin("PUT", pod_path("unbound"), json!({"command":["run","{machine}"]})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(refused.as_str().unwrap().contains("{machine}"), "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
