@@ -269,7 +269,8 @@ services:
 
 and put a TLS proxy in front of it for the public name (for example
 `prover.zkm.io`), forwarding every path to `127.0.0.1:9300`. Expose that port and
-nothing else of the scheduler's.
+nothing else of the scheduler's. The page runs only its own script, plus Cloudflare Web
+Analytics' beacon when the name is proxied by Cloudflare with Web Analytics on.
 
 | Path | Answers |
 |---|---|
