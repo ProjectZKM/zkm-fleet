@@ -207,10 +207,10 @@ the scheduler writes the apps it places. SDK clients use their app's endpoint;
 
 The scheduler can serve a public explorer of some provers, for anyone and with no
 token. A prover is an app or a batch, and its jobs are the app's proofs or the batch's
-runs. The explorer shows the totals, a pie of each prover's proofs in the last 14 days
-and the latest jobs of all listed provers in one list; the provers, each with a page of
-its own and its jobs; and a page
-for each job. It reads the scheduler's own records when asked,
+runs. The explorer shows the totals, a pie of each prover's proofs in the last 24 hours,
+3 days or 7 days, and the latest jobs of all listed provers in one list; the provers, each
+with a page of its own and its jobs; and a page for each job. It reads the scheduler's
+own records when asked,
 so it adds no database, table or indexer.
 
 List the apps and batches it shows in `fleet.yaml`; one not listed is never shown nor
@@ -319,6 +319,7 @@ Analytics' beacon when the name is proxied by Cloudflare with Web Analytics on.
 | `/api/v1/jobs/ID` | One job: a proof by its internal id (`p-…`), a run by its pseudonym (`run-…`) |
 | `/api/v1/provers` | The listed apps and batches, with what each runs now and has done, in all and in the last 24 hours |
 | `/api/v1/daily?days=N` | Proofs and cycles per UTC day and app, up to 90 days |
+| `/api/v1/proofs?days=N` | Each app's proofs in the last N × 24 hours, to now, up to 90 days |
 
 ## Logs and recovery
 

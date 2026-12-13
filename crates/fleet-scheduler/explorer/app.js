@@ -6,7 +6,7 @@
 const COLORS = ["#ffa800", "#ffffff", "#8a5b00", "#ffd98a", "#707070", "#c47f00"];
 const REFRESH_MS = 15000;
 let timer = null;
-let view = { state: "", prover: "", program: "", cursors: [] };
+let view = { state: "", prover: "", program: "", cursors: [], days: 1 };
 
 function el(tag, attrs, ...children) {
   const e = document.createElement(tag);
@@ -55,7 +55,6 @@ function ago(ms) {
 }
 function when(ms) { return ms ? new Date(ms).toISOString().replace("T", " ").slice(0, 19) + " UTC" : "—"; }
 function short(id, n) { return id && id.length > 2 * n + 1 ? id.slice(0, n) + "…" + id.slice(-n) : (id || "—"); }
-function day(ms) { return new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }); }
 function chip(state) { return el("span", { class: "chip st-" + state }, state[0].toUpperCase() + state.slice(1)); }
 function card(k, v, s) { return el("div", { class: "card" }, el("div", { class: "k" }, k), el("div", { class: "v" }, v), s ? el("div", { class: "s" }, s) : null); }
 // Draws `nodes` as the page: an array among them is drawn as its elements, and null or
@@ -126,10 +125,10 @@ async function jobsPanel(s, only) {
 // The home page: totals, proofs by day and the latest jobs.
 async function home() {
   nav("jobs");
-  const [s, d] = await Promise.all([titled(), api("daily?days=14")]);
+  const [s, d] = await Promise.all([titled(), api("proofs?days=" + view.days)]);
   const jobs = await jobsPanel(s);
-  const colors = Object.fromEntries(d.apps.map((a, i) => [a, COLORS[i % COLORS.length]]));
-  const chart = pie(d.apps.map(a => ({ name: a, proofs: d.days.reduce((n, x) => n + x.apps[a].proofs, 0), color: colors[a] })));
+  const span = n => n === 1 ? "24 hours" : n + " days";
+  const chart = pie(d.apps.map((a, i) => ({ ...a, color: COLORS[i % COLORS.length] })), "Proofs by prover, last " + span(d.days));
   show(
     el("div", { class: "head" }, el("h1", {}, "Jobs"), el("span", { class: "lede" }, "The latest proofs and batch runs of the public provers.")),
     el("div", { class: "cards" },
@@ -139,15 +138,16 @@ async function home() {
       s.batches.length ? card("Batch runs", count(s.runs), "+" + count(s.runs_24h) + " in 24 h") : null,
       card("Provers online", count(s.provers_online) + " / " + count(s.provers))),
     el("section", { class: "panel", "aria-label": "Proofs by prover" },
-      el("div", { class: "filters" }, el("h2", {}, "Proofs by prover, last 14 days"),
-        el("span", { class: "legend" }, day(d.days[0].day_ms) + " – " + day(d.days.at(-1).day_ms))),
+      el("div", { class: "filters" }, el("h2", {}, "Proofs by prover"),
+        choice("Period", [1, 3, 7].map(n => [String(n), "Last " + span(n)]), String(view.days),
+          v => { view.days = Number(v); route(); })),
       chart),
     jobs);
 }
 
 // A pie of each prover's proofs, with a legend; hovering or tapping a slice shows its
 // prover and count. Values go in as text, the slices as SVG paths.
-function pie(provers) {
+function pie(provers, title) {
   const NS = "http://www.w3.org/2000/svg";
   const svgEl = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); return e; };
   const total = provers.reduce((n, p) => n + p.proofs, 0);
@@ -156,7 +156,7 @@ function pie(provers) {
   const label = p => p.name + ": " + count(p.proofs) + " proofs (" + share(p) + ")";
   const tip = el("div", { class: "tip", role: "status" });
   const svg = svgEl("svg", { viewBox: "-1 -1 2 2", class: "pie", role: "img",
-    "aria-label": "Proofs by prover, last 14 days: " + (shown.map(label).join("; ") || "none") });
+    "aria-label": title + ": " + (shown.map(label).join("; ") || "none") });
   let at = -Math.PI / 2;
   for (const p of shown) {
     const turn = 2 * Math.PI * p.proofs / total;
