@@ -275,8 +275,8 @@ The agent sends the oldest 64 files with each heartbeat. The scheduler stores ea
 finished job of the entry's app, once (a report sent again is the same job), and the
 agent then deletes the file. It renames a file that is not such a report to `.bad`. The
 scheduler stores at most 10,000 reports per app per UTC day; the rest stay on the node
-until the next day. A reported job is marked as reported by its app on the page: Fleet
-never ran or verified it. The Ziren column also shows the releases the app's reports of
+until the next day. A reported job's own page says its app reported it: Fleet never ran
+or verified it. The Ziren column also shows the releases the app's reports of
 the last 24 hours name.
 
 No machine, node or agent is ever shown, named or counted on its own, nor the GPUs
@@ -313,8 +313,8 @@ Analytics' beacon when the name is proxied by Cloudflare with Web Analytics on.
 | Path | Answers |
 |---|---|
 | `/` | The page (with `/app.js`, `/app.css`, `/logo.svg`) |
-| `/api/v1/summary` | Totals, all time and the last 24 hours, by app, by batch and in all |
-| `/api/v1/jobs?prover=LABEL&state=STATE&before=CURSOR&limit=N` | The newest jobs, proofs and runs together, each with its `type` and `prover` (`state`: `queued`, `running`, `succeeded`, `failed` or `cancelled`; `limit` up to 100); `next` is the next page's `before` |
+| `/api/v1/summary` | Totals, all time and the last 24 hours, by app (with the `programs` of its succeeded proofs), by batch and in all |
+| `/api/v1/jobs?prover=LABEL&state=STATE&program=PROGRAM&before=CURSOR&limit=N` | The newest jobs, proofs and runs together, each with its `type` and `prover` (`state`: `queued`, `running`, `succeeded`, `failed` or `cancelled`; `program`: one of an app's `programs`, so only proofs; `limit` up to 100); `next` is the next page's `before` |
 | `/api/v1/jobs/ID` | One job: a proof by its internal id (`p-…`), a run by its pseudonym (`run-…`) |
 | `/api/v1/provers` | The listed apps and batches, with what each runs now and has done, in all and in the last 24 hours |
 | `/api/v1/daily?days=N` | Proofs and cycles per UTC day and app, up to 90 days |

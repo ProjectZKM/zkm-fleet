@@ -61,9 +61,13 @@ h2 { margin: 0; font: 600 16px var(--head); text-transform: uppercase; letter-sp
   border-radius: 20px; padding: 0 16px; min-height: 38px; cursor: pointer; transition: transform .2s; }
 .pill:hover { border-color: var(--text); }
 .pill:active { transform: scale(.95); }
-.pill.on { color: #000; background: var(--text); border-color: var(--text); }
 .pill:disabled { opacity: .35; cursor: default; transform: none; }
 .sep { width: 1px; height: 24px; background: var(--line); margin: 0 8px; }
+.choice { display: inline-flex; align-items: center; gap: 8px; font: 500 13px var(--head); color: var(--muted); }
+.choice select { font: 500 13px var(--head); color: var(--text); background: transparent; border: 1px solid var(--line);
+  border-radius: 20px; padding: 0 12px; min-height: 38px; cursor: pointer; }
+.choice select:hover, .choice select:focus-visible { border-color: var(--text); }
+.choice option { background: var(--raised); color: var(--text); }
 
 .scroll { background: var(--card); border: 1px solid var(--edge); border-radius: 20px; overflow-x: auto; }
 table { width: 100%; border-collapse: separate; border-spacing: 0; }

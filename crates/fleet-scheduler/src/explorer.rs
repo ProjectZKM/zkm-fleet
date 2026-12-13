@@ -437,7 +437,7 @@ async fn summary(State(e): State<Arc<Explorer>>) -> Response {
         let apps: Vec<Value> = listed.iter().map(|l| {
             let (a, d) = (find(&all, l), find(&day, l));
             json!({"label": l.label, "proofs": a.proofs, "failed": a.failed, "active": a.active, "cycles": a.cycles,
-                "proofs_24h": d.proofs, "failed_24h": d.failed, "cycles_24h": d.cycles})
+                "programs": a.programs, "proofs_24h": d.proofs, "failed_24h": d.failed, "cycles_24h": d.cycles})
         }).collect();
         let sum = |t: &crate::store::JobTotals, f: fn(&crate::store::AppTotals) -> u64| t.apps.iter().map(f).sum::<u64>();
         let online: Vec<&Value> = provers.iter().filter(|p| p["status"] != "offline").collect();
@@ -454,7 +454,7 @@ async fn summary(State(e): State<Arc<Explorer>>) -> Response {
         Ok(json!({
             "title": e.cfg.title.as_deref().unwrap_or("Prover Explorer"),
             "apps": apps,
-            "proofs": sum(&all, |a| a.proofs), "cycles": sum(&all, |a| a.cycles), "programs": all.programs,
+            "proofs": sum(&all, |a| a.proofs), "cycles": sum(&all, |a| a.cycles), "programs": all.programs(),
             "active": sum(&all, |a| a.active),
             "proofs_24h": sum(&day, |a| a.proofs), "failed_24h": sum(&day, |a| a.failed), "cycles_24h": sum(&day, |a| a.cycles),
             "provers": provers.len(), "provers_online": online.len(),
@@ -466,8 +466,8 @@ async fn summary(State(e): State<Arc<Explorer>>) -> Response {
     }).await
 }
 
-/// The listed provers' newest jobs, proofs and runs alike: of `prover` (a label) and in `state`
-/// if given, older than the `before` cursor (`created_ms.id`).
+/// The listed provers' newest jobs, proofs and runs alike: of `prover` (a label), in `state` and
+/// of `program` (a proof's; a run has none) if given, older than the `before` cursor (`created_ms.id`).
 async fn jobs(State(e): State<Arc<Explorer>>, Query(q): Query<BTreeMap<String, String>>) -> Response {
     let (listed, batches) = (e.listed(), e.listed_batches());
     let (apps, batches): (Vec<Listed>, Vec<Listed>) = match q.get("prover").filter(|p| !p.is_empty()) {
@@ -496,11 +496,19 @@ async fn jobs(State(e): State<Arc<Explorer>>, Query(q): Query<BTreeMap<String, S
         },
         None => None,
     };
+    let program = match q.get("program").filter(|p| !p.is_empty()) {
+        Some(p) if p.len() <= 64 => Some(p.clone()),
+        Some(_) => return refused("program is one of the summary's programs"),
+        None => None,
+    };
     let limit = q.get("limit").and_then(|n| n.parse::<usize>().ok()).unwrap_or(PAGE).clamp(1, PAGE_MOST);
-    let key = format!("jobs {:?} {:?} {:?} {limit}", q.get("prover"), state, before);
+    let key = format!("jobs {:?} {:?} {:?} {:?} {limit}", q.get("prover"), state, program, before);
     e.clone().kept(key, || async move {
         // A page of each, merged: the newest `limit` of both are among them.
-        let mut shown: Vec<Value> = e.runs(&batches).iter().map(|(label, j)| e.run_value(label, j)).collect();
+        let mut shown: Vec<Value> = match program {
+            Some(_) => Vec::new(),
+            None => e.runs(&batches).iter().map(|(label, j)| e.run_value(label, j)).collect(),
+        };
         // A run's state has no proof's counterpart: a cancelled proof job is not shown.
         let proof_state = match state {
             Some(s) => state_named(s).map(Some),
@@ -509,7 +517,7 @@ async fn jobs(State(e): State<Arc<Explorer>>, Query(q): Query<BTreeMap<String, S
         if let (false, Some(proof_state)) = (apps.is_empty(), proof_state) {
             let refs: Vec<AppRef> = apps.iter().map(|l| l.key.clone()).collect();
             let label = |j: &ProofJob| apps.iter().find(|l| l.key.0 == j.namespace && l.key.1 == j.app).map(|l| l.label.as_str()).unwrap_or("");
-            shown.extend(e.w.fleet().store.job_page(&refs, proof_state, before.clone(), limit).await?
+            shown.extend(e.w.fleet().store.job_page(&refs, proof_state, program.as_deref(), before.clone(), limit).await?
                 .iter().map(|j| e.proof_value(j, label(j))));
         }
         let (page, next) = job_page(shown, state, before, limit);
@@ -655,7 +663,7 @@ mod tests {
         let s: Value = serde_json::from_str(&body).unwrap();
         assert_eq!((s["title"].as_str(), s["proofs"].as_u64(), s["proofs_24h"].as_u64()), (Some("Test Explorer"), Some(2), Some(1)));
         assert_eq!((s["failed_24h"].as_u64(), s["active"].as_u64(), s["cycles"].as_u64(), s["programs"].as_u64()), (Some(1), Some(1), Some(2_000), Some(1)));
-        assert_eq!(s["apps"][0]["label"], "Mandate");
+        assert_eq!((s["apps"][0]["label"].as_str(), &s["apps"][0]["programs"]), (Some("Mandate"), &json!(["cd".repeat(32)])));
 
         let (_, body) = get(&format!("{url}/api/v1/jobs")).await;
         let page: Value = serde_json::from_str(&body).unwrap();
@@ -678,6 +686,10 @@ mod tests {
         let (_, body) = get(&format!("{url}/api/v1/jobs?state=cancelled")).await;
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["jobs"], json!([]), "a proof is never cancelled");
         assert_eq!(get(&format!("{url}/api/v1/jobs?prover=Mandate&limit=2")).await.0, 200);
+        let (_, body) = get(&format!("{url}/api/v1/jobs?program={}", "cd".repeat(32))).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["jobs"].as_array().unwrap().len(), 4, "{body}");
+        let (_, body) = get(&format!("{url}/api/v1/jobs?program=other")).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["jobs"], json!([]));
         assert_eq!(get(&format!("{url}/api/v1/jobs?state=lost")).await.0, 400);
         assert_eq!(get(&format!("{url}/api/v1/jobs?prover=Other")).await.0, 400);
         assert_eq!(get(&format!("{url}/api/v1/jobs?before=nonsense")).await.0, 400);
@@ -783,7 +795,7 @@ mod tests {
             crate::store::AppTotals { namespace: ns.clone(), app: "goat".into(), proofs: 3, prove_ms: 6_000,
                 ziren: vec!["v2.0.0".into()], ..Default::default() },
             crate::store::AppTotals { namespace: ns.clone(), app: "private-app".into(), proofs: 9, ..Default::default() },
-        ], programs: 1 };
+        ] };
         let shown = e.app_provers(&listed, &nodes, &day, &day, &deployed);
         assert_eq!(shown.iter().map(|p| p["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Mandate", "GOAT"], "the listed apps, in order");
         let (mandate, goat) = (&shown[0], &shown[1]);
