@@ -453,6 +453,9 @@ impl Compute {
         }
         Ok(s)
     }
+    fn owner_reported(&self, r: &Record) -> bool {
+        r.launch().map_or(true, |l| self.0.native_owner_reported(&l.execution))
+    }
     fn snapshot(&self, r: &Record) -> DriverSandbox {
         self.observe(r).unwrap_or_else(|_| DriverSandbox {
             id: r.sandbox_id.clone().unwrap_or_default(),
@@ -466,11 +469,13 @@ impl Compute {
                     r#type: "Ready".into(),
                     status: "False".into(),
                     // Stock gateways treat unrecognized Ready=False reasons
-                    // as terminal failures. Before Create is acknowledged,
+                    // as terminal failures. Before Create is acknowledged, and
+                    // after a restart until the owning node's first report,
                     // waiting for a node report is a normal starting state.
-                    // Once pinned, losing that observation must fail closed:
-                    // a live supervisor session cannot revive a stale owner.
-                    reason: if r.phase == "created" {
+                    // Once pinned and reported, losing that observation must
+                    // fail closed: a live supervisor session cannot revive a
+                    // stale owner.
+                    reason: if r.phase == "created" && self.owner_reported(r) {
                         "FleetObservationUnavailable"
                     } else {
                         "Starting"

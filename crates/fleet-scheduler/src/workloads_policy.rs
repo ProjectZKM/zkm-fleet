@@ -216,6 +216,12 @@ impl WorkloadController {
         crate::openshell::services_ready(self, instance, &worker.session)
     }
 
+    /// Whether `e`'s machine has reported since this scheduler started: sessions are not kept
+    /// across a restart, so until its node's first heartbeat its observation is only not
+    /// reported yet, not lost.
+    pub(crate) fn native_owner_reported(&self, e: &ExecutionIdentity) -> bool {
+        self.inner.read().workers.values().any(|w| w.report.machine == e.node_id)
+    }
     pub(crate) fn native_observation(&self, e: &ExecutionIdentity) -> Result<Option<String>> {
         self.with_runtime_delivery_info(e, None, None, |_, instance, _| {
             Ok(instance.native_observation_base64.clone())
