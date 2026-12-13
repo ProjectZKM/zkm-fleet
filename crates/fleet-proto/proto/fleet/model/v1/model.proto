@@ -174,6 +174,11 @@ message ProofJob {
   optional uint64 finished_ms = 20;
   optional fleet.v1.ProofInputs inputs = 21;
   optional fleet.v1.ProofOutputs outputs = 22;
+  // A proof its app proved itself and reported through its node (`reports` on the app's
+  // entry): the entry that reported it. Fleet never ran or verified it.
+  optional string reported_by = 23;
+  // The Ziren release a reported proof was made with, as its app reported it.
+  optional string zkm_version = 24;
 }
 
 // A registered proof app: a named program (the sha256 of its ELF) in a namespace, and how its
@@ -316,6 +321,27 @@ message NodeReport {
   // (a session's first report, and one in ten after it).
   repeated PodReport pods = 21;
   optional bool pods_full = 22;
+  // Proofs apps proved themselves and reported (`reports` on their entry), oldest first, at
+  // most 64; each until the scheduler acknowledges it.
+  repeated ProofRecord proof_records = 23;
+}
+
+// One proof an app proved itself, as its worker reported it.
+message ProofRecord {
+  // The app's entry on the node.
+  required string entry = 1;
+  // The worker's own id for the proof, unique within the entry.
+  required string id = 2;
+  // succeeded or failed.
+  required string state = 3;
+  // core, compressed, groth16, plonk or compress_to_groth16.
+  required string kind = 4;
+  // The program, by its app's name for it or its ELF SHA-256; the entry's `elf_id` when absent.
+  optional string program = 5;
+  optional string ziren = 6;
+  required uint64 cycles = 7;
+  required uint64 prove_ms = 8;
+  required uint64 finished_ms = 9;
 }
 
 // One pod of an app with pods as its node holds it.

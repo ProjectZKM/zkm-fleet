@@ -119,7 +119,7 @@ Proof jobs, namespaces, tokens and quota reservations are in Postgres. Batch, ap
 deployment and command records are durable files in the control host's `data_dir`;
 back that up with Postgres. The scheduler holds a Postgres advisory lock while it
 runs, so only one process dispatches from a database. A new database is created at
-schema 21, and the scheduler checks the version at startup;
+schema 22, and the scheduler checks the version at startup;
 [maintenance](maintenance.md#database-schema-14-or-15-to-16) covers older ones.
 
 Through a scheduler restart or a lost connection, nodes keep running locally,

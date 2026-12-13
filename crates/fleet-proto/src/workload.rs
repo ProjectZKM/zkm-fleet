@@ -79,7 +79,7 @@ impl<'a> Entry<'a> {
     pub const LIMITS: [&'static str; 2] = ["cpu_limit", "memory_limit_gb"];
     /// The node's own configuration of an entry: the app it runs, its program, its machine
     /// and its storage. No change the scheduler sends replaces them.
-    pub const NODE_OWNED: [&'static str; 4] = ["app", "elf_id", "machine", "proof_storage_root"];
+    pub const NODE_OWNED: [&'static str; 5] = ["app", "elf_id", "machine", "proof_storage_root", "reports"];
     /// What a report says about an entry beside its configuration, and the namespace reference
     /// the scheduler keeps from it.
     pub const REPORTED: [&'static str; 4] = ["ready", "logs", "cleaned", "namespace_ref"];

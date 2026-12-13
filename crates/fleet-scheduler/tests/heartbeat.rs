@@ -46,7 +46,7 @@ fn info(name: &str, namespace: &str, elf_id: &str) -> NodeInfo {
 /// A queued job of the tests' app, its inputs in app storage.
 fn job(id: &str, namespace: &str, elf_id: &str) -> ProofJob {
     let artifact = |path: &str, sha256: String| Some(ArtifactRef { uri: format!("file:///app/{path}"), sha256, size: 3 });
-    ProofJob {
+    ProofJob { reported_by: None, zkm_version: None,
         inputs: Some(ProofInputs { input: artifact("inputs/hash", "a".repeat(64)), elf: artifact("elf/hash", elf_id.into()),
             output_root: "file:///app/outputs".into() }),
         outputs: None, id: id.into(), client_id: id.into(), namespace: namespace.into(), owner: "ab".repeat(20),

@@ -100,7 +100,7 @@ async function jobsPanel(provers, only) {
     el("td", { class: "mono" }, jobLink(j.id, 6)),
     el("td", {}, proverLink(j.prover)),
     el("td", { class: "mono", title: j.program || "" }, proof(j) ? short(j.program, 6) : "—"),
-    el("td", {}, proof(j) ? j.kind : "batch run"),
+    el("td", j.reported ? { title: "Proved and reported by its app" } : {}, proof(j) ? j.kind + (j.reported ? " · reported" : "") : "batch run"),
     el("td", { class: "num" }, proof(j) ? big(j.cycles) : "—"),
     el("td", { class: "num" }, duration(proof(j) ? j.prove_ms : j.run_ms)),
     el("td", { class: "num", title: when(j.created_ms) }, j.created_ms ? ago(j.created_ms) : "—")));
@@ -227,7 +227,10 @@ async function job(id) {
         proof ? field("Program", j.program || "—", true) : null,
         field("Kind", proof ? j.kind : "batch run"),
         proof ? field("Cycles", count(j.cycles), true) : null,
-        proof ? field("Attempts", count(j.attempts), true) : null,
+        proof && !j.reported ? field("Attempts", count(j.attempts), true) : null,
+        j.ziren ? field("Ziren", j.ziren, true) : null,
+        // Fleet never ran or verified a reported proof.
+        j.reported ? field("Source", "Reported by its app") : null,
         j.failure ? field("Failure", j.failure) : null)));
 }
 

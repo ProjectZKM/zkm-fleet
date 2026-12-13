@@ -843,7 +843,7 @@ impl RegisterAppRequest {
         Self::validate_transport(&execution)?;
         let strings = |v: &Value| v.as_array().is_none_or(|a| a.iter().any(|v| !v.is_string()));
         let positive = |v: &Value| v.as_f64().is_none_or(|v| v <= 0.0 || !v.is_finite());
-        let invalid = ["user", "health_path", "workdir", "proof_storage_root", "backend", "rust_log"].into_iter()
+        let invalid = ["user", "health_path", "workdir", "proof_storage_root", "reports", "backend", "rust_log"].into_iter()
                 .find(|k| set(k).is_some_and(|v| !v.is_string()))
             .or_else(|| ["shm_gb", "port_base", "stop_timeout_s"].into_iter().find(|k| set(k).is_some_and(|v| v.as_u64().is_none())))
             .or_else(|| set("cpus").is_some_and(|v| v.as_f64().is_none_or(|v| v < 0.0 || !v.is_finite())).then_some("cpus"))

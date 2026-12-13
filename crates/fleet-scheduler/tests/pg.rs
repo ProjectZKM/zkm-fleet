@@ -114,7 +114,7 @@ async fn schema_17_through_19_router_rows_remain_writable_after_upgrade() {
         assert!(upgraded.save_router_control(Some(&loaded),&next).await.unwrap());
         assert!(!upgraded.save_router_control(Some(&loaded),&state).await.unwrap(), "stale writers still lose");
         assert_eq!(upgraded.get(&original.id).await.unwrap(),Some(original));
-        assert_eq!(sqlx::query_scalar::<_,i32>("SELECT max(version) FROM fleet_schema").fetch_one(&pool).await.unwrap(),21);
+        assert_eq!(sqlx::query_scalar::<_,i32>("SELECT max(version) FROM fleet_schema").fetch_one(&pool).await.unwrap(),22);
         assert_eq!(PgStore::connect(&db).await.unwrap().router_control(&state.router_id).await.unwrap(),Some(next));
         admin.execute(format!("DROP SCHEMA {schema} CASCADE").as_str()).await.unwrap();
     }
@@ -195,7 +195,7 @@ fn app(namespace: &str, name: &str, elf_id: &str, created_ms: u64, priority: i32
 }
 
 fn job(id: &str, state: ProofJobState) -> ProofJob {
-    ProofJob {
+    ProofJob { reported_by: None, zkm_version: None,
                 inputs: None, outputs: None,
         owner: "ab".repeat(20),
         namespace: SYSTEM_NAMESPACE.into(),
@@ -673,7 +673,7 @@ async fn explorer_queries_match() {
     const DAY: u64 = 86_400_000;
     let job = |id: &str, ns: &str, app: &str, state: ProofJobState, created_ms: u64, node: Option<&str>, attempts: u32| {
         let proven = state == ProofJobState::Succeeded;
-        ProofJob {
+        ProofJob { reported_by: None, zkm_version: None,
             id: id.into(), app: app.into(), owner: "ab".repeat(20), namespace: ns.into(), tag: String::new(),
             client_id: id.into(), elf_id: if app == "goat" { "ef".repeat(32) } else { "cd".repeat(32) },
             kind: ProofKind::Compressed as i32, priority: 0, state: state as i32,
