@@ -465,7 +465,8 @@ const REPORTED_COMMENTS: &str = "COMMENT ON COLUMN fleet_jobs.reported_by IS 'Th
 COMMENT ON COLUMN fleet_jobs.zkm_version IS 'The Ziren release a reported proof names.';";
 
 fn migrate_21() -> String {
-    format!("ALTER TABLE fleet_jobs ADD COLUMN {};\n{REPORTED_COMMENTS}", REPORTED_COLUMNS.replace(",\n    zkm_version", ", ADD COLUMN zkm_version"))
+    format!("ALTER TABLE fleet_jobs ADD COLUMN IF NOT EXISTS {};\n{REPORTED_COMMENTS}",
+        REPORTED_COLUMNS.replace(",\n    zkm_version", ", ADD COLUMN IF NOT EXISTS zkm_version"))
 }
 const ROUTERS: &str = "CREATE TABLE fleet_routers (id TEXT PRIMARY KEY, state JSONB NOT NULL);";
 const MIGRATE_18: &str = r#"UPDATE fleet_routers SET state =
