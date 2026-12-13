@@ -316,6 +316,75 @@ pub const POD_DISK_ADOPTION_CAPABILITY: &str = "shim-openshell-disk-adoption-v1"
 
 /// A pod's key, which its client picks: lowercase letters, digits and `-`, at most 63.
 /// It is its execution's allocation id.
+/// Fills `text` as a node fills an unbound launch's command and environment (Python's
+/// `str.format`): `{{` and `}}` are braces and `{NAME}` is `value(NAME)`. Err names the
+/// template it can't fill.
+pub fn fill_template(text: &str, value: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(i) = rest.find(['{', '}']) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        rest = if let Some(after) = tail.strip_prefix("{{") {
+            out.push('{');
+            after
+        } else if let Some(after) = tail.strip_prefix("}}") {
+            out.push('}');
+            after
+        } else if tail.starts_with('}') {
+            return Err("a single } (write }} for a brace)".into());
+        } else {
+            let end = tail.find('}').ok_or("a single { (write {{ for a brace)")?;
+            let name = &tail[1..end];
+            out.push_str(&value(name).ok_or_else(|| format!("{{{name}}}, which a policy-bound launch has no value for"))?);
+            &tail[end + 1..]
+        };
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Fills the command and environment of `spec`, a policy-bound launch of replica `name`
+/// (number `index`), as its node fills an unbound one's. Its templates are the launch's own
+/// settings and `name`, `index`, `port`, `cpu_count`, `gpu_count` and `gpus`; the node's own
+/// (`machine`, `scheduler`, its CA and token files) are none of a policy-bound launch's.
+pub fn fill_bound_launch(spec: &mut Value, name: &str, index: u64) -> Result<(), String> {
+    let gpus = spec["gpus"].as_f64().unwrap_or(0.0) as u64;
+    let own = spec.clone();
+    let value = |key: &str| -> Option<String> {
+        Some(match key {
+            "name" => name.into(),
+            "index" => index.to_string(),
+            "port" => own["container_port"].as_u64()?.to_string(),
+            "cpu_count" => (own["cpus"].as_f64().unwrap_or(1.0) as u64).max(1).to_string(),
+            "gpu_count" => gpus.to_string(),
+            "gpus" => (0..gpus).map(|i| i.to_string()).collect::<Vec<_>>().join(","),
+            "machine" | "scheduler" | "scheduler_ca_file" | "cluster_token_file" => return None,
+            _ => match &own[key] {
+                Value::String(s) => s.clone(),
+                Value::Number(n) => n.to_string(),
+                Value::Bool(b) => if *b { "True" } else { "False" }.into(),
+                _ => return None,
+            },
+        })
+    };
+    // Settings it does not give stay absent.
+    if let Some(command) = spec.get_mut("command").and_then(Value::as_array_mut) {
+        for arg in command.iter_mut() {
+            if let Some(text) = arg.as_str() {
+                *arg = Value::String(fill_template(text, &value).map_err(|e| format!("command: {e}"))?);
+            }
+        }
+    }
+    if let Some(env) = spec.get_mut("env").and_then(Value::as_object_mut) {
+        for (key, v) in env.iter_mut() {
+            if let Some(text) = v.as_str() {
+                *v = Value::String(fill_template(text, &value).map_err(|e| format!("env {key}: {e}"))?);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn valid_pod_key(key: &str) -> bool {
     let b = key.as_bytes();
     !b.is_empty() && b.len() <= 63 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
@@ -1043,6 +1112,21 @@ pub mod command {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fills_templates() {
+        let value = |k: &str| (k == "port").then(|| "8080".to_string());
+        assert_eq!(fill_template("${{HOME}} {port} {{\"a\":1}}", value).unwrap(), "${HOME} 8080 {\"a\":1}");
+        for bad in ["{machine}", "a}b", "a{b", "{}"] {
+            assert!(fill_template(bad, value).is_err(), "{bad}");
+        }
+        let mut spec = json!({"container_port": 8090, "cpus": 2.5, "gpus": 2, "image": "agent:1",
+            "command": ["run", "{name}", "{index}", "{port}", "{cpu_count}", "{gpus}", "{image}"], "env": {"N": "{gpu_count}"}});
+        fill_bound_launch(&mut spec, "app-3", 3).unwrap();
+        assert_eq!(spec["command"], json!(["run", "app-3", "3", "8090", "2", "0,1", "agent:1"]));
+        assert_eq!(spec["env"]["N"], "2");
+        assert!(fill_bound_launch(&mut json!({"env": {"S": "{scheduler}"}}), "a-0", 0).unwrap_err().contains("env S"));
+    }
+
     use super::*;
 
     #[test]

@@ -836,6 +836,12 @@ impl RegisterAppRequest {
         if kind == "app" && !crate::workload::Entry(&self.spec).native_access() {
             anyhow::ensure!(set("port_base").is_some(), "port_base is required: replica i serves on port_base + i");
         }
+        if crate::workload::Entry(&self.spec).native_access() {
+            // A policy-bound launch is filled by the scheduler, which knows every value but
+            // the node's own.
+            crate::workload::fill_bound_launch(&mut self.spec.0.clone(), "app-0", 0)
+                .map_err(|e| anyhow::anyhow!("a policy-bound launch's templates: {e}"))?;
+        }
         let mut execution = Self::defaults(kind);
         execution.extend(spec.clone());
         execution.insert("kind".into(), Value::String(kind.into()));

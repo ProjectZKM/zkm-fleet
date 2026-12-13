@@ -729,7 +729,13 @@ The manifest explicitly supplies environment and bind mounts. Each volume is
 `PATH[:ro|rw|rslave]`, mounted at the same path inside the container. Container templates
 can reference app scalar fields and `{name}`, `{machine}`, `{index}`, `{port}`,
 `{gpus}` (container GPU ordinals), `{gpu_count}`, `{cpu_count}`, `{scheduler}`,
-`{cluster_token_file}` and `{scheduler_ca_file}`. Credential contents are never
+`{cluster_token_file}` and `{scheduler_ca_file}`; `{{` and `}}` are literal braces.
+A policy-bound launch (a native app, or a bound pod) is filled the same way by the
+scheduler, so a pod's command and env mean the same bound or unbound. A pod is replica 0,
+named `APP@KEY`. The node's own values, `{machine}`, `{scheduler}`,
+`{cluster_token_file}` and `{scheduler_ca_file}`, are none of a policy-bound launch's:
+an app or pod whose bound launch names one, or any name it has no value for, is refused
+when it is set. Credential contents are never
 injected by Fleet; an administrator must approve the individual read-only mounts.
 Keep proof storage mounted at the same absolute path so persisted `file://`
 references and completed lease records remain usable. The host storage

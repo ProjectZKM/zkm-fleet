@@ -139,12 +139,18 @@ pub(super) fn native_pod_launch(i: &WorkloadState, worker: &str, entry: &str, na
     Some((spec, m.allocation()))
 }
 
-/// Why a pod of app `app` can't launch as `effective` when that is policy-bound: what
-/// registering it as an app refuses, which the node and shim refuse at its launch too.
-fn bound_launch_refused(app: &str, effective: &Value) -> Option<String> {
+/// Why a pod of app `app` can't launch as `effective` with its own `env` when that is
+/// policy-bound: what registering it as an app refuses, which the node and shim refuse at its
+/// launch too.
+fn bound_launch_refused(app: &str, effective: &Value, env: &BTreeMap<String, String>) -> Option<String> {
     // Its app's entry also holds what the scheduler keeps of the app, such as its name.
     use fleet_proto::model::v1::RegisterAppRequest as App;
     let mut spec = effective.clone();
+    if let Some(all) = spec.get_mut("env").and_then(Value::as_object_mut) {
+        all.extend(env.iter().map(|(k, v)| (k.clone(), json!(v))));
+    } else if !env.is_empty() {
+        spec["env"] = json!(env);
+    }
     spec.as_object_mut()?.retain(|k, _| App::SPEC_SETTINGS.contains(&k.as_str()) || App::CONTAINER_SETTINGS.contains(&k.as_str()));
     Entry(effective).native_access().then(|| App {
         name: app.into(), spec: spec.into(), ..Default::default()
@@ -331,7 +337,7 @@ impl WorkloadController {
             if !crate::openshell::runs_as(&policy.native_policy_base64, user) {
                 problems.push(format!("pod {} runs as {user}, which its policy's run_as_user and run_as_group must be: its disk is theirs", m.key));
             }
-            if let Some(refused) = bound_launch_refused(&app.name, &effective) {
+            if let Some(refused) = bound_launch_refused(&app.name, &effective, &m.env) {
                 problems.push(format!("pod {} can't launch policy-bound: {refused}", m.key));
             }
         }
@@ -499,7 +505,7 @@ impl WorkloadController {
             return Err(fail(400, "a pod runs an image as a numeric user other than root: give image and user, or have the app's template give them; \
                 a policy-bound pod runs its image's own entrypoint and workdir"));
         }
-        if let Some(refused) = bound_launch_refused(&app.name, &effective) {
+        if let Some(refused) = bound_launch_refused(&app.name, &effective, &m.env) {
             return Err(fail(409, format!("the pod can't launch policy-bound: {refused}")));
         }
         // A pod that has started has its disk, made for its user at its home.
@@ -565,7 +571,7 @@ impl WorkloadController {
             return Err(fail(409, "the pod has no image or user, or is policy-bound with an entrypoint or workdir: give it an image and user, \
                 or have the app's template give them"));
         }
-        if let Some(refused) = bound_launch_refused(&app.name, &effective) {
+        if let Some(refused) = bound_launch_refused(&app.name, &effective, &m.env) {
             return Err(fail(409, format!("the pod can't launch policy-bound: {refused}")));
         }
         // Fleet holds a policy-bound pod's launch to what it keeps of it, which a one-off environment is not.

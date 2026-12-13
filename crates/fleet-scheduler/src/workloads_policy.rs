@@ -83,13 +83,20 @@ impl WorkloadController {
 }
 
 /// What a native runtime instance of `entry` on `worker` must launch, and the quota allocation
-/// it runs under: a pod's own (`allocation_id` its key), or its deployment's entry.
-fn admitted(i: &WorkloadState, worker: &str, entry: &str, namespace: &str, allocation_id: &str) -> Result<(Value, String)> {
+/// it runs under: a pod's own (`allocation_id` its key), or its deployment's entry. Its command
+/// and environment are filled as its node fills an unbound launch's.
+pub(super) fn admitted(i: &WorkloadState, worker: &str, entry: &str, namespace: &str, allocation_id: &str) -> Result<(Value, String)> {
     let deployment = i.deployments.get(&format!("{worker}-{entry}")).ok_or(Error::Rejected)?;
-    if deployment.entry().pods().is_some() {
-        return super::pods::native_pod_launch(i, worker, entry, namespace, allocation_id).ok_or(Error::Rejected);
-    }
-    Ok((deployment.spec.0.clone(), format!("deployment:{worker}-{entry}")))
+    let (mut spec, allocation, name, index) = if deployment.entry().pods().is_some() {
+        let (spec, allocation) = super::pods::native_pod_launch(i, worker, entry, namespace, allocation_id).ok_or(Error::Rejected)?;
+        // A pod is replica 0 of its app, named as its node names it.
+        (spec, allocation, format!("{entry}@{allocation_id}"), 0)
+    } else {
+        let index = allocation_id.strip_prefix(&format!("{entry}-")).and_then(|n| n.parse().ok()).unwrap_or(0);
+        (deployment.spec.0.clone(), format!("deployment:{worker}-{entry}"), allocation_id.to_owned(), index)
+    };
+    fleet_proto::workload::fill_bound_launch(&mut spec, &name, index).map_err(|_| Error::Rejected)?;
+    Ok((spec, allocation))
 }
 
 fn owner<'a>(
