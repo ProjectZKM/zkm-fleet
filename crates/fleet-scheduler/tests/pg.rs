@@ -332,7 +332,7 @@ async fn fresh_schema_requires_complete_job_identity() {
     PgStore::connect(&in_schema(&url, "fresh")).await.unwrap();
     assert_eq!(before, ddl(&admin, "fresh").await, "restart preserves the schema");
     let versions: Vec<i32> = sqlx::query_scalar("SELECT version FROM fresh.fleet_schema").fetch_all(&admin).await.unwrap();
-    assert_eq!(versions, vec![21]);
+    assert_eq!(versions, vec![22]);
 
     let bb = "b".repeat(64);
     for store in [&fresh] {
@@ -579,7 +579,7 @@ async fn schema_14_migrates_to_the_current_schema_and_keeps_its_records() {
     PgStore::connect(&in_schema(&url, "current")).await.unwrap();
     assert_eq!(ddl(&admin, "v14").await, ddl(&admin, "current").await, "a migrated database has the schema a new one has");
     let versions: Vec<i32> = sqlx::query_scalar("SELECT version FROM v14.fleet_schema ORDER BY 1").fetch_all(&admin).await.unwrap();
-    assert_eq!(versions, vec![14, 21]);
+    assert_eq!(versions, vec![14, 22]);
 
     let apps = store.apps().await.unwrap();
     let named = |n: &str| apps.iter().find(|a| a.name == n).unwrap_or_else(|| panic!("no app {n}: {apps:?}"));
