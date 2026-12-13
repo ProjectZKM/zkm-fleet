@@ -51,7 +51,7 @@ requires explicit cleanup and transfer of this directory.
 
 ## Build and configuration
 
-Use a guest ELF built from this revision’s locked Ziren 2.0 graph and validated
+Use a guest ELF built from this revision’s locked Ziren release and validated
 with its matching GPU image:
 
 ```bash

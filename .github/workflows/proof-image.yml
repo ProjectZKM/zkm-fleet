@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       gpu_image:
-        description: Validated Ziren 2.0 GPU image, including @sha256 digest
+        description: Validated Ziren GPU image of the revision Cargo.toml pins, including @sha256 digest
         required: true
         type: string
 permissions:

@@ -1,4 +1,5 @@
-# build-proof-image.sh supplies a resolved digest for the validated Ziren 2.0 image.
+# build-proof-image.sh supplies a resolved digest for the validated Ziren GPU image of the
+# revision the workspace pins.
 ARG GPU_IMAGE
 FROM ${GPU_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates \
