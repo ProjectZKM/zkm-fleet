@@ -56,48 +56,16 @@ pub struct ExplorerConfig {
     /// The page's name (default "Prover Explorer").
     #[serde(default)]
     pub title: Option<String>,
-    /// The apps it shows. An app not listed is never shown, nor counted.
+    /// The namespaces (names or ids) it shows: every app and batch in them, but pod apps,
+    /// removed ones and those in `hide`. An app or batch of another namespace is never shown,
+    /// nor counted.
+    pub namespaces: Vec<String>,
+    /// Public names, by "namespace/name" (default: its own name); a namespace never shows.
     #[serde(default)]
-    pub apps: Vec<ExplorerApp>,
-    /// The batches whose runs it shows. A batch not listed is never shown, nor counted.
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// The apps and batches of those namespaces it never shows, by "namespace/name".
     #[serde(default)]
-    pub batches: Vec<ExplorerBatch>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExplorerApp {
-    /// The namespace's name (or id).
-    pub namespace: String,
-    pub app: String,
-    /// The app's public name (default: the app's own name); its namespace never shows.
-    #[serde(default)]
-    pub label: Option<String>,
-}
-
-impl ExplorerApp {
-    /// The name the page shows it by.
-    pub fn shown(&self) -> &str {
-        self.label.as_deref().unwrap_or(&self.app)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExplorerBatch {
-    /// The namespace's name (or id).
-    pub namespace: String,
-    pub batch: String,
-    /// The batch's public name (default: the batch's own name); its namespace never shows.
-    #[serde(default)]
-    pub label: Option<String>,
-}
-
-impl ExplorerBatch {
-    /// The name the page shows it by.
-    pub fn shown(&self) -> &str {
-        self.label.as_deref().unwrap_or(&self.batch)
-    }
+    pub hide: Vec<String>,
 }
 
 impl ExplorerConfig {
@@ -108,17 +76,22 @@ impl ExplorerConfig {
             anyhow::ensure!(other.parse::<std::net::SocketAddr>().ok().is_none_or(|o| o.port() != listen.port()),
                 "explorer.listen must be a port of its own, not {other}'s");
         }
-        anyhow::ensure!(!self.apps.is_empty() || !self.batches.is_empty(), "explorer lists no app and no batch");
+        anyhow::ensure!(!self.namespaces.is_empty(), "explorer lists no namespace");
+        let mut namespaces = std::collections::HashSet::new();
+        for n in &self.namespaces {
+            anyhow::ensure!(namespaces.insert(n.as_str()), "explorer lists namespace {n} twice");
+        }
         let named = |s: &str, most: usize| !s.trim().is_empty() && s.chars().count() <= most && !s.chars().any(char::is_control);
         anyhow::ensure!(self.title.as_deref().is_none_or(|t| named(t, 64)), "explorer.title must be 1-64 printable characters");
-        // Apps and batches alike: each listed once, and each shown by a name no other has.
-        let entries = self.apps.iter().map(|a| ("app", a.namespace.as_str(), a.app.as_str(), a.shown()))
-            .chain(self.batches.iter().map(|b| ("batch", b.namespace.as_str(), b.batch.as_str(), b.shown())));
-        let (mut shown_names, mut listed) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-        for (kind, namespace, name, shown) in entries {
-            anyhow::ensure!(named(shown, 64), "explorer label {shown:?} must be 1-64 printable characters");
-            anyhow::ensure!(shown_names.insert(shown), "explorer label {shown} is given twice");
-            anyhow::ensure!(listed.insert((kind, namespace, name)), "explorer lists {kind} {namespace}/{name} twice");
+        let workload = |k: &str| k.split_once('/').is_some_and(|(n, w)| !n.is_empty() && !w.is_empty() && !w.contains('/'));
+        let mut shown = std::collections::HashSet::new();
+        for (key, label) in &self.labels {
+            anyhow::ensure!(workload(key), "explorer label key {key:?} must be namespace/name");
+            anyhow::ensure!(named(label, 64), "explorer label {label:?} must be 1-64 printable characters");
+            anyhow::ensure!(shown.insert(label.as_str()), "explorer label {label} is given twice");
+        }
+        for key in &self.hide {
+            anyhow::ensure!(workload(key), "explorer hide entry {key:?} must be namespace/name");
         }
         Ok(())
     }
@@ -297,23 +270,21 @@ mod tests {
     #[test]
     fn explorer_config() {
         let with = |explorer: &str| cfg("127.0.0.1:51001", &format!("explorer:\n{explorer}")).validate();
-        let app = "  apps:\n    - {namespace: proving, app: mandate, label: Mandate}\n";
-        assert!(with(&format!("  listen: 0.0.0.0:9300\n{app}")).is_ok());
-        assert!(with(&format!("  listen: 0.0.0.0:9191\n{app}")).unwrap_err().to_string().contains("port of its own"));
-        assert!(with("  listen: 0.0.0.0:9300\n  apps: []\n").is_err());
-        let batch = "  batches:\n    - {namespace: zkm, batch: ziren-gpu-perf, label: Mandate}\n";
-        assert!(with(&format!("  listen: 0.0.0.0:9300\n{batch}")).is_ok(), "batches alone");
-        assert!(with("  listen: 0.0.0.0:9300\n  batches:\n    - {namespace: zkm, batch: ziren-gpu-perf}\n").is_ok(), "a batch by its own name");
-        assert!(with("  listen: 0.0.0.0:9300\n  apps:\n    - {namespace: zkm, app: ethproofs-z4}\n").is_ok(), "an app by its own name");
-        let same = "  apps:\n    - {namespace: zkm, app: perf}\n  batches:\n    - {namespace: zkm, batch: perf}\n";
-        assert!(with(&format!("  listen: 0.0.0.0:9300\n{same}")).unwrap_err().to_string().contains("twice"), "an app and a batch shown alike");
-        assert!(with(&format!("  listen: 0.0.0.0:9300\n{app}{batch}")).unwrap_err().to_string().contains("twice"), "a batch's label is an app's");
-        assert!(with("  listen: nowhere\n  apps: []\n").is_err());
-        let twice = "  apps:\n    - {namespace: a, app: x, label: X}\n    - {namespace: b, app: y, label: X}\n";
-        assert!(with(&format!("  listen: 0.0.0.0:9300\n{twice}")).unwrap_err().to_string().contains("twice"));
+        let ok = "  listen: 0.0.0.0:9300\n  namespaces: [zkm, clawup-mandate]\n";
+        assert!(with(ok).is_ok());
+        assert!(with("  listen: 0.0.0.0:9191\n  namespaces: [zkm]\n").unwrap_err().to_string().contains("port of its own"));
+        assert!(with("  listen: 0.0.0.0:9300\n  namespaces: []\n").is_err());
+        assert!(with("  listen: nowhere\n  namespaces: [zkm]\n").is_err());
+        assert!(with("  listen: 0.0.0.0:9300\n  namespaces: [zkm, zkm]\n").unwrap_err().to_string().contains("twice"));
+        let labels = "  labels: {zkm/goat: GOAT, clawup-mandate/clawup-mandate-prover: Mandate}\n  hide: [zkm/ziren-gpu-build]\n";
+        assert!(with(&format!("{ok}{labels}")).is_ok());
+        assert!(with(&format!("{ok}  labels: {{zkm/a: X, zkm/b: X}}\n")).unwrap_err().to_string().contains("twice"));
+        assert!(with(&format!("{ok}  labels: {{goat: GOAT}}\n")).unwrap_err().to_string().contains("namespace/name"));
+        assert!(with(&format!("{ok}  hide: [zkm/a/b]\n")).unwrap_err().to_string().contains("namespace/name"));
+        // The per-name lists are refused, with the settings there are named.
         let unknown: Result<SchedulerConfig, _> = serde_yaml::from_str(
-            "data_dir: /tmp/fleet\ncluster_token_file: /tmp/cluster\nexplorer:\n  listen: 0.0.0.0:9300\n  apps: []\n  public: true\n");
-        assert!(unknown.is_err(), "an unknown explorer setting is refused");
+            "data_dir: /tmp/fleet\ncluster_token_file: /tmp/cluster\nexplorer:\n  listen: 0.0.0.0:9300\n  namespaces: [zkm]\n  apps: []\n");
+        assert!(unknown.unwrap_err().to_string().contains("namespaces"), "an unknown explorer setting is refused");
     }
 
     #[test]

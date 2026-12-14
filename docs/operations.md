@@ -213,25 +213,29 @@ with a page of its own and its jobs; and a page for each job. It reads the sched
 own records when asked,
 so it adds no database, table or indexer.
 
-List the apps and batches it shows in `fleet.yaml`; one not listed is never shown nor
-counted:
+List the namespaces it shows in `fleet.yaml`. It shows every app and batch in them, one
+added later included, with no change here and no restart; but pod apps, removed ones and
+those in `hide`. An app or batch of another namespace is never shown nor counted:
 
 ```yaml
 explorer:
   listen: 0.0.0.0:9300              # a port of its own; only the explorer answers on it
   title: Prover Explorer            # optional
-  apps:                             # each label is optional: it defaults to the name
-    - {namespace: clawup-mandate, app: clawup-mandate-prover, label: Mandate}
-    - {namespace: NAMESPACE, app: APP, label: GOAT}
-    - {namespace: ethproofs, app: ethproofs-z4, label: EthProofs}
-  batches:                          # optional
-    - {namespace: zkm, batch: ziren-gpu-perf}
+  namespaces: [zkm, clawup-mandate]
+  labels:                           # optional: the name shown, by namespace/name
+    zkm/goat-proof-builder-v7: GOAT BitVM Testnet
+    clawup-mandate/clawup-mandate-prover: Mandate
+  hide:                             # optional: by namespace/name
+    - zkm/ziren-gpu-build
+    - clawup-mandate/clawup-mandate-prover-endpoint
 ```
 
-`namespace` is the namespace's name (or id). The page shows each app and batch by its
-optional `label`, or else by its own name: never a namespace, nor any job's owner,
-client id, inputs, outputs or error text. Labels and names shown must be unique, of 1-64
-printable characters. A request refused before it ran is not shown.
+A namespace is named by its name or id, in `namespaces`, `labels` and `hide` alike. The
+page shows each app and batch by its `label`, or else by its own name: never a namespace,
+nor any job's owner, client id, inputs, outputs or error text. Labels must be unique, of
+1-64 printable characters; one with no label whose own name is another's label is not
+shown. Hide what proves nothing, such as an endpoint app or a build batch. A request
+refused before it ran is not shown.
 
 Each prover shows its status and replicas now, and what it has done in all and in the
 last 24 hours:

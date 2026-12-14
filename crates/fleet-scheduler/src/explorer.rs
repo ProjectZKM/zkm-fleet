@@ -1,10 +1,11 @@
-//! The public explorer: what the provers and batches an operator lists (`explorer.apps`,
-//! `explorer.batches`) have done, on a listener of its own (`explorer.listen`), for anyone and
-//! with no token. A prover is a listed app or batch.
+//! The public explorer: what the provers of the namespaces an operator lists
+//! (`explorer.namespaces`) have done, on a listener of its own (`explorer.listen`), for anyone
+//! and with no token. A prover is an app or batch of a listed namespace, found as it is added:
+//! all of them but pod apps, removed ones and those the operator hides (`explorer.hide`).
 //!
-//! It answers GETs only, and only about what is listed: an app or batch that is not listed is
-//! never shown nor counted. Each listed one shows by its label, or its own name without one;
-//! never by its namespace. Of a proof job it shows the app's label, the program, the proof
+//! It answers GETs only, and only about what is listed: an app or batch of another namespace
+//! is never shown nor counted. Each listed one shows by its label (`explorer.labels`), or its
+//! own name without one; never by its namespace. Of a proof job it shows the app's label, the program, the proof
 //! kind, state, cycles, times and attempts; never its owner, namespace, tag, client id, inputs,
 //! outputs or error text. Of a batch run it shows the batch's label, a pseudonym for the run,
 //! its state and times; never its id, owner, request, logs or error text. Of a prover it shows
@@ -138,22 +139,45 @@ async fn secure(mut r: Response) -> Response {
 }
 
 impl Explorer {
-    /// The listed apps whose namespace exists, in the configured order.
+    /// The listed apps: those of the listed namespaces, in the configured order of namespaces.
     fn listed(&self) -> Vec<Listed> {
-        self.resolve(self.cfg.apps.iter().map(|a| (a.namespace.as_str(), a.app.as_str(), a.shown())))
+        self.detected().0
     }
 
-    /// The listed batches whose namespace exists, in the configured order.
+    /// The listed batches: those of the listed namespaces, in the configured order of namespaces.
     fn listed_batches(&self) -> Vec<Listed> {
-        self.resolve(self.cfg.batches.iter().map(|b| (b.namespace.as_str(), b.batch.as_str(), b.shown())))
+        self.detected().1
     }
 
-    fn resolve<'a>(&self, items: impl Iterator<Item = (&'a str, &'a str, &'a str)>) -> Vec<Listed> {
+    /// The apps and batches of the listed namespaces that exist, but hidden ones: each by its
+    /// label, or else its own name. A name shown already, another's label, is not shown twice.
+    fn detected(&self) -> (Vec<Listed>, Vec<Listed>) {
         let namespaces = self.w.fleet().namespaces();
-        items.filter_map(|(namespace, name, label)| {
-            let ns = namespaces.iter().find(|n| n.name == namespace).or_else(|| namespaces.iter().find(|n| n.id == namespace))?;
-            Some(Listed { key: (ns.id.clone(), name.to_owned()), label: label.to_owned() })
-        }).collect()
+        let (mut apps, mut batches, mut shown) = (Vec::new(), Vec::new(), BTreeSet::new());
+        let labelled: BTreeSet<&str> = self.cfg.labels.values().map(String::as_str).collect();
+        for reference in &self.cfg.namespaces {
+            let Some(ns) = namespaces.iter().find(|n| n.name == *reference).or_else(|| namespaces.iter().find(|n| n.id == *reference)) else {
+                continue;
+            };
+            let keys = |name: &str| [format!("{}/{name}", ns.name), format!("{}/{name}", ns.id)];
+            for (name, batch) in self.w.workloads_of(&ns.id) {
+                let keys = keys(&name);
+                if keys.iter().any(|k| self.cfg.hide.contains(k)) {
+                    continue;
+                }
+                let label = keys.iter().find_map(|k| self.cfg.labels.get(k));
+                // An unlabelled one whose own name is another's label would show as that one.
+                let taken = label.is_none() && labelled.contains(name.as_str());
+                let label = label.cloned().unwrap_or_else(|| name.clone());
+                if taken || !shown.insert(label.clone()) {
+                    tracing::warn!(namespace = %ns.name, name, "explorer: a name shown twice is shown once");
+                    continue;
+                }
+                let listed = Listed { label, key: (ns.id.clone(), name) };
+                if batch { batches.push(listed) } else { apps.push(listed) }
+            }
+        }
+        (apps, batches)
     }
 
     /// The listed batches' runs that are shown, each with its batch's label.
@@ -641,8 +665,10 @@ mod tests {
         (refused.attempts, refused.node, refused.started_ms) = (0, None, None);
         fleet.store.upsert(&refused).await.unwrap();
         let w = Arc::new(WorkloadController::new(fleet.clone(), "cluster".into()).unwrap());
+        w.put_template(&public, "mandate", true, serde_json::json!({}));
+        w.put_template(&private, "secret-app", true, serde_json::json!({}));
         let cfg: ExplorerConfig = serde_yaml::from_str(
-            &format!("listen: 127.0.0.1:0\ntitle: Test Explorer\napps:\n  - {{namespace: zkm-public, app: mandate, label: Mandate}}\n{more}")).unwrap();
+            &format!("listen: 127.0.0.1:0\ntitle: Test Explorer\nnamespaces: [zkm-public]\nlabels: {{zkm-public/mandate: Mandate}}\n{more}")).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(axum::serve(listener, limited(w, cfg, names_key("cluster-token"), limits)).into_future());
@@ -771,7 +797,7 @@ mod tests {
 
     #[tokio::test]
     async fn app_provers() {
-        let (_dir, e) = bare("listen: 127.0.0.1:0\napps:\n  - {namespace: x, app: mandate}\n  - {namespace: x, app: goat}\n");
+        let (_dir, e) = bare("listen: 127.0.0.1:0\nnamespaces: [x]\n");
         let ns = "ab".repeat(16);
         let listed = [
             Listed { key: (ns.clone(), "mandate".into()), label: "Mandate".into() },
@@ -808,6 +834,30 @@ mod tests {
         let body = serde_json::to_string(&shown).unwrap();
         assert!(!body.contains("machine-") && !body.contains("private") && !body.contains("m1-"), "{body}");
         assert!(!body.contains("gpus"), "no GPUs shown: {body}");
+    }
+
+    #[tokio::test]
+    async fn detects_provers() {
+        let (_dir, mut e) = bare("listen: 127.0.0.1:0\nnamespaces: [zkm]\n");
+        let zkm = e.w.fleet().create_namespace("zkm", Quota::default()).await.unwrap().id;
+        let other = e.w.fleet().create_namespace("other", Quota::default()).await.unwrap().id;
+        e.w.put_template(&zkm, "goat", true, serde_json::json!({}));
+        e.w.put_template(&zkm, "endpoint", true, serde_json::json!({}));
+        e.w.put_template(&zkm, "agents", true, serde_json::json!({"pods": {}}));
+        e.w.put_template(&zkm, "perf", false, serde_json::json!({}));
+        e.w.put_template(&zkm, "build", false, serde_json::json!({}));
+        e.w.put_template(&other, "private", true, serde_json::json!({}));
+        e.cfg = serde_yaml::from_str("listen: 127.0.0.1:0\nnamespaces: [zkm]\nlabels: {zkm/goat: GOAT}\nhide: [zkm/endpoint, zkm/build]\n").unwrap();
+        let names = |l: Vec<Listed>| l.into_iter().map(|l| l.label).collect::<Vec<_>>();
+        // A pod app is no prover; another namespace's app is never shown.
+        assert_eq!(names(e.listed()), ["GOAT"]);
+        assert_eq!(names(e.listed_batches()), ["perf"]);
+        // One added later shows with no change to the configuration.
+        e.w.put_template(&zkm, "reth-perf", false, serde_json::json!({}));
+        assert_eq!(names(e.listed_batches()), ["perf", "reth-perf"]);
+        // An unlabelled one named as another's label is not shown as that one.
+        e.w.put_template(&zkm, "GOAT", false, serde_json::json!({}));
+        assert_eq!(names(e.listed_batches()), ["perf", "reth-perf"]);
     }
 
     /// An explorer with no apps' proof jobs, for the provers made of replicas, deployments and runs.
@@ -863,7 +913,7 @@ mod tests {
 
     #[test]
     fn run_shown_public() {
-        let (_dir, e) = bare("listen: 127.0.0.1:0\nbatches:\n  - {namespace: x, batch: perf, label: Perf}\n");
+        let (_dir, e) = bare("listen: 127.0.0.1:0\nnamespaces: [x]\n");
         // A run that ended without running is not shown; one that ran shows no id, owner,
         // request or error of its own.
         assert_eq!(run_state(&run("r-0", "failed", None, None, Some(2.0))), None);

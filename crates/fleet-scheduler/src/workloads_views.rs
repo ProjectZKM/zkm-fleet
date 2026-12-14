@@ -361,6 +361,25 @@ impl WorkloadController {
             .collect()
     }
 
+    /// The apps and batches of namespace `namespace` (its id), in name order, each (name, is it a
+    /// batch): but removed ones, and pod apps, which are no provers.
+    pub(crate) fn workloads_of(&self, namespace: &str) -> Vec<(String, bool)> {
+        self.inner.read().apps.values()
+            .filter(|a| a.namespace == namespace && !a.removed && !(a.persistent && a.entry().pods().is_some()))
+            .map(|a| (a.name.clone(), !a.persistent))
+            .collect()
+    }
+
+    /// Adds an app (`persistent`) or a batch record as it is, for tests that read them.
+    #[cfg(test)]
+    pub(crate) fn put_template(&self, namespace: &str, name: &str, persistent: bool, spec: Value) {
+        let app = WorkloadTemplate {
+            name: name.into(), namespace: namespace.into(), tag: None, spec: spec.into(),
+            persistent, removed: false, workers: Vec::new(),
+        };
+        self.inner.lock().apps.insert(name.into(), app);
+    }
+
     /// The jobs of `batches`, each (namespace id, batch), but purged ones.
     pub(crate) fn batch_jobs(&self, batches: &[(String, String)]) -> Vec<Job> {
         self.inner.read().jobs.values()
