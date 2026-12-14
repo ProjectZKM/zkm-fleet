@@ -127,7 +127,7 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     let explorer_task = match &cfg.explorer {
         Some(e) => {
             let listener = tokio::net::TcpListener::bind(&e.listen).await?;
-            tracing::info!(explorer = %e.listen, apps = e.apps.len(), "public explorer listening");
+            tracing::info!(explorer = %e.listen, namespaces = e.namespaces.len(), "public explorer listening");
             Some(axum::serve(listener, explorer::router(workloads.clone(), e.clone(), explorer_names)).with_graceful_shutdown(stopping()))
         }
         None => None,
