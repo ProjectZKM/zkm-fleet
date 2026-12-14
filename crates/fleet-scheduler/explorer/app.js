@@ -5,6 +5,7 @@
 // zkm.io's amber and white, each a different lightness so neighbouring pie slices stay apart.
 const COLORS = ["#ffa800", "#ffffff", "#8a5b00", "#ffd98a", "#707070", "#c47f00"];
 const REFRESH_MS = 15000;
+const TREND_DAYS = 7;
 let timer = null;
 let view = { state: "", prover: "", program: "", cursors: [], days: 1 };
 
@@ -124,15 +125,18 @@ async function jobsPanel(s, only) {
   return [el("section", { class: "filters-wrap" }, filters), table, pager];
 }
 
-// The home page: totals, proofs by day and the latest jobs.
+// The home page: totals, proofs by prover with their trend, and the latest jobs.
 async function home() {
   nav("jobs");
-  // The last 24 hours come from the summary; longer periods are whole UTC days, today's included.
-  const [s, d] = await Promise.all([titled(), view.days > 1 ? api("daily?days=" + view.days) : null]);
+  const [s, d] = await Promise.all([titled(), api("daily?days=" + TREND_DAYS)]);
   const jobs = await jobsPanel(s);
   const span = n => n === 1 ? "24 hours" : n + " days (UTC)";
-  const counts = d ? d.apps.map(a => [a, d.days.reduce((n, x) => n + x.apps[a].proofs, 0)]) : s.apps.map(a => [a.label, a.proofs_24h]);
-  const chart = pie(counts.map(([name, proofs], i) => ({ name, proofs, color: COLORS[i % COLORS.length] })), "Proofs by prover, last " + span(view.days));
+  const colors = Object.fromEntries(d.apps.map((a, i) => [a, COLORS[i % COLORS.length]]));
+  // The last 24 hours come from the summary; longer periods are whole UTC days, today's included.
+  const period = d.days.slice(-view.days);
+  const counts = view.days > 1 ? d.apps.map(a => [a, period.reduce((n, x) => n + x.apps[a].proofs, 0)])
+    : s.apps.map(a => [a.label, a.proofs_24h]);
+  const chart = pie(counts.map(([name, proofs]) => ({ name, proofs, color: colors[name] })), "Proofs by prover, last " + span(view.days));
   show(
     el("div", { class: "head" }, el("h1", {}, "Jobs"), el("span", { class: "lede" }, "The latest proofs and batch runs of the public provers.")),
     el("div", { class: "cards" },
@@ -145,8 +149,8 @@ async function home() {
       el("div", { class: "filters" }, el("h2", {}, "Proofs by prover"),
         choice("Period", [1, 3, 7].map(n => [String(n), "Last " + span(n)]), String(view.days),
           v => { view.days = Number(v); route(); }),
-        d ? el("span", { class: "legend" }, day(d.days[0].day_ms) + " – " + day(d.days.at(-1).day_ms)) : null),
-      chart),
+        view.days > 1 ? el("span", { class: "legend" }, day(period[0].day_ms) + " – " + day(period.at(-1).day_ms)) : null),
+      el("div", { class: "pie-row" }, chart, trend(d, colors))),
     jobs);
 }
 
@@ -171,18 +175,7 @@ function pie(provers, title) {
     slice.setAttribute("fill", p.color);
     slice.append(svgEl("title", {}));
     slice.firstChild.textContent = label(p);
-    const point = ev => {
-      tip.replaceChildren(el("b", {}, p.name), el("span", {}, count(p.proofs) + " proofs · " + share(p)));
-      const box = svg.parentElement.getBoundingClientRect(), x = ev.clientX - box.left;
-      // Right of the cursor in the pie's left half, left of it in its right half.
-      tip.style.left = (x < box.width / 2 ? x + 14 : x - 14) + "px";
-      tip.style.top = (ev.clientY - box.top + 14) + "px";
-      tip.style.transform = x < box.width / 2 ? "" : "translateX(-100%)";
-      tip.classList.add("on");
-    };
-    slice.addEventListener("pointermove", point);
-    slice.addEventListener("pointerdown", point);
-    slice.addEventListener("pointerleave", () => tip.classList.remove("on"));
+    hover(slice, tip, () => [p.name, count(p.proofs) + " proofs · " + share(p)]);
     svg.append(slice);
   }
   if (!shown.length) svg.append(svgEl("circle", { r: 1, class: "empty" }));
@@ -191,6 +184,55 @@ function pie(provers, title) {
     return el("li", {}, sw, el("span", {}, p.name), el("span", { class: "num" }, count(p.proofs)));
   }));
   return el("div", { class: "pie-wrap" }, el("div", { class: "pie-box" }, svg, tip), legend);
+}
+
+// Shows `tip` beside the cursor while it is on `target` (or after a tap), with the title and
+// line `text()` gives: right of the cursor in the box's left half, left of it in its right half.
+function hover(target, tip, text) {
+  const point = ev => {
+    const [title, line] = text();
+    tip.replaceChildren(el("b", {}, title), el("span", {}, line));
+    const box = tip.parentElement.getBoundingClientRect(), x = ev.clientX - box.left;
+    tip.style.left = (x < box.width / 2 ? x + 14 : x - 14) + "px";
+    tip.style.top = (ev.clientY - box.top + 14) + "px";
+    tip.style.transform = x < box.width / 2 ? "" : "translateX(-100%)";
+    tip.classList.add("on");
+  };
+  target.addEventListener("pointermove", point);
+  target.addEventListener("pointerdown", point);
+  target.addEventListener("pointerleave", () => tip.classList.remove("on"));
+}
+
+// Each UTC day's proofs of `d` (the daily totals) as a column stacked by prover, in the pie's
+// colors; hovering or tapping a segment shows its prover, day and count.
+function trend(d, colors) {
+  const tip = el("div", { class: "tip", role: "status" });
+  const total = x => d.apps.reduce((n, a) => n + x.apps[a].proofs, 0);
+  const most = Math.max(1, ...d.days.map(total));
+  // The tallest column takes 85% of the height, leaving room for its total above it.
+  const cols = el("div", { class: "trend-cols" }, d.days.map(x => {
+    const col = el("div", { class: "trend-col" });
+    const sum = el("span", { class: "trend-total" }, count(total(x)));
+    sum.style.bottom = "calc(" + (85 * total(x) / most) + "% + 4px)";
+    col.append(sum);
+    for (const a of d.apps) {
+      const p = x.apps[a].proofs;
+      if (!p) continue;
+      const seg = el("i");
+      seg.style.height = (85 * p / most) + "%";
+      seg.style.background = colors[a];
+      hover(seg, tip, () => [a, day(x.day_ms) + ": " + count(p) + " proofs of " + count(total(x))]);
+      col.append(seg);
+    }
+    return col;
+  }));
+  const label = "Proofs per day, last " + d.days.length + " days (UTC): "
+    + d.days.map(x => day(x.day_ms) + " " + count(total(x))).join(", ");
+  const dayOf = ms => new Date(ms).getUTCDate();
+  return el("figure", { class: "trend" },
+    el("figcaption", {}, "Per day, " + day(d.days[0].day_ms) + " – " + day(d.days.at(-1).day_ms) + " (UTC)"),
+    el("div", { class: "trend-box", role: "img", "aria-label": label }, cols, tip),
+    el("div", { class: "trend-days" }, d.days.map(x => el("span", {}, dayOf(x.day_ms)))));
 }
 
 // What a prover did: an app proves, a batch runs. `cycles` for an app, GPU hours for a batch.
