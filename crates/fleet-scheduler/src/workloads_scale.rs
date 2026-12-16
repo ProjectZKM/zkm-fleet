@@ -385,6 +385,9 @@ impl WorkloadController {
                 return Err(fail(400, format!("{key}: invalid value")));
             }
         }
+        if let Some(refused) = set.get("extensions").and_then(|e| self.issuer_refused(namespace, app, &json!({"extensions": e}), true)) {
+            return Err(fail(400, refused));
+        }
         // The settings of an app with pods are its template's: its next revision, which its pods
         // run from their next start with the latest revision. Nothing running changes.
         if let Some(template) = self.unplaced(namespace, app).filter(|_| node.is_none()).or_else(|| self.pod_app(namespace, app)) {
@@ -966,6 +969,9 @@ impl WorkloadController {
         for (key, value) in spec.into_iter().filter(|(_, v)| !v.is_null()) {
             entry[key.as_str()] = value;
         }
+        if let Some(refused) = self.issuer_refused(&namespace, &name, &entry, true) {
+            return Err(fail(400, refused));
+        }
         // Checked before the app exists, stored once it does.
         let invalid_policy = |_| fail(400, "invalid policy: it needs a native OpenShell app, a Rail policy bundle with its digest, a context object, native_policy_base64, a principal and a positive cost, on a scheduler with the OpenShell compute extension");
         if let Some(policy) = &request.policy {
@@ -1074,6 +1080,12 @@ impl WorkloadController {
     /// takes its TEE `cpu_limit` (409), or none has the room (503). A node that runs the
     /// runtime but is offline, draining or in `except` counts as room that may come back.
     pub(super) fn place_app(&self, entry: Entry<'_>, except: &[String]) -> anyhow::Result<(String, bool)> {
+        // An app with pods runs no replica of its own: each pod is checked when it starts.
+        if entry.pods().is_none() {
+            if let Some(refused) = self.issuer_refused(entry.namespace(), entry.app(), entry.0, false) {
+                return Err(fail(409, format!("the app can't start: {refused}")));
+            }
+        }
         let need = entry.total(1.0);
         let large: Vec<String> = {
             let i = self.inner.lock();

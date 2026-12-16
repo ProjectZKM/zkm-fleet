@@ -542,6 +542,7 @@ mod tests {
                     .acknowledgement(),
                 gateway: None,
                 extensions: Default::default(),
+                extension_issuers: Default::default(),
             }),
             program_elf: elf.clone(),
             program_sha256: hex::encode(Sha256::digest(std::fs::read(elf).unwrap())),

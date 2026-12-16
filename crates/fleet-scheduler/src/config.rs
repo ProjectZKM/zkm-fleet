@@ -130,6 +130,12 @@ pub struct OpenShellConfig {
     /// middleware every node serves on loopback). The shim reads the payloads.
     #[serde(default)]
     pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Who may give payloads of each of those extensions: by extension, the issuers a payload
+    /// may name, each with the namespaces (`NAMESPACE`) or apps (`NAMESPACE/APP`), by name or
+    /// id, that may name it. A payload of an extension listed above whose `issuer` is not
+    /// bound to its app here is refused, and so is any payload of one not listed here.
+    #[serde(default)]
+    pub extension_issuers: fleet_proto::workload::ExtensionIssuers,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -242,6 +248,15 @@ impl SchedulerConfig {
                 anyhow::ensure!(!o.embedded_args.is_empty() && !o.admission_policy.is_empty(),
                     "OpenShell requires the gateway's arguments and an admission policy");
                 if let Some(g) = &o.gateway { g.validate()?; }
+                for (extension, issuers) in &o.extension_issuers {
+                    anyhow::ensure!(o.extensions.contains_key(extension),
+                        "extension_issuers.{extension}: not an extension the gateway runs (policy_gateway.openshell.extensions)");
+                    for (issuer, who) in issuers {
+                        anyhow::ensure!(!issuer.is_empty() && !who.is_empty()
+                            && who.iter().all(|w| w.split('/').count() <= 2 && w.split('/').all(|p| !p.is_empty())),
+                            "extension_issuers.{extension}.{issuer}: a list of NAMESPACE or NAMESPACE/APP");
+                    }
+                }
             }
         }
         if let Some(e) = &self.explorer {
@@ -265,6 +280,21 @@ mod tests {
         let mut production = cfg("127.0.0.1:51001", "");
         production.database_url = Some("postgres://localhost/fleet".into());
         assert!(production.validate().is_err());
+    }
+
+    #[test]
+    fn extension_issuers_config() {
+        let with = |issuers: &str| {
+            let mut c = cfg("127.0.0.1:51001", "");
+            c.policy_gateway = Some(serde_yaml::from_str(&format!("program_elf: /e\nprogram_sha256: {}\nprogram_vkey: {}\nopenshell:\n  \
+                embedded_args: [--config, /c]\n  admission_policy: a\n  extensions: {{mandate-v2: {{}}}}\n{issuers}", "ab".repeat(32), "01".repeat(32))).unwrap());
+            c.validate()
+        };
+        with("  extension_issuers: {mandate-v2: {clawup: [clawup, clawup/cu-agents]}}\n").unwrap();
+        assert!(with("  extension_issuers: {other-v1: {clawup: [clawup]}}\n").unwrap_err().to_string().contains("not an extension"));
+        assert!(with("  extension_issuers: {mandate-v2: {clawup: []}}\n").is_err());
+        assert!(with("  extension_issuers: {mandate-v2: {clawup: [a/b/c]}}\n").is_err());
+        assert!(with("  extension_issuers: {mandate-v2: {clawup: [/app]}}\n").is_err());
     }
 
     #[test]

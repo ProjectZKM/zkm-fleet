@@ -449,7 +449,11 @@ replicas, with the pod's environment, its shape's limits (`cpu_limit`, or `cpus`
 without one, and `memory_limit_gb`) and its disk, which its node's shim mounts and passes
 as a volume at `disk_target`. A pod may give its own payload for an extension its app names,
 `"extensions": {"NAME": {...}}` in its `PUT`, which replaces the app's for that pod;
-a payload for an extension the app does not name is refused (400). The app's policy must
+a payload for an extension the app does not name is refused (400). A payload of an
+extension the scheduler's gateway runs must also name an `issuer` that
+`extension_issuers` binds to the pod's namespace or app (see the OpenShell configuration
+below), or it is refused (400); a pod not given its payload yet is checked when it starts,
+and refused (409). The app's policy must
 run the pod as its `user`: `process.run_as_user` and `run_as_group` are the pod's numeric
 uid and gid, which own its disk, or the launch is refused. A policy-bound pod runs its
 image's own entrypoint and workdir (400 for `entrypoint` or `workdir`), and takes no
@@ -941,6 +945,23 @@ policy_gateway:
     # Optional: what the gateway needs on this host of a runtime extension the nodes run,
     # keyed like the nodes' shim_openshell.extensions; read by the shim.
     extensions: {}
+    # Who may give payloads of those extensions: by extension, each issuer a payload may
+    # name, with the namespaces (NAMESPACE) or apps (NAMESPACE/APP), by name or id, that
+    # may name it.
+    extension_issuers: {}
+```
+
+Each payload of an extension in `extensions`, an app's or a pod's, must name an `issuer`
+that `extension_issuers` binds to its namespace or app. One that names none, or another
+issuer, is refused when it is set (400) and when its app or pod starts (409); an extension
+with no binding has every payload refused. An app's own empty payload, `{}`, is where each
+of its pods gives one. A binding by app keeps an issuer to the apps it names, such as a
+namespace's production apps beside its test apps:
+
+```yaml
+    extension_issuers:
+      mandate-v2:
+        clawup: [clawup/agents, clawup/agents-staging]
 ```
 
 The gateway is built from the ZactoAI fork of OpenShell pinned in `Cargo.lock`, which adds
@@ -2029,7 +2050,7 @@ meaning belong to the runtime adapter, not Fleet.
   node configuration and launch requests to preserve existing unbound hashes.
 
 Fleet does not know Mandate owners, rules, budgets, certificate fields, or SDK
-versions. The `mandate-v2` adapter is documented in trusted-shim. Legacy top-level
+versions. Of a payload it reads only its `issuer`, to check who may give it. The `mandate-v2` adapter is documented in trusted-shim. Legacy top-level
 `mandates` settings are explicitly refused, including by the otherwise lenient
 Python loader, so an upgrade cannot silently remove enforcement. Before
 upgrading, drain/delete legacy bound apps and complete or cancel their pending

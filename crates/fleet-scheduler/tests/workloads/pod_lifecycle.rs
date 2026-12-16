@@ -506,3 +506,78 @@ async fn a_pods_logs_are_read_on_its_node_by_its_name_there() {
         assert_eq!(body, json!({"data": String::from_utf8_lossy(data), "offset": 3 + data.len(), "done": done}));
     }
 }
+
+/// A scheduler whose gateway runs `mandate-v2`, with its issuer `clawup` bound to `bindings`.
+async fn issuer_setup(bindings: &[&str]) -> (tempfile::TempDir, Arc<WorkloadController>, String) {
+    let bindings: Vec<String> = bindings.iter().map(|b| b.to_string()).collect();
+    setup_with(move |cfg, dir| {
+        let elf = dir.join("guest.elf");
+        std::fs::write(&elf, b"\x7fELF-policy-fixture").unwrap();
+        cfg.policy_gateway = Some(crate::config::PolicyGatewayConfig {
+            openshell: Some(crate::config::OpenShellConfig {
+                embedded_args: vec!["--config".into(), "/c".into()],
+                admission_policy: trusted_shim::openshell_gateway::resource_admission::DriverAdmissionConfig::default().acknowledgement(),
+                gateway: None,
+                extensions: [("mandate-v2".to_string(), json!({}))].into(),
+                extension_issuers: [("mandate-v2".to_string(), [("clawup".to_string(), bindings)].into())].into(),
+            }),
+            program_sha256: hex::encode(sha2::Sha256::digest(std::fs::read(&elf).unwrap())),
+            program_elf: elf,
+            program_vkey: "01".repeat(32),
+            preflight: None,
+        });
+    }).await
+}
+
+fn mandates(issuer: Option<&str>) -> Value {
+    let mut payload = json!({"owner":"u1","agent":"a1","names":["m"]});
+    if let Some(issuer) = issuer {
+        payload["issuer"] = json!(issuer);
+    }
+    json!({"shape":"small","extensions":{"mandate-v2":payload}})
+}
+
+#[tokio::test]
+async fn pod_issuer_bound() {
+    // The test namespace may give clawup's payloads; another namespace may not.
+    let (_dir, c, ns) = issuer_setup(&["test"]).await;
+    let mut node = pods_node(&ns);
+    node.runtime_capabilities.extend(["shim-network-v1", "shim-openshell-services-v1", "shim-openshell-provisioning-v1",
+        "runtime-extension:mandate-v2", fleet_proto::workload::POD_NATIVE_DISKS_CAPABILITY].map(String::from));
+    c.report("agents-node", "session", node).await.unwrap();
+    let mut spec = agents_spec();
+    (spec["extensions"], spec["services"]) = (json!({"mandate-v2":{}}), json!(["app"]));
+    let (status, app) = call(&c, "POST", &format!("/apps?namespace={ns}"), json!({"name":"agents","spec":spec})).await;
+    assert_eq!(status, StatusCode::CREATED, "{app}");
+    let path = |key: &str| format!("/apps/agents/pods/{key}?namespace={ns}");
+    let (status, pod) = call(&c, "PUT", &path("a1"), mandates(Some("clawup"))).await;
+    assert_eq!(status, StatusCode::CREATED, "{pod}");
+    // An issuer not bound here, or none, is refused.
+    let (status, refused) = call(&c, "PUT", &path("a2"), mandates(Some("other"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(refused.as_str().unwrap().contains("issuer other"), "{refused}");
+    assert_eq!(call(&c, "PUT", &path("a3"), mandates(None)).await.0, StatusCode::BAD_REQUEST);
+    // A pod not given its payload yet is created, and checked when it starts.
+    assert_eq!(call(&c, "PUT", &path("a4"), json!({"shape":"small"})).await.0, StatusCode::CREATED);
+    c.inner.lock().apps.get_mut("agents").unwrap().set_disabled(false);
+    let (status, refused) = call(&c, "POST", &format!("/apps/agents/pods/a4/start?namespace={ns}"), json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(refused.as_str().unwrap().contains("names no issuer"), "{refused}");
+    // An app's own payload is checked too, when it is set and when it is created.
+    let set = json!({"extensions":{"mandate-v2":{"issuer":"other"}}});
+    assert_eq!(call(&c, "PUT", &format!("/apps/agents/settings?namespace={ns}"), set).await.0, StatusCode::BAD_REQUEST);
+    let mut own = agents_spec();
+    (own["extensions"], own["services"]) = (json!({"mandate-v2":{"issuer":"other"}}), json!(["app"]));
+    assert_eq!(call(&c, "POST", &format!("/apps?namespace={ns}"), json!({"name":"own","spec":own})).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn pod_issuer_app_bound() {
+    // Bound to another app of the namespace: this app's pods may not use the issuer.
+    let (_dir, c, ns) = issuer_setup(&["test/prod-agents"]).await;
+    let mut spec = agents_spec();
+    (spec["extensions"], spec["services"]) = (json!({"mandate-v2":{}}), json!(["app"]));
+    assert_eq!(call(&c, "POST", &format!("/apps?namespace={ns}"), json!({"name":"agents","spec":spec})).await.0, StatusCode::CREATED);
+    let (status, refused) = call(&c, "PUT", &format!("/apps/agents/pods/a1?namespace={ns}"), mandates(Some("clawup"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+}

@@ -12,8 +12,8 @@ checksums and runs `deploy/install.sh` with the packaged binaries.
 ## Control host
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ProjectZKM/zkm-fleet/v0.2.54/deploy/setup.sh | bash -s -- \
-  --version v0.2.54 control --public-url https://fleet.example:8905 \
+curl -fsSL https://raw.githubusercontent.com/ProjectZKM/zkm-fleet/v0.2.55/deploy/setup.sh | bash -s -- \
+  --version v0.2.55 control --public-url https://fleet.example:8905 \
   --tls-names stage,fleet.example --prefix "$HOME/app/fleet" --etc "$HOME/app/fleet/etc"
 ```
 
@@ -40,8 +40,8 @@ Copy the control host's `etc/cluster.token` to the node (mode 600), and its
 `etc/tls/ca.pem` when using the private CA. Then run on the node:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ProjectZKM/zkm-fleet/v0.2.54/deploy/setup.sh | bash -s -- \
-  --version v0.2.54 node --name gpu-1 --scheduler https://fleet.example:8905 \
+curl -fsSL https://raw.githubusercontent.com/ProjectZKM/zkm-fleet/v0.2.55/deploy/setup.sh | bash -s -- \
+  --version v0.2.55 node --name gpu-1 --scheduler https://fleet.example:8905 \
   --cluster-token "$HOME/cluster.token" --scheduler-ca "$HOME/ca.pem" \
   --prefix "$HOME/app/fleet" --etc "$HOME/app/fleet/etc" --cuda 0,1,2,3 --cpus 32
 ```
@@ -446,6 +446,11 @@ those answers, and the scheduler then keeps starting it again.
            gateway_public_key: <64 hex characters>
            tls_cert_file: /etc/zkm-fleet/openshell/middleware.pem
            tls_key_file: /etc/zkm-fleet/openshell/middleware.key
+       # The apps (or namespaces) whose payloads may name each issuer; without a
+       # binding, every mandate-v2 payload is refused.
+       extension_issuers:
+         mandate-v2:
+           clawup: [clawup/agents]
    ```
 
 4. **Each node.** Add `extensions.mandate-v2` to `shim_openshell` in its `etc/apps.yaml`

@@ -869,6 +869,7 @@ async fn the_gateway_describes_a_node_local_middleware_from_beside_it() {
         admission_policy: admission(),
         gateway: None,
         extensions,
+        extension_issuers: Default::default(),
     };
     let http = reqwest::Client::new();
     let url = format!("http://127.0.0.1:{health}/healthz");

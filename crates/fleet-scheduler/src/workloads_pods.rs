@@ -157,6 +157,20 @@ fn bound_launch_refused(app: &str, effective: &Value, env: &BTreeMap<String, Str
     }.validate().err().map(|e| e.to_string())).flatten()
 }
 
+impl WorkloadController {
+    /// Why app `app` of namespace `namespace` (its id) may not give `spec`'s extension payloads:
+    /// each of an extension the gateway runs must name an issuer bound to it
+    /// (`policy_gateway.openshell.extension_issuers`). On a `template`, an empty payload is
+    /// one each pod gives.
+    pub(super) fn issuer_refused(&self, namespace: &str, app: &str, spec: &Value, template: bool) -> Option<String> {
+        let o = self.fleet.cfg.policy_gateway.as_ref().and_then(|p| p.openshell.as_ref())?;
+        let checked: Vec<&str> = o.extensions.keys().map(String::as_str).collect();
+        let name = self.fleet.namespace(namespace).map(|n| n.name);
+        let known: Vec<&str> = [Some(namespace), name.as_deref()].into_iter().flatten().collect();
+        fleet_proto::workload::extension_issuer_refused(&spec["extensions"], &checked, &o.extension_issuers, &known, app, template)
+    }
+}
+
 /// Whether pod `m` is on a policy-bound revision: its disk may be the native driver's by now.
 fn bound_now(i: &WorkloadState, m: &Pod) -> bool {
     i.revisions.get(&m.revision).is_some_and(|r| Entry(&pod_effective(&r.template, &m.launch)).native_access())
@@ -492,6 +506,10 @@ impl WorkloadController {
             return Err(fail(400, "extensions: a pod gives payloads only for the extensions its app's template names"));
         }
         let effective = pod_effective(&template, &m.launch);
+        // A payload not given yet is checked when the pod starts.
+        if let Some(refused) = self.issuer_refused(&m.namespace, &app.name, &effective, true) {
+            return Err(fail(400, refused));
+        }
         let bound = Entry(&effective).native_access();
         if m.disk_owner.is_some() && was_bound && !bound {
             return Err(fail(409, "the pod's disk is its policy-bound launch's: it can't become unbound; delete it and create it anew"));
@@ -567,6 +585,9 @@ impl WorkloadController {
                 set its extensions anew first"));
         }
         let effective = pod_effective(&template, &m.launch);
+        if let Some(refused) = self.issuer_refused(&m.namespace, &app.name, &effective, false) {
+            return Err(fail(409, format!("the pod can't start: {refused}")));
+        }
         if !pod_launchable(&effective) {
             return Err(fail(409, "the pod has no image or user, or is policy-bound with an entrypoint or workdir: give it an image and user, \
                 or have the app's template give them"));

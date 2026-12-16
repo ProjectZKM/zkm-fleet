@@ -493,6 +493,34 @@ pub fn pod_extensions_allowed(template: &Value, launch: &serde_json::Map<String,
         .all(|(name, _)| template["extensions"].get(name).is_some_and(Value::is_object))
 }
 
+/// By extension, the issuers its payloads may name, each with the namespaces (`NAMESPACE`)
+/// and apps (`NAMESPACE/APP`) that may name it.
+pub type ExtensionIssuers = std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<String>>>;
+
+/// Why app `app` of the namespace known as `namespace` (its id and its name) may not give
+/// `extensions`, or None. Each payload of an extension in `checked` must name an `issuer` that
+/// `issuers` binds to that namespace or to that app; with no binding it is refused. On a
+/// `template`, an empty payload is accepted: it is where each pod gives its own.
+pub fn extension_issuer_refused(extensions: &Value, checked: &[&str], issuers: &ExtensionIssuers,
+    namespace: &[&str], app: &str, template: bool) -> Option<String> {
+    for (name, payload) in extensions.as_object().into_iter().flatten() {
+        if !checked.contains(&name.as_str()) || template && payload.as_object().is_some_and(serde_json::Map::is_empty) {
+            continue;
+        }
+        let Some(issuer) = payload["issuer"].as_str() else {
+            return Some(format!("{name}: its payload names no issuer"));
+        };
+        let bound = issuers.get(name).and_then(|i| i.get(issuer)).is_some_and(|who| who.iter().any(|w| match w.split_once('/') {
+            Some((n, a)) => namespace.contains(&n) && a == app,
+            None => namespace.contains(&w.as_str()),
+        }));
+        if !bound {
+            return Some(format!("{name}: issuer {issuer} is not one this app may use"));
+        }
+    }
+    None
+}
+
 /// Whether `effective` can run: it names an image and a user, and when policy-bound
 /// keeps its image's entrypoint and workdir, which the native driver runs.
 pub fn pod_launchable(effective: &Value) -> bool {
@@ -1128,6 +1156,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn extension_issuers() {
+        let issuers: ExtensionIssuers = serde_json::from_value(json!({"mandate-v2": {"clawup": ["clawup", "staging/agents"]}})).unwrap();
+        let payload = |issuer: &str| json!({"mandate-v2": {"issuer": issuer, "owner": "u"}, "example-v1": {"any": 1}});
+        let check = |e: &Value, ns: &[&str], app: &str, template| extension_issuer_refused(e, &["mandate-v2"], &issuers, ns, app, template);
+        // By namespace, by its id or name, or by app; an extension the gateway doesn't run is not checked.
+        assert_eq!(check(&payload("clawup"), &["id1", "clawup"], "any", false), None);
+        assert_eq!(check(&payload("clawup"), &["staging"], "agents", false), None);
+        assert!(check(&payload("clawup"), &["staging"], "other", false).unwrap().contains("issuer clawup"));
+        assert!(check(&payload("clawup"), &["elsewhere"], "agents", false).is_some());
+        assert!(check(&payload("someone"), &["clawup"], "any", false).is_some());
+        // A payload names its issuer; only a template's empty one is where a pod gives its own.
+        assert!(check(&json!({"mandate-v2": {"owner": "u"}}), &["clawup"], "any", true).unwrap().contains("no issuer"));
+        assert_eq!(check(&json!({"mandate-v2": {}}), &["clawup"], "any", true), None);
+        assert!(check(&json!({"mandate-v2": {}}), &["clawup"], "any", false).is_some());
+        // No binding for a checked extension refuses every payload of it.
+        let none = extension_issuer_refused(&payload("clawup"), &["mandate-v2"], &ExtensionIssuers::new(), &["clawup"], "any", false);
+        assert!(none.is_some());
+    }
 
     #[test]
     fn an_entry_without_resources_counts_one_cpu_and_replica_and_the_gpus_its_reader_assumes() {
