@@ -446,6 +446,11 @@ those answers, and the scheduler then keeps starting it again.
            gateway_public_key: <64 hex characters>
            tls_cert_file: /etc/zkm-fleet/openshell/middleware.pem
            tls_key_file: /etc/zkm-fleet/openshell/middleware.key
+       # The apps (or namespaces) whose payloads may name each issuer; without a
+       # binding, every mandate-v2 payload is refused.
+       extension_issuers:
+         mandate-v2:
+           clawup: [clawup/agents]
    ```
 
 4. **Each node.** Add `extensions.mandate-v2` to `shim_openshell` in its `etc/apps.yaml`

@@ -32,8 +32,14 @@ async fn serve(c: &Arc<WorkloadController>, request: Request) -> Response {
 }
 
 async fn setup() -> (tempfile::TempDir, Arc<WorkloadController>, String) {
+    setup_with(|_, _| {}).await
+}
+
+/// `setup` with its scheduler configuration changed by `edit`, given the data directory.
+async fn setup_with(edit: impl FnOnce(&mut SchedulerConfig, &std::path::Path)) -> (tempfile::TempDir, Arc<WorkloadController>, String) {
     let dir = tempfile::tempdir().unwrap();
-    let cfg: SchedulerConfig = serde_yaml::from_str(&format!("data_dir: {}\ncluster_token_file: cluster\n",dir.path().display())).unwrap();
+    let mut cfg: SchedulerConfig = serde_yaml::from_str(&format!("data_dir: {}\ncluster_token_file: cluster\n",dir.path().display())).unwrap();
+    edit(&mut cfg, dir.path());
     let fleet = Scheduler::new(
         cfg,
         Arc::new(MemoryStore::default()),
