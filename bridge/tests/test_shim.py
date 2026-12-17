@@ -748,7 +748,7 @@ def test_management_ingress_and_automatic_port_require_modern_shim(tmp_path):
     assert 'shim-forward-headers-v1' in shim.required_capabilities(named)
     sent=shim.launch_request(shim.RuntimeBook(tmp_path/'named').bind(named,'launch'))
     assert sent['driver_options']['ingress']['chat']['forward_headers']==['x-hermes-session-id']
-    for bad in (['authorization'],['x-trusted-access'],['X-Hermes-Session-Id'],['x-a','x-a'],'x-a'):
+    for bad in (['authorization'],['x-trusted-access'],['X-Hermes-Session-Id'],['x-a','x-a'],'x-a',[{}]):
         app['ingress']['chat']['forward_headers']=bad
         with pytest.raises(ValueError):reconcile.load_apps(raw)
     del app['ingress']['chat']['forward_headers']
