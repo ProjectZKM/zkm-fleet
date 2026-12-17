@@ -641,9 +641,10 @@ class HttpIngress(Record):
     forward_headers: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        if (len(self.forward_headers) > 8 or len(set(self.forward_headers)) != len(self.forward_headers)
+        if (not isinstance(self.forward_headers, list) or len(self.forward_headers) > 8
                 or any(not isinstance(h, str) or not re.fullmatch(r"x-[a-z0-9-]{1,62}", h)
-                    or h.startswith(("x-trusted-", "x-forwarded-")) or h == "x-real-ip" for h in self.forward_headers)):
+                    or h.startswith(("x-trusted-", "x-forwarded-")) or h == "x-real-ip" for h in self.forward_headers)
+                or len(set(self.forward_headers)) != len(self.forward_headers)):
             raise ModelError("invalid HTTP ingress forward_headers")
         if (not 1 <= len(self.paths) <= 32 or any(not p.startswith("/") or len(p)>256 or not p.isascii()
                 or any(c in p for c in "%?#\\") or any(c in p.split("/") for c in (".",".."))
