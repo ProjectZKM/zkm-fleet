@@ -2756,7 +2756,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-mcp"
-version = "0.2.55"
+version = "0.2.56"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-node"
-version = "0.2.55"
+version = "0.2.56"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3022,7 +3022,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proof-app"
-version = "0.2.55"
+version = "0.2.56"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proto"
-version = "0.2.55"
+version = "0.2.56"
 dependencies = [
  "anyhow",
  "prost 0.13.5",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-scheduler"
-version = "0.2.55"
+version = "0.2.56"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -3099,14 +3099,14 @@ dependencies = [
  "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
- "trusted-router-transport 0.1.0 (git+https://github.com/attestx/trusted-data-router?branch=main)",
+ "trusted-router-transport",
  "trusted-shim",
  "uuid",
 ]
 
 [[package]]
 name = "fleet-stage-client"
-version = "0.2.55"
+version = "0.2.56"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-ziren-node"
-version = "0.2.55"
+version = "0.2.56"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3148,7 +3148,7 @@ dependencies = [
 
 [[package]]
 name = "fleetctl"
-version = "0.2.55"
+version = "0.2.56"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -5338,7 +5338,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6860,7 +6860,7 @@ checksum = "9cd31dcfdbbd7431a807ef4df6edd6473228e94d5c805e8cf671227a21bad068"
 dependencies = [
  "anyhow",
  "clap",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "rand 0.8.8",
@@ -7251,7 +7251,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.10.5",
+ "itertools 0.14.0",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -7298,7 +7298,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -7466,7 +7466,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.3",
  "rustls 0.23.45",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -7504,9 +7504,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7797,7 +7797,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "regorus"
 version = "0.15.0"
-source = "git+https://github.com/attestx/regorus?rev=1bbb3e6798c85e4b30b298fad9b8fc207e8480cc#1bbb3e6798c85e4b30b298fad9b8fc207e8480cc"
+source = "git+https://github.com/ZactoAI/regorus?rev=1bbb3e6798c85e4b30b298fad9b8fc207e8480cc#1bbb3e6798c85e4b30b298fad9b8fc207e8480cc"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -8236,7 +8236,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9740,10 +9740,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9753,7 +9753,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10435,7 +10435,7 @@ dependencies = [
 [[package]]
 name = "trusted-attestation-types"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#2da94d24c8ed793a6eab0ea035114e5c577a50e2"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#8fdf39a39d8f60824a4032a08fd27e8130b3385b"
 dependencies = [
  "anyhow",
  "hex",
@@ -10448,7 +10448,7 @@ dependencies = [
 [[package]]
 name = "trusted-contracts"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7#5aa93d4be778cf84714954c6d9f28631524610f7"
+source = "git+https://github.com/ZactoAI/trusted-data-router?branch=main#3a382d3d4607112a1b4ea94e19fac8d1df0c335f"
 dependencies = [
  "serde",
 ]
@@ -10456,7 +10456,7 @@ dependencies = [
 [[package]]
 name = "trusted-data-router"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7#5aa93d4be778cf84714954c6d9f28631524610f7"
+source = "git+https://github.com/ZactoAI/trusted-data-router?branch=main#3a382d3d4607112a1b4ea94e19fac8d1df0c335f"
 dependencies = [
  "async-trait",
  "serde",
@@ -10467,7 +10467,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#8c0f03e3fe7d091fb2200d235fec6f3f4785b981"
 dependencies = [
  "async-trait",
  "hex",
@@ -10482,7 +10482,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-enforce"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#8c0f03e3fe7d091fb2200d235fec6f3f4785b981"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -10501,7 +10501,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-execution"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#8c0f03e3fe7d091fb2200d235fec6f3f4785b981"
 dependencies = [
  "async-trait",
  "ed25519-dalek 2.2.0",
@@ -10520,38 +10520,7 @@ dependencies = [
 [[package]]
 name = "trusted-router-transport"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-data-router?branch=main#fb35f83c71b7bfba852a9b74e3078c4b23e443cb"
-dependencies = [
- "async-trait",
- "axum 0.8.9",
- "bytes",
- "futures",
- "getrandom 0.2.17",
- "hex",
- "hyper 1.11.1",
- "hyper-util",
- "jsonwebtoken 9.3.1",
- "libc",
- "pem 3.0.6",
- "reqwest 0.12.28",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "tokio-util",
- "tower-http",
- "trusted-contracts",
- "trusted-data-router",
- "yamux",
-]
-
-[[package]]
-name = "trusted-router-transport"
-version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-data-router?rev=9ca1dd7bb2292deb9eedad219c2ea72568b85fbd#9ca1dd7bb2292deb9eedad219c2ea72568b85fbd"
+source = "git+https://github.com/ZactoAI/trusted-data-router?branch=main#3a382d3d4607112a1b4ea94e19fac8d1df0c335f"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -10582,7 +10551,7 @@ dependencies = [
 [[package]]
 name = "trusted-shim"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#2da94d24c8ed793a6eab0ea035114e5c577a50e2"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#8fdf39a39d8f60824a4032a08fd27e8130b3385b"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -10627,7 +10596,7 @@ dependencies = [
  "trusted-rail",
  "trusted-rail-enforce",
  "trusted-rail-execution",
- "trusted-router-transport 0.1.0 (git+https://github.com/attestx/trusted-data-router?rev=9ca1dd7bb2292deb9eedad219c2ea72568b85fbd)",
+ "trusted-router-transport",
  "zkm-verifier",
 ]
 
@@ -11145,7 +11114,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -11812,7 +11781,7 @@ dependencies = [
 [[package]]
 name = "zkm-core-executor"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren?branch=main#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren?branch=main#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "anyhow",
  "bincode",
@@ -11851,7 +11820,7 @@ dependencies = [
 [[package]]
 name = "zkm-core-jit"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren?branch=main#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren?branch=main#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "dynasmrt",
  "serde",
@@ -11861,7 +11830,7 @@ dependencies = [
 [[package]]
 name = "zkm-core-machine"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren?branch=main#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren?branch=main#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "bincode",
  "cfg-if",
@@ -11929,7 +11898,7 @@ dependencies = [
 [[package]]
 name = "zkm-curves"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren?branch=main#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren?branch=main#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "cfg-if",
  "curve25519-dalek 4.1.3",
@@ -11953,7 +11922,7 @@ dependencies = [
 [[package]]
 name = "zkm-derive"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren?branch=main#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren?branch=main#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11963,7 +11932,7 @@ dependencies = [
 [[package]]
 name = "zkm-lib"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren.git#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren.git#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "bincode",
  "cfg-if",
@@ -11976,7 +11945,7 @@ dependencies = [
 [[package]]
 name = "zkm-pcs"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren?branch=main#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren?branch=main#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "arrayref",
  "bincode",
@@ -12018,7 +11987,7 @@ dependencies = [
 [[package]]
 name = "zkm-poly"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren?branch=main#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren?branch=main#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "itertools 0.13.0",
  "p3-field",
@@ -12027,7 +11996,7 @@ dependencies = [
 [[package]]
 name = "zkm-primitives"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren?branch=main#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren?branch=main#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "bincode",
  "blake3",
@@ -12047,7 +12016,7 @@ dependencies = [
 [[package]]
 name = "zkm-primitives"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren.git#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren.git#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "bincode",
  "blake3",
@@ -12157,7 +12126,7 @@ dependencies = [
 [[package]]
 name = "zkm-recursion-core"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren?branch=main#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren?branch=main#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "backtrace",
  "bincode",
@@ -12276,7 +12245,7 @@ dependencies = [
 [[package]]
 name = "zkm-verifier"
 version = "2.2.0"
-source = "git+https://github.com/ProjectZKM/Ziren?branch=main#f3e69bb210ff63ebe9389d2c00e449621341c0f2"
+source = "git+https://github.com/ProjectZKM/Ziren?branch=main#c77410fb707f21feb092e5f32f4cfff6abcdf042"
 dependencies = [
  "anyhow",
  "bincode",

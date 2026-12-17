@@ -682,6 +682,9 @@ impl NodeReport {
         need("shim-openshell-attachments-v1", entry.native_access() && (entry.gpus().is_some_and(|g| g > 0.0) || !entry.durable_mounts().is_empty()));
         need("shim-openshell-ingress-v1", entry.native_access() && (entry.0["ingress"].as_object().is_some_and(|i| !i.is_empty())
             || entry.0["services"].as_array().is_some_and(|s| s.iter().any(|v| v == "control"))));
+        // A native shim that passes the caller's named headers on; an older one refuses the rule.
+        need("shim-openshell-forward-headers-v1", entry.native_access() && entry.0["ingress"].as_object().is_some_and(|i| i.values()
+            .any(|r| r["forward_headers"].as_array().is_some_and(|h| !h.is_empty()))));
         if entry.0["access_policy_sha256"].is_string() {
             let base = match entry.0["runtime"]["driver"].as_str() {
                 Some("docker") => "shim-docker-v1", Some("tee") => "shim-tee-v1",
@@ -702,6 +705,8 @@ impl NodeReport {
             ("shim-runtime-v2", entry.0.get("container_port").is_some_and(|v| !v.is_null()) || entry.0.get("entrypoint").is_some_and(|v| !v.is_null())),
             ("shim-automatic-port-v1", entry.0["port_base"].as_u64() == Some(0)),
             ("shim-private-env-v1", entry.0["ingress"].as_object().is_some_and(|i| i.values().any(|r| r["bearer_env"].is_string()))),
+            // A shim that passes the caller's named headers on; an older one refuses the rule.
+            ("shim-forward-headers-v1", entry.0["ingress"].as_object().is_some_and(|i| i.values().any(|r| r["forward_headers"].as_array().is_some_and(|h| !h.is_empty())))),
             // A bridge that reads them; an older one would launch without the limits.
             (LIMITS_CAPABILITY, Entry::LIMITS.iter().any(|k| entry.0.get(*k).is_some_and(|v| !v.is_null()))),
             // The low CPU weight of a replica that reserves no CPU.

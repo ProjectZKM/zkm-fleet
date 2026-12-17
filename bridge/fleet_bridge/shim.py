@@ -145,6 +145,8 @@ def required_capabilities(spec: AppReplicaSpec) -> set[str]:
         required.add(POD_NATIVE_DISKS_CAPABILITY)
     if app.native_access and (app.ingress or "control" in app.services):
         required.add("shim-openshell-ingress-v1")
+    if app.native_access and any(r.forward_headers for r in app.ingress.values()):
+        required.add("shim-openshell-forward-headers-v1")
     if app.runtime.driver == "docker":
         required.add(CAPABILITY)
     required.update("runtime-extension:" + key for key in app.extensions)
@@ -159,6 +161,7 @@ def required_capabilities(spec: AppReplicaSpec) -> set[str]:
             ("shim-runtime-v2", app.container_port is not None or app.entrypoint is not None),
             ("shim-automatic-port-v1", app.port_base == 0),
             ("shim-private-env-v1", any(r.bearer_env for r in app.ingress.values())),
+            ("shim-forward-headers-v1", any(r.forward_headers for r in app.ingress.values())),
             ("shim-tcp-v1", app.runtime.driver != "docker" and app.service_protocol is ServiceProtocol.TCP),
             ("shim-management-v1", app.runtime.driver != "docker" and (bool(app.ingress) or "control" in app.services)),
             ("shim-single-use-ingress-v1", app.runtime.driver != "docker" and any(r.single_use for r in app.ingress.values())),
@@ -234,6 +237,8 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
                         native.append("shim-openshell-tcp-services-v1")
                     if "openshell-ingress-v1" in features:
                         native.append("shim-openshell-ingress-v1")
+                        if "forward-headers-v1" in features:
+                            native.append("shim-openshell-forward-headers-v1")
         local = "docker" in value.get("drivers", [])
         isolating = config.shim_daemon and "docker" in value.get("drivers", []) and "runtime-isolation-v1" in features
         if config.shim_tee and config.shim_tee.driver in value.get("drivers", []) and "tee-startup-v1" in features:
@@ -252,6 +257,7 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
             ("shim-prover-v1", modern and management and "docker" in value.get("drivers", [])),
             ("shim-tcp-v1", managed_network),
             ("shim-single-use-ingress-v1", managed_network and "single-use-ingress-v1" in features),
+            ("shim-forward-headers-v1", managed_network and "forward-headers-v1" in features),
             (CAPABILITY, "docker" in value.get("drivers", [])),
             ("shim-automatic-port-v1", modern and management),
             ("shim-runtime-v2", modern),
@@ -610,7 +616,7 @@ def launch_request(spec: AppReplicaSpec) -> dict[str, Any]:
         "driver_options": {"port": port,
             **({"network": "host"} if host else {"container_port": app.container_port} if app.container_port is not None else {}),
             **({"entrypoint": app.entrypoint} if app.entrypoint is not None else {}),
-            **({"ingress": {name:{k:v for k,v in to_dict(rule).items() if k!="single_use" or v} for name,rule in app.ingress.items()}} if app.ingress else {}),
+            **({"ingress": {name:{k:v for k,v in to_dict(rule).items() if k not in ("single_use", "forward_headers") or v} for name,rule in app.ingress.items()}} if app.ingress else {}),
             "gpus": gpus, "volumes": volumes,
             "user": app.user, "workdir": app.workdir, "stop_timeout_s": app.stop_timeout_s,
             "shm_bytes": (app.shm_gb if app.shm_gb is not None else 16) * 2**30, **revised}}

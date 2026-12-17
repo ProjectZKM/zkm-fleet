@@ -695,7 +695,9 @@ impl RegisterAppRequest {
             for (name, rule) in rules {
                 anyhow::ensure!(name != "control" && spec.get("services").and_then(Value::as_array).is_some_and(|s| s.iter().any(|v| v == name)), "ingress must reference an application service");
                 let rule = rule.as_object().ok_or_else(|| anyhow::anyhow!("ingress rule must be an object"))?;
-                anyhow::ensure!(rule.keys().all(|k| ["paths", "methods", "bearer_env", "single_use"].contains(&k.as_str())), "unknown ingress field");
+                anyhow::ensure!(rule.keys().all(|k| ["paths", "methods", "bearer_env", "single_use", "forward_headers"].contains(&k.as_str())), "unknown ingress field");
+                // The caller's own x- headers trusted-shim passes on to the application (its Ingress::forward_headers).
+                anyhow::ensure!(rule.get("forward_headers").is_none_or(|h| h.as_array().is_some_and(|h| h.len() <= 8 && h.iter().enumerate().all(|(i, v)| v.as_str().is_some_and(|n| n.len() > 2 && n.len() <= 64 && n.starts_with("x-") && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !n.starts_with("x-trusted-") && !n.starts_with("x-forwarded-") && n != "x-real-ip") && !h[..i].contains(v)))), "invalid ingress forward_headers");
                 anyhow::ensure!(rule.get("single_use").is_none_or(Value::is_boolean), "single_use must be boolean");
                 anyhow::ensure!(rule.get("paths").and_then(Value::as_array).is_some_and(|paths| !paths.is_empty() && paths.len() <= 32 && paths.iter().all(|p| p.as_str().is_some_and(|p| p.starts_with('/') && p.len()<=256 && p.is_ascii() && !p.contains(['%', '?', '#', '\\']) && !p.chars().any(char::is_control) && !p.split('/').any(|p| p == "." || p == "..")))), "invalid ingress paths");
                 anyhow::ensure!(rule.get("methods").and_then(Value::as_array).is_some_and(|methods| !methods.is_empty() && methods.len()<=7 && methods.iter().all(|m| m.as_str().is_some_and(|m| ["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"].contains(&m)))), "invalid ingress methods");
@@ -1023,10 +1025,14 @@ mod tests {
             "services":["chat","control"],"env":{"TOKEN":"private"},
             "ingress":{"chat":{"paths":["/v1/chat/completions"],"methods":["POST"],"bearer_env":"TOKEN"}}});
         RegisterAppRequest::validate_transport(good.as_object().unwrap()).unwrap();
-        for (field, value) in [("paths",json!(["/../exec"])),("methods",json!(["CONNECT"])),("bearer_env",json!("MISSING")),("single_use",json!("true"))] {
+        for (field, value) in [("paths",json!(["/../exec"])),("methods",json!(["CONNECT"])),("bearer_env",json!("MISSING")),("single_use",json!("true")),
+            ("forward_headers",json!("x-a")),("forward_headers",json!(["authorization"])),("forward_headers",json!(["x-trusted-access"])),
+            ("forward_headers",json!(["X-Hermes-Session-Id"])),("forward_headers",json!(["x-a","x-a"]))] {
             let mut bad=good.clone(); bad["ingress"]["chat"][field]=value;
             assert!(RegisterAppRequest::validate_transport(bad.as_object().unwrap()).is_err());
         }
+        let mut named=good.clone(); named["ingress"]["chat"]["forward_headers"]=json!(["x-hermes-session-id"]);
+        RegisterAppRequest::validate_transport(named.as_object().unwrap()).unwrap();
         let mut bad=good.clone(); bad["ingress"]["control"]=bad["ingress"]["chat"].clone();
         assert!(RegisterAppRequest::validate_transport(bad.as_object().unwrap()).is_err());
         let mut bad=good; bad.as_object_mut().unwrap().remove("container_port");
@@ -1189,6 +1195,12 @@ mod tests {
             request(entry).validate().unwrap();
             assert!(node.supports_runtime(crate::workload::Entry(entry)));
         }
+        // Named headers need a native shim that passes them on.
+        let mut named = spec.clone(); named["ingress"]["chat"]["forward_headers"] = json!(["x-hermes-session-id"]);
+        request(&named).validate().unwrap();
+        assert_eq!(node.missing_runtime(crate::workload::Entry(&named)), vec!["shim-openshell-forward-headers-v1".to_owned()]);
+        node.runtime_capabilities.push("shim-openshell-forward-headers-v1".into());
+        assert!(node.supports_runtime(crate::workload::Entry(&named)));
         // A native node holds no application credential; control needs an application.
         let mut bad = Vec::new();
         let mut v = spec.clone(); v["ingress"]["chat"]["bearer_env"] = json!("TOKEN"); v["env"] = json!({"TOKEN":"x"}); bad.push(v);

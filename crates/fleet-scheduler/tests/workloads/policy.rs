@@ -996,6 +996,38 @@ async fn native_ingress_and_control_admission_binds_rules_and_endpoints_to_manif
 }
 
 #[tokio::test]
+async fn native_ingress_forward_headers_are_bound_to_the_manifest() {
+    let rule = json!({"paths":["/v1/chat/completions"],"methods":["POST"],"forward_headers":["x-hermes-session-id"]});
+    let launch_for = |r: &EvaluationRequest| {
+        let mut launch = provisioning(r).request;
+        let id = json!({"namespace":r.execution.namespace,"workload":r.execution.workload,"service":"chat"});
+        launch.services = serde_json::from_value(json!([{"id":id,"protocol":"http1","endpoint_ref":"ingress:chat"}])).unwrap();
+        launch.driver_options = json!({"container_port":18789,"health_path":"/health","ingress":{"chat":rule}});
+        launch
+    };
+    let manifest = rule.clone();
+    let (_dir, c, _, _, r) = policy_setup_with_inventory("openshell", move |report| {
+        report.apps[0]["services"] = json!(["chat"]);
+        report.apps[0]["container_port"] = json!(18789);
+        report.apps[0]["health_path"] = json!("/health");
+        report.apps[0]["ingress"] = json!({"chat": manifest});
+        report.runtime_capabilities.push("shim-openshell-ingress-v1".into());
+        report.runtime_capabilities.push("shim-openshell-forward-headers-v1".into());
+    }).await;
+    let launch = launch_for(&r);
+    c.with_runtime_delivery(&r.execution, None, Some(&launch), |_| Ok(())).unwrap();
+    for field in 0..3 {
+        let mut changed = launch.clone();
+        match field {
+            0 => { changed.driver_options["ingress"]["chat"].as_object_mut().unwrap().remove("forward_headers"); }
+            1 => changed.driver_options["ingress"]["chat"]["forward_headers"] = json!(["x-hermes-session-id", "x-other"]),
+            _ => changed.driver_options["ingress"]["chat"]["forward_headers"] = json!(["x-other"]),
+        }
+        assert!(c.with_runtime_delivery(&r.execution, None, Some(&changed), |_| Ok(())).is_err(), "{field}");
+    }
+}
+
+#[tokio::test]
 async fn runtime_extensions_are_bound_to_admission_without_interpreting_payloads() {
     let extensions = json!({"example-v2":{"scope":{"values":[true,42,"{port}"]}}});
     let (_dir, c, _, _, r) = policy_setup_with_inventory("openshell", |report| {
