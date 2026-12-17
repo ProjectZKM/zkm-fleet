@@ -740,6 +740,18 @@ def test_management_ingress_and_automatic_port_require_modern_shim(tmp_path):
     app['ingress']['chat']['single_use']='true'
     with pytest.raises(ValueError):reconcile.load_apps(raw)
     del app['ingress']['chat']['single_use']
+    # Named headers are passed on only by a shim that advertises it; none are sent otherwise.
+    assert 'forward_headers' not in request['driver_options']['ingress']['chat']
+    assert 'shim-forward-headers-v1' not in shim.required_capabilities(replica)
+    app['ingress']['chat']['forward_headers']=['x-hermes-session-id']
+    named=reconcile.replica_specs(reconcile.load_apps(raw))['web-0']
+    assert 'shim-forward-headers-v1' in shim.required_capabilities(named)
+    sent=shim.launch_request(shim.RuntimeBook(tmp_path/'named').bind(named,'launch'))
+    assert sent['driver_options']['ingress']['chat']['forward_headers']==['x-hermes-session-id']
+    for bad in (['authorization'],['x-trusted-access'],['X-Hermes-Session-Id'],['x-a','x-a'],'x-a'):
+        app['ingress']['chat']['forward_headers']=bad
+        with pytest.raises(ValueError):reconcile.load_apps(raw)
+    del app['ingress']['chat']['forward_headers']
 
     app['ingress']['chat']['paths']=['/../exec']
     with pytest.raises(ValueError):reconcile.load_apps(raw)
@@ -2124,3 +2136,17 @@ def test_a_health_answer_with_fleet_idle_true_marks_a_ready_replica_idle(tmp_pat
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_forward_headers_is_advertised_only_by_a_networked_shim_that_supports_it(tmp_path, monkeypatch):
+    raw = config(tmp_path)
+    raw["shim_daemon"] = True
+    raw["shim_network"] = {"gateway_url": "https://control.example", "relay_url": "wss://relay.example",
+        "token_file": "/private/node.jwt", "public_key_file": "/private/public.pem", "issuer": "test"}
+    cluster = reconcile.load_apps(raw).cluster
+    value = {"protocol": 1, "drivers": ["docker"], "features": ["data-plane-v1", "runtime-management-v1", "chisel-network-v1"]}
+    monkeypatch.setattr(shim, "daemon_call", lambda *a, **k: value)
+    monkeypatch.setattr(shim, "check_machine", lambda *a: None)
+    assert "shim-forward-headers-v1" not in shim.capabilities(cluster)
+    value["features"].append("forward-headers-v1")
+    assert "shim-forward-headers-v1" in shim.capabilities(cluster)

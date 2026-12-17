@@ -702,6 +702,8 @@ impl NodeReport {
             ("shim-runtime-v2", entry.0.get("container_port").is_some_and(|v| !v.is_null()) || entry.0.get("entrypoint").is_some_and(|v| !v.is_null())),
             ("shim-automatic-port-v1", entry.0["port_base"].as_u64() == Some(0)),
             ("shim-private-env-v1", entry.0["ingress"].as_object().is_some_and(|i| i.values().any(|r| r["bearer_env"].is_string()))),
+            // A shim that passes the caller's named headers on; an older one refuses the rule.
+            ("shim-forward-headers-v1", entry.0["ingress"].as_object().is_some_and(|i| i.values().any(|r| r["forward_headers"].as_array().is_some_and(|h| !h.is_empty())))),
             // A bridge that reads them; an older one would launch without the limits.
             (LIMITS_CAPABILITY, Entry::LIMITS.iter().any(|k| entry.0.get(*k).is_some_and(|v| !v.is_null()))),
             // The low CPU weight of a replica that reserves no CPU.

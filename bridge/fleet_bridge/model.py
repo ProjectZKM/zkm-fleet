@@ -637,8 +637,14 @@ class HttpIngress(Record):
     methods: list[str]
     bearer_env: str | None = None
     single_use: bool = False
+    # The caller's own x- headers the node's shim passes on to the application.
+    forward_headers: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if (len(self.forward_headers) > 8 or len(set(self.forward_headers)) != len(self.forward_headers)
+                or any(not isinstance(h, str) or not re.fullmatch(r"x-[a-z0-9-]{1,62}", h)
+                    or h.startswith(("x-trusted-", "x-forwarded-")) or h == "x-real-ip" for h in self.forward_headers)):
+            raise ModelError("invalid HTTP ingress forward_headers")
         if (not 1 <= len(self.paths) <= 32 or any(not p.startswith("/") or len(p)>256 or not p.isascii()
                 or any(c in p for c in "%?#\\") or any(c in p.split("/") for c in (".",".."))
                 or any(ord(c)<32 or ord(c)==127 for c in p) for p in self.paths)
