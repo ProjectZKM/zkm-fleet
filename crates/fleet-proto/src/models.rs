@@ -1195,6 +1195,12 @@ mod tests {
             request(entry).validate().unwrap();
             assert!(node.supports_runtime(crate::workload::Entry(entry)));
         }
+        // Named headers need a native shim that passes them on.
+        let mut named = spec.clone(); named["ingress"]["chat"]["forward_headers"] = json!(["x-hermes-session-id"]);
+        request(&named).validate().unwrap();
+        assert_eq!(node.missing_runtime(crate::workload::Entry(&named)), vec!["shim-openshell-forward-headers-v1".to_owned()]);
+        node.runtime_capabilities.push("shim-openshell-forward-headers-v1".into());
+        assert!(node.supports_runtime(crate::workload::Entry(&named)));
         // A native node holds no application credential; control needs an application.
         let mut bad = Vec::new();
         let mut v = spec.clone(); v["ingress"]["chat"]["bearer_env"] = json!("TOKEN"); v["env"] = json!({"TOKEN":"x"}); bad.push(v);

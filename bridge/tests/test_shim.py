@@ -1094,6 +1094,16 @@ def test_native_ingress_and_control_forward_caller_credentials_and_need_node_cap
     value["features"].append("openshell-ingress-v1")
     assert "shim-openshell-ingress-v1" in shim.capabilities(cfg.cluster)
     assert "shim-openshell-ingress-v1" not in shim.capabilities(replace(cfg.cluster,shim_network=None))
+    # Named headers need a native shim that has both features.
+    assert "shim-openshell-forward-headers-v1" not in shim.capabilities(cfg.cluster)
+    assert "shim-openshell-forward-headers-v1" not in shim.required_capabilities(spec)
+    value["features"].append("forward-headers-v1")
+    assert "shim-openshell-forward-headers-v1" in shim.capabilities(cfg.cluster)
+    value["features"].remove("openshell-ingress-v1")
+    assert "shim-openshell-forward-headers-v1" not in shim.capabilities(cfg.cluster)
+    named = copy.deepcopy(raw); named["apps"][0]["ingress"]["http"]["forward_headers"] = ["x-hermes-session-id"]
+    named_spec = reconcile.replica_specs(reconcile.load_apps(named))["web-0"]
+    assert "shim-openshell-forward-headers-v1" in shim.required_capabilities(named_spec)
 
 
 def test_native_tcp_requires_banner_health_and_distinct_node_capability(tmp_path):

@@ -145,6 +145,8 @@ def required_capabilities(spec: AppReplicaSpec) -> set[str]:
         required.add(POD_NATIVE_DISKS_CAPABILITY)
     if app.native_access and (app.ingress or "control" in app.services):
         required.add("shim-openshell-ingress-v1")
+    if app.native_access and any(r.forward_headers for r in app.ingress.values()):
+        required.add("shim-openshell-forward-headers-v1")
     if app.runtime.driver == "docker":
         required.add(CAPABILITY)
     required.update("runtime-extension:" + key for key in app.extensions)
@@ -235,6 +237,8 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
                         native.append("shim-openshell-tcp-services-v1")
                     if "openshell-ingress-v1" in features:
                         native.append("shim-openshell-ingress-v1")
+                        if "forward-headers-v1" in features:
+                            native.append("shim-openshell-forward-headers-v1")
         local = "docker" in value.get("drivers", [])
         isolating = config.shim_daemon and "docker" in value.get("drivers", []) and "runtime-isolation-v1" in features
         if config.shim_tee and config.shim_tee.driver in value.get("drivers", []) and "tee-startup-v1" in features:
