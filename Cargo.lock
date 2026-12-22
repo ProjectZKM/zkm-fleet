@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-mcp"
-version = "0.2.56"
+version = "0.2.57"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-node"
-version = "0.2.56"
+version = "0.2.57"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3022,7 +3022,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proof-app"
-version = "0.2.56"
+version = "0.2.57"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proto"
-version = "0.2.56"
+version = "0.2.57"
 dependencies = [
  "anyhow",
  "prost 0.13.5",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-scheduler"
-version = "0.2.56"
+version = "0.2.57"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-stage-client"
-version = "0.2.56"
+version = "0.2.57"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-ziren-node"
-version = "0.2.56"
+version = "0.2.57"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3148,7 +3148,7 @@ dependencies = [
 
 [[package]]
 name = "fleetctl"
-version = "0.2.56"
+version = "0.2.57"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -10435,7 +10435,7 @@ dependencies = [
 [[package]]
 name = "trusted-attestation-types"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#8fdf39a39d8f60824a4032a08fd27e8130b3385b"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#445b19998495e383316a2bac6067f1a1dc87e38e"
 dependencies = [
  "anyhow",
  "hex",
@@ -10551,7 +10551,7 @@ dependencies = [
 [[package]]
 name = "trusted-shim"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#8fdf39a39d8f60824a4032a08fd27e8130b3385b"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#445b19998495e383316a2bac6067f1a1dc87e38e"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",

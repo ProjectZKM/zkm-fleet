@@ -69,6 +69,10 @@ existing Postgres volume, in
 `deploy/docker-compose.override.yml`: an upgrade replaces only `docker-compose.yml`,
 and every Compose call, the installer's included, applies the override after it.
 
+The scheduler's memory limit is `FLEET_SCHEDULER_MEMORY` in `compose.env` (`4g` by
+default), and it uses no swap. It keeps its job and command records in memory: raise the
+limit before they outgrow it, since a scheduler over its limit is killed and restarted.
+
 Then check the gateway's `/healthz`, `fleetctl node` and `fleetctl app`, and with MCP
 enabled, its initialization and one authenticated tool call. After a permissions
 change, try the changed grant with a temporary workload and a token without the
