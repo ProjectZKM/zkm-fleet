@@ -19,6 +19,12 @@ static_resources:
             - name: fleet
               domains:
               - '*'
+              # Holds calls while the scheduler restarts. Only a call that never reached it is
+              # tried again, so nothing runs twice; a GET (below) is even if it did.
+              retry_policy:
+                retry_on: connect-failure,reset-before-request,refused-stream
+                num_retries: 40
+                retry_back_off: { base_interval: 0.1s, max_interval: 1s }
               routes:
               # Only node appraisal is public. Policy administration never leaves
               # the private AS listener, including unknown/future RPC methods.
@@ -76,6 +82,16 @@ static_resources:
                   timeout: 0s
               - match:
                   prefix: /
+                  headers: [{ name: ':method', string_match: { exact: GET } }]
+                route:
+                  cluster: http
+                  timeout: 0s
+                  retry_policy:
+                    retry_on: connect-failure,reset-before-request,refused-stream,reset
+                    num_retries: 40
+                    retry_back_off: { base_interval: 0.1s, max_interval: 1s }
+              - match:
+                  prefix: /
                 route:
                   cluster: http
                   timeout: 0s
@@ -125,6 +141,7 @@ static_resources:
   - name: control
     type: STATIC
     connect_timeout: 2s
+    circuit_breakers: { thresholds: [{ max_retries: 1024 }] }   # every held call is retrying
     load_assignment:
       cluster_name: control
       endpoints:
@@ -158,6 +175,7 @@ static_resources:
   - name: openshell
     type: STATIC
     connect_timeout: 2s
+    circuit_breakers: { thresholds: [{ max_retries: 1024 }] }   # every held call is retrying
     load_assignment:
       cluster_name: openshell
       endpoints:
@@ -190,6 +208,14 @@ static_resources:
   - name: http
     type: STATIC
     connect_timeout: 2s
+    circuit_breakers: { thresholds: [{ max_retries: 1024 }] }   # every held call is retrying
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        '@type': type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        # A connection of its own per call: none is lost on one a stopping scheduler closes.
+        common_http_protocol_options: { max_requests_per_connection: 1 }
+        explicit_http_config:
+          http_protocol_options: {}
     load_assignment:
       cluster_name: http
       endpoints:
@@ -200,10 +226,11 @@ static_resources:
                 address: '@SCHEDULER_IP@'
                 port_value: 9191
   # The ledger shares the scheduler HTTP listener, but gRPC needs an HTTP/2
-  # upstream. Do not retry single-use grant consumption after an ambiguous RPC.
+  # upstream. A grant's consumption is single-use: only a call it never received is retried.
   - name: policy
     type: STATIC
     connect_timeout: 2s
+    circuit_breakers: { thresholds: [{ max_retries: 1024 }] }   # every held call is retrying
     load_assignment:
       cluster_name: policy
       endpoints:

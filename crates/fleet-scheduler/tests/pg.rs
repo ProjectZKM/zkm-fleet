@@ -487,13 +487,15 @@ async fn postgres_allows_only_one_scheduler_leader_per_database() {
     fresh_schema(&admin, "leader").await;
     let scoped = in_schema(&url, "leader");
     let first = PgStore::connect(&scoped).await.unwrap();
-    let _lock = first.acquire_leader_lock().await.unwrap();
+    let lock = first.acquire_leader_lock().await.unwrap();
     let second = PgStore::connect(&scoped).await.unwrap();
-    let error = match second.acquire_leader_lock().await {
-        Ok(_) => panic!("a second scheduler acquired the same database lock"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("another fleet-scheduler"), "{error:#}");
+    let mut waiting = Box::pin(second.acquire_leader_lock());
+    let wait = std::time::Duration::from_secs(1);
+    assert!(tokio::time::timeout(wait, &mut waiting).await.is_err(), "two schedulers hold one lock");
+    // The next scheduler goes on once the one it replaces is gone.
+    drop(lock);
+    drop(first);
+    tokio::time::timeout(wait * 10, waiting).await.unwrap().unwrap();
 }
 
 #[tokio::test]

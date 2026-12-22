@@ -455,3 +455,40 @@ fn plain_batch_lists_every_batch_like_app() {
     let row = table.lines().find(|l| l.starts_with("idle")).unwrap();
     assert!(row.contains("disabled") && row.ends_with("python:3"), "{row}");
 }
+
+/// Answers each connection with the next of `replies`; returns the request lines.
+fn replies(listener: TcpListener, replies: &'static [&'static str]) -> std::thread::JoinHandle<Vec<String>> {
+    std::thread::spawn(move || replies.iter().map(|reply| {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        let n = stream.read(&mut request).unwrap();
+        stream.write_all(reply.as_bytes()).unwrap();
+        String::from_utf8_lossy(&request[..n]).lines().next().unwrap().to_owned()
+    }).collect())
+}
+
+#[test]
+fn restart_wait() {
+    const AGAIN: &str = "HTTP/1.1 503 X\r\nRetry-After: 1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nstop";
+    const DONE: &str = "HTTP/1.1 200 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let token = token_file("restart-wait");
+    // Nothing listens when the command starts; the stopping scheduler then says to repeat it.
+    let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let url = format!("http://{address}");
+    let command = cli().args(["app","priority","policy","3","--url",&url,"--token-file"]).arg(&token)
+        .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let seen = replies(TcpListener::bind(address).unwrap(), &[AGAIN, DONE]);
+    let output = command.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let seen = seen.join().unwrap();
+    assert!(seen.len() == 2 && seen[0] == seen[1] && seen[0].starts_with("PUT "), "{seen:?}");
+    // A POST that reached it is not sent again.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = replies(listener, &[AGAIN]);
+    let output = cli().args(["app","restart","policy","--url",&url,"--token-file"]).arg(&token).output().unwrap();
+    assert!(!output.status.success() && String::from_utf8_lossy(&output.stderr).contains("503"));
+    assert!(seen.join().unwrap()[0].starts_with("POST "));
+    std::fs::remove_file(token).unwrap();
+}

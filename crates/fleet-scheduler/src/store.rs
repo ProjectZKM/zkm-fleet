@@ -708,9 +708,14 @@ impl PgStore {
     pub async fn acquire_leader_lock(&self) -> anyhow::Result<PgLeaderLock> {
         const LOCK_KEY: i64 = 0x5a4b_4d46_4c45_4554;
         let mut connection = self.pool.acquire().await?;
-        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(LOCK_KEY).fetch_one(&mut *connection).await?;
-        anyhow::ensure!(acquired, "another fleet-scheduler already holds the database leader lock");
+        // The scheduler this one replaces may still be exiting.
+        let started = std::time::Instant::now();
+        while !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+            .bind(LOCK_KEY).fetch_one(&mut *connection).await? {
+            anyhow::ensure!(started.elapsed() < std::time::Duration::from_secs(30),
+                "another fleet-scheduler holds the database leader lock");
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
         Ok(PgLeaderLock { _connection: connection,
         })
     }

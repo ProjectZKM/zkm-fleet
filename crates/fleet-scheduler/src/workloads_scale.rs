@@ -186,7 +186,10 @@ impl WorkloadController {
         let number = |key: &str| q.get(key).map(|v| v.parse::<u64>().map_err(|_| fail(400, format!("{key} must be a number")))).transpose();
         let lines = u32::try_from(number("lines")?.unwrap_or(100)).unwrap_or(u32::MAX);
         let offset = number("offset")?;
-        self.fleet.log_relay.request(worker, target, lines, offset).await
+        tokio::select! {
+            r = self.fleet.log_relay.request(worker, target, lines, offset) => r,
+            _ = self.fleet.stopped() => Err(tonic::Status::unavailable("the scheduler is restarting")),
+        }
             .map_err(|e| fail(fleet_proto::sdk::http_status_code(e.code()), e.message().to_owned()))
     }
 
@@ -339,7 +342,10 @@ impl WorkloadController {
                 if !scales.iter().flatten().any(ScaleStatus::pending) {
                     return Ok(());
                 }
-                notified.await;
+                tokio::select! {
+                    _ = notified => {}
+                    _ = self.fleet.stopped() => return Err(fail(503, "the scheduler is restarting; it goes on with the operation")),
+                }
             }
         })
         .await
@@ -1063,7 +1069,10 @@ impl WorkloadController {
                     }
                     return Err(fail(503, format!("{node} could not create the app: {error}")));
                 }
-                notified.await;
+                tokio::select! {
+                    _ = notified => {}
+                    _ = self.fleet.stopped() => return Err(fail(503, "the scheduler is restarting; it goes on with the operation")),
+                }
             }
         })
         .await

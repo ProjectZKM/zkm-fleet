@@ -188,7 +188,8 @@ def test_upgrade_rerenders_the_live_gateway_config_and_rollback_restores_it(cont
     assert (backup / "gateway.yaml").read_text() == "old template 172.28.250.10\n"
     assert (backup / "schema_version").read_text() == "20\n"
     ups = [c for c in control.calls() if " up " in c]
-    assert ups == [compose(control, "up -d --no-deps --force-recreate scheduler mcp"),
+    assert ups == [compose(control, "up -d --no-deps --force-recreate scheduler"),
+                   compose(control, "up -d --no-deps --force-recreate mcp"),
                    compose(control, "up -d --no-deps --force-recreate gateway")]
 
     # Site settings added after the upgrade survive the rollback; only the image goes back.

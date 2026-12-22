@@ -37,5 +37,8 @@ SH
     else
         docker run --rm "$image" --help >/dev/null
     fi
-    if [[ ${PUBLISH:-false} == true ]]; then docker push "$image"; fi
+    if [[ ${PUBLISH:-false} == true ]]; then
+        # The registry sometimes ends a push with "unknown blob"; the next one completes it.
+        docker push "$image" || { sleep 15; docker push "$image"; } || { sleep 60; docker push "$image"; }
+    fi
 done
