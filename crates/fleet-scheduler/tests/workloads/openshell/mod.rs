@@ -839,12 +839,15 @@ async fn the_gateway_describes_a_node_local_middleware_from_beside_it() {
     let root = dir.path().join("embedded");
     std::fs::create_dir_all(&root).unwrap();
     let middleware = gateway::port();
-    gateway::credentials(&root, false, &format!(
-        "[openshell.gateway.mtls_auth]\nenabled = false\noperator_enabled = true\n\
-         [[openshell.supervisor.middleware]]\nname = \"attestx/authority-v2\"\n\
+    // Both names a policy may give the middleware, at one address with one audience.
+    let audience = "urn:openshell:extension:middleware:attestx/authority-v2";
+    let registrations: String = ["ZactoAI/authority-v2", "attestx/authority-v2"].map(|name| format!(
+        "[[openshell.supervisor.middleware]]\nname = \"{name}\"\naudience = \"{audience}\"\n\
          grpc_endpoint = \"https://127.0.0.1:{middleware}\"\ntls_ca_cert_path = {:?}\n\
          max_payload_bytes = 262144\ntimeout = \"30s\"\n",
-        root.join("ca.pem")));
+        root.join("ca.pem"))).concat();
+    gateway::credentials(&root, false, &format!(
+        "[openshell.gateway.mtls_auth]\nenabled = false\noperator_enabled = true\n{registrations}"));
     // The middleware's certificate names IP 127.0.0.1, as on every node; the shim reads only
     // private files.
     for (from, to) in [("server.pem", "middleware.pem"), ("server.key", "middleware.key")] {
@@ -885,7 +888,7 @@ async fn the_gateway_describes_a_node_local_middleware_from_beside_it() {
     let manifest = json!({
         "listen": format!("127.0.0.1:{middleware}"),
         "gateway_issuer": "openshell-gateway:shim-acceptance",
-        "gateway_audience": "urn:openshell:extension:middleware:attestx/authority-v2",
+        "gateway_audience": audience,
         "gateway_public_key": hex::encode(&spki[spki.len() - 32..]),
         "tls_cert_file": path("middleware.pem"),
         "tls_key_file": path("middleware.key"),

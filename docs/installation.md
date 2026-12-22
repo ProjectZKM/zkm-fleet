@@ -12,8 +12,8 @@ checksums and runs `deploy/install.sh` with the packaged binaries.
 ## Control host
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ProjectZKM/zkm-fleet/v0.2.56/deploy/setup.sh | bash -s -- \
-  --version v0.2.56 control --public-url https://fleet.example:8905 \
+curl -fsSL https://raw.githubusercontent.com/ProjectZKM/zkm-fleet/v0.2.57/deploy/setup.sh | bash -s -- \
+  --version v0.2.57 control --public-url https://fleet.example:8905 \
   --tls-names stage,fleet.example --prefix "$HOME/app/fleet" --etc "$HOME/app/fleet/etc"
 ```
 
@@ -40,8 +40,8 @@ Copy the control host's `etc/cluster.token` to the node (mode 600), and its
 `etc/tls/ca.pem` when using the private CA. Then run on the node:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ProjectZKM/zkm-fleet/v0.2.56/deploy/setup.sh | bash -s -- \
-  --version v0.2.56 node --name gpu-1 --scheduler https://fleet.example:8905 \
+curl -fsSL https://raw.githubusercontent.com/ProjectZKM/zkm-fleet/v0.2.57/deploy/setup.sh | bash -s -- \
+  --version v0.2.57 node --name gpu-1 --scheduler https://fleet.example:8905 \
   --cluster-token "$HOME/cluster.token" --scheduler-ca "$HOME/ca.pem" \
   --prefix "$HOME/app/fleet" --etc "$HOME/app/fleet/etc" --cuda 0,1,2,3 --cpus 32
 ```
@@ -402,7 +402,7 @@ allocation. Rail remains a library/proof guest and needs no separate service.
 ### A middleware on every node (`mandate-v2`)
 
 Some supervisor middleware runs on each node, beside the sandboxes it serves: trusted-shim's
-`attestx/authority-v2`, the `mandate-v2` [runtime extension](reference.md#proofs), finds a
+`ZactoAI/authority-v2`, the `mandate-v2` [runtime extension](reference.md#proofs), finds a
 sandbox's binding in its own node's records. The gateway registers a middleware at one
 address, and both it and every supervisor call that address. So register it on loopback,
 the same port everywhere: a supervisor, which runs on its node's network (the driver's
@@ -419,7 +419,7 @@ those answers, and the scheduler then keeps starting it again.
 2. **The gateway's credential.** The gateway signs what it sends a middleware with its
    launch-signing key. The middleware checks the issuer `openshell-gateway:` followed by
    `gateway_id` in `gateway.toml` (`openshell-gateway:fleet` above), the audience
-   `urn:openshell:extension:middleware:attestx/authority-v2`, and the public key in hex:
+   `urn:openshell:extension:middleware:ZactoAI/authority-v2`, and the public key in hex:
    `openssl pkey -pubin -in jwt.pub -outform DER | tail -c 32 | xxd -p -c 64`.
 3. **The scheduler.** Add the registration to `gateway.toml`, and give the scheduler the
    same port, the gateway's credential and its certificate (under `$FLEET_ETC/openshell/`,
@@ -427,7 +427,7 @@ those answers, and the scheduler then keeps starting it again.
 
    ```toml
    [[openshell.supervisor.middleware]]
-   name = "attestx/authority-v2"
+   name = "ZactoAI/authority-v2"
    grpc_endpoint = "https://127.0.0.1:17690"
    tls_ca_cert_path = "/etc/zkm-fleet/openshell/middleware-ca.pem"
    max_payload_bytes = 262144
@@ -442,7 +442,7 @@ those answers, and the scheduler then keeps starting it again.
          mandate-v2:
            listen: 127.0.0.1:17690
            gateway_issuer: openshell-gateway:fleet
-           gateway_audience: urn:openshell:extension:middleware:attestx/authority-v2
+           gateway_audience: urn:openshell:extension:middleware:ZactoAI/authority-v2
            gateway_public_key: <64 hex characters>
            tls_cert_file: /etc/zkm-fleet/openshell/middleware.pem
            tls_key_file: /etc/zkm-fleet/openshell/middleware.key
@@ -451,6 +451,23 @@ those answers, and the scheduler then keeps starting it again.
        extension_issuers:
          mandate-v2:
            clawup: [clawup/agents]
+   ```
+
+   The shim also answers to `attestx/authority-v2`, the name in the policies of launches
+   made with an earlier shim, which keep it for their lifetime. A deployment with such
+   launches keeps its `gateway_audience` and registers both names at the same address,
+   each with that audience:
+
+   ```toml
+   [[openshell.supervisor.middleware]]
+   name = "attestx/authority-v2"
+   audience = "urn:openshell:extension:middleware:attestx/authority-v2"
+   # grpc_endpoint, tls_ca_cert_path, max_payload_bytes and timeout as above.
+
+   [[openshell.supervisor.middleware]]
+   name = "ZactoAI/authority-v2"
+   audience = "urn:openshell:extension:middleware:attestx/authority-v2"
+   # The same settings again.
    ```
 
 4. **Each node.** Add `extensions.mandate-v2` to `shim_openshell` in its `etc/apps.yaml`
@@ -470,7 +487,7 @@ those answers, and the scheduler then keeps starting it again.
          authority_token_file: /home/fleet/app/fleet/mandate/authority.token
          authority_public_key: {ed25519: <hex>, ml-dsa-65: <hex>}
          gateway_issuer: openshell-gateway:fleet
-         gateway_audience: urn:openshell:extension:middleware:attestx/authority-v2
+         gateway_audience: urn:openshell:extension:middleware:ZactoAI/authority-v2
          gateway_public_key: <64 hex characters>
          tls_cert_file: /home/fleet/app/fleet/mandate/middleware.pem
          tls_key_file: /home/fleet/app/fleet/mandate/middleware.key
@@ -478,7 +495,7 @@ those answers, and the scheduler then keeps starting it again.
 
    The node reports `runtime-extension:mandate-v2` only while the shim serves the
    middleware. Configure the scheduler first: a node that reports it takes apps whose
-   policies name `attestx/authority-v2`, which a gateway without the registration refuses.
+   policies name `ZactoAI/authority-v2`, which a gateway without the registration refuses.
 
 ## Options
 
