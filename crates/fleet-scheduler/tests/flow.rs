@@ -101,6 +101,15 @@ async fn start() -> Harness {
 
 /// A scheduler with extra top-level config lines.
 async fn start_with(extra: &str) -> Harness {
+    // A port that was free may be taken by now; the scheduler opens its ports first.
+    for _ in 0..5 {
+        if let Some(h) = try_start(extra).await { return h; }
+    }
+    panic!("the scheduler did not start");
+}
+
+/// None when the scheduler exits as it starts.
+async fn try_start(extra: &str) -> Option<Harness> {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("cluster.token"), TOKEN).unwrap();
     let (cp, hp) = (free_port(), free_port());
@@ -117,12 +126,15 @@ cluster_token_file: {d}/cluster.token
         d = dir.path().display(),
     );
     let cfg: SchedulerConfig = serde_yaml::from_str(&yaml).unwrap();
-    tokio::spawn(async move { fleet_scheduler::serve(cfg).await.unwrap() });
+    let serving = tokio::spawn(async move {
+        if let Err(e) = fleet_scheduler::serve(cfg).await { eprintln!("the scheduler exited: {e:#}"); }
+    });
     let admin_file = dir.path().join("data/admin.token");
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let admin = loop {
         match std::fs::read_to_string(&admin_file) {
             Ok(t) if !t.trim().is_empty() => break t.trim().to_string(),
+            _ if serving.is_finished() => return None,
             _ => {
                 assert!(std::time::Instant::now() < deadline, "the scheduler issued no admin token");
                 tokio::time::sleep(Duration::from_millis(20)).await
@@ -145,7 +157,7 @@ cluster_token_file: {d}/cluster.token
     for elf in TEST_ELFS {
         register(&h, PROOFS, elf);
     }
-    h
+    Some(h)
 }
 
 /// The programs the tests submit (registered in the default namespace by `start_with`).
