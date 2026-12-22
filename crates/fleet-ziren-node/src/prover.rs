@@ -12,8 +12,11 @@ use tonic::{metadata::MetadataValue, Request, Status};
 use fleet_proto::fleet::v1::{ProofKind, ProveRequest, ProveResponse};
 use zkm_cuda::ZKMGpuServer;
 use zkm_prover::ZKMProver;
-use zkm_sdk::provers::CudaProver;
-use zkm_sdk::{ProverClient, ZKMProofKind, ZKMProvingKey, ZKMStdin, ZKMVerifyingKey};
+use zkm_sdk::provers::{CudaProver, ErasedShrinkMode, ProofOpts};
+use zkm_sdk::{
+    ProverClient, ZKMProof, ZKMProofKind, ZKMProofWithPublicValues, ZKMProvingKey, ZKMStdin,
+    ZKMVerifyingKey,
+};
 
 use crate::ProverArgs;
 
@@ -204,7 +207,6 @@ impl ZirenProver {
         if self.backend == "cuda" && !gpu_ready(&self.http, &self.gpu_endpoint).await {
             return Err(Status::unavailable("GPU server not ready"));
         }
-        let keys = self.keys_for(&req.elf_id, req.elf).await?;
         let kind = match ProofKind::try_from(req.kind).unwrap_or(ProofKind::Unspecified) {
             ProofKind::Core => ZKMProofKind::Core,
             ProofKind::Compressed => ZKMProofKind::Compressed,
@@ -215,6 +217,19 @@ impl ZirenProver {
                 return Err(Status::invalid_argument("proof kind unspecified"))
             }
         };
+        // Checked before the proof is made, not after.
+        let shrink: Option<ErasedShrinkMode> = match req.shrink_strategy.as_deref() {
+            None => None,
+            Some(_) if kind != ZKMProofKind::Compressed => {
+                return Err(Status::invalid_argument(
+                    "shrink_strategy needs a compressed proof",
+                ))
+            }
+            Some(id) => Some(ErasedShrinkMode::from_id(id).ok_or_else(|| {
+                Status::invalid_argument(format!("unknown shrink_strategy {id:?}"))
+            })?),
+        };
+        let keys = self.keys_for(&req.elf_id, req.elf).await?;
         let proofs = req
             .receipts
             .iter()
@@ -235,7 +250,12 @@ impl ZirenProver {
             let started = Instant::now();
             let r = client
                 .prover
-                .prove_with_cycles(&keys.0, &stdin, kind, Some(elf_id));
+                .prove_with_cycles(&keys.0, &stdin, kind, Some(elf_id))
+                .and_then(|(proof, cycles)| match &shrink {
+                    Some(mode) => Ok((shrunk(&client, proof, mode)?, cycles)),
+                    None => Ok((proof, cycles)),
+                });
+            // Both stopwatches cover the shrink too.
             let execution_ms = started.elapsed().as_millis() as u64;
             let server_ms = client.prover.take_prove_ms();
             r.map(|(p, c)| (p, c, server_ms, execution_ms))
@@ -274,6 +294,20 @@ impl ZirenProver {
             zkm_version: proof.zkm_version,
         })
     }
+}
+
+/// The compressed proof `proof`, shrunk under `mode` where the client proves.
+fn shrunk(
+    client: &ProverClient,
+    mut proof: ZKMProofWithPublicValues,
+    mode: &ErasedShrinkMode,
+) -> anyhow::Result<ZKMProofWithPublicValues> {
+    let ZKMProof::Compressed(reduced) = proof.proof else {
+        anyhow::bail!("the prover returned a proof of another kind than compressed");
+    };
+    let opts = ProofOpts::default().zkm_prover_opts;
+    proof.proof = ZKMProof::Shrink(client.prover.shrink_erased(*reduced, mode, opts)?);
+    Ok(proof)
 }
 
 fn zkm_elf_id(elf: &[u8]) -> String {
@@ -326,5 +360,93 @@ impl tonic::service::Interceptor for BearerTokenInterceptor {
     fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
         req.metadata_mut().insert("authorization", self.0.clone());
         Ok(req)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    /// The smallest guest: a 32-bit MIPS ELF of one segment that halts with exit code 0.
+    fn halting_guest() -> Vec<u8> {
+        const HEADERS: u32 = 52 + 32;
+        const BASE: u32 = 0x1_0000;
+        let code: [u32; 5] = [
+            0x2402_0000, // addiu $v0, $zero, 0 (HALT)
+            0x2404_0000, // addiu $a0, $zero, 0
+            0x2405_0000, // addiu $a1, $zero, 0
+            0x0000_000c, // syscall
+            0x0000_0000, // nop
+        ];
+        let size = code.len() as u32 * 4;
+        let mut elf = b"\x7fELF\x01\x01\x01".to_vec();
+        elf.resize(16, 0);
+        let half = |elf: &mut Vec<u8>, v: &[u16]| v.iter().for_each(|v| elf.extend(v.to_le_bytes()));
+        let word = |elf: &mut Vec<u8>, v: &[u32]| v.iter().for_each(|v| elf.extend(v.to_le_bytes()));
+        half(&mut elf, &[2, 8]); // ET_EXEC, EM_MIPS
+        word(&mut elf, &[1, BASE, 52, 0, 0]); // version, entry, phoff, shoff, flags
+        half(&mut elf, &[52, 32, 1, 40, 0, 0]); // header sizes and counts
+        word(&mut elf, &[1, HEADERS, BASE, BASE, size, size, 5, 4]); // PT_LOAD, R+X
+        word(&mut elf, &code);
+        elf
+    }
+
+    fn request(job: &str, kind: ProofKind, strategy: Option<&str>) -> ProveRequest {
+        let elf = halting_guest();
+        ProveRequest {
+            job_id: job.into(),
+            elf_id: zkm_elf_id(&elf),
+            elf,
+            kind: kind as i32,
+            shrink_strategy: strategy.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    /// One mock prover for every case: making one is the slow part.
+    #[tokio::test]
+    async fn a_compressed_job_is_shrunk_only_when_asked() {
+        // The SDK's mock pre-builds every compose program, which takes many minutes in a
+        // debug build, and uses none of them. An empty list builds none.
+        std::env::set_var("ZIREN_PREWARM_BANDS", "");
+        let args = ProverArgs::parse_from([
+            "fleet-ziren-node", "--name", "n", "--backend", "mock", "--scheduler",
+            "http://127.0.0.1:1", "--cluster-token-file", "/nonexistent",
+        ]);
+        let prover = Arc::new(ZirenProver::start(&args).await.unwrap());
+
+        let plain = prover.prove(request("plain", ProofKind::Compressed, None)).await.unwrap();
+        let proof: ZKMProof = serde_json::from_slice(&plain.proof_json).unwrap();
+        assert!(matches!(proof, ZKMProof::Compressed(_)));
+
+        let shrunk = prover
+            .prove(request("shrunk", ProofKind::Compressed, Some("keccak256-v1")))
+            .await
+            .unwrap();
+        match serde_json::from_slice(&shrunk.proof_json).unwrap() {
+            ZKMProof::Shrink(proof) => assert_eq!(proof.strategy(), "keccak256-v1"),
+            _ => panic!("not a shrink proof"),
+        }
+        assert_eq!(shrunk.public_values, plain.public_values);
+        assert_eq!(shrunk.zkm_version, plain.zkm_version);
+        assert_eq!(shrunk.cycles, plain.cycles);
+
+        for (job, kind, strategy) in [
+            ("unknown", ProofKind::Compressed, "md5-v1"),
+            ("groth16", ProofKind::Groth16, "keccak256-v1"),
+        ] {
+            let error = prover.prove(request(job, kind, Some(strategy))).await.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument, "{job}: {error}");
+        }
+    }
+
+    /// The endpoint checks ids against its own list, without the SDK.
+    #[test]
+    fn the_sdk_knows_every_strategy_the_endpoint_takes() {
+        for id in fleet_proto::sdk::SHRINK_STRATEGIES {
+            let mode: ErasedShrinkMode = ErasedShrinkMode::from_id(id).expect(id);
+            assert_eq!(mode.id(), id);
+        }
     }
 }

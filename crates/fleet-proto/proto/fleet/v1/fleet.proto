@@ -23,6 +23,9 @@ message ProveRequest {
   // exactly as the SDK's network prover sends them.
   repeated bytes receipts = 5;
   ProofKind kind = 6;
+  // Set: shrink the compressed proof under this strategy and return the shrink proof
+  // instead. Only with a compressed kind; one of sdk::SHRINK_STRATEGIES.
+  optional string shrink_strategy = 7;
 }
 
 // What a node's GPU server returns; the node writes it to app storage (ProofOutputs).
