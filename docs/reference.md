@@ -670,6 +670,15 @@ SDK-driven apps keep the `GenerateProof`/`GetStatus` protocol:
 4. The client polls its endpoint, which checks the completion references and reads
    the proof and public values locally.
 
+A compressed request (`target_step` InAgg, no `from_step`) can set `shrink_strategy`
+(field 17) to `keccak256-v1`, `sha256-v1` or `blake3-v1` to get a compact shrink proof
+instead. The prover makes the compressed proof and shrinks it on its GPU server in the
+same job, and the proof is `ZKMProof::Shrink`; to the scheduler it is still a compressed
+job, and its `prove_ms` covers both. The endpoint and the prover refuse the field on any
+other kind, or with another id, as `INVALID_ARGUMENT`. A prover built before the field
+ignores it and returns the compressed proof, so upgrade provers before the endpoint and
+check the proof's kind on the client.
+
 A client that keeps its own job state, submitting a job and polling it later, can call
 its endpoint with the `fleet-stage-client` crate instead of the SDK's network prover. It
 has the `stage.v1` client types, built with a vendored `protoc` on tonic 0.14; `connect`,
@@ -690,8 +699,8 @@ replicas on different machines. Fleet keeps admission, quotas, placement, retrie
 execution leases, and stores no proof inputs or outputs.
 
 The workspace builds with one Ziren commit: the workspace `Cargo.toml` follows Ziren's
-`main` branch, and `Cargo.lock` fixes the commit, `f3e69bb2` (Ziren 2.2.0, the build of
-GPU image `ziren-gpu:v2.1.0`); `trusted-shim`'s receipt verifier is at the same
+`main` branch, and `Cargo.lock` fixes the commit, `2cfde11b` (Ziren 2.2.0, untagged, with
+the network prover's compact shrink, Ziren #639); `trusted-shim`'s receipt verifier is at the same
 commit, since one Ziren links into a build. Moving to another commit is
 `cargo update -p zkm-sdk --precise COMMIT` with a GPU image of that commit. `deploy/build-proof-image.sh`
 reads the revision from `Cargo.lock`, refuses a lock with more than one Ziren commit,
