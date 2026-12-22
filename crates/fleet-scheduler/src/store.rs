@@ -681,6 +681,30 @@ impl PgStore {
         Ok(Self { pool })
     }
 
+    /// Reads the database as a start does, in read-only sessions beside the scheduler that
+    /// uses it: fails when this release cannot start on it.
+    pub async fn check(url: &str) -> anyhow::Result<()> {
+        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+        let pool = PgPoolOptions::new().max_connections(2)
+            .connect_with(options.options([("default_transaction_read_only", "on")])).await?;
+        let have: Option<i32> = sqlx::query_scalar("SELECT max(version) FROM fleet_schema").fetch_one(&pool).await?;
+        match have {
+            Some(SCHEMA_VERSION) => {}
+            Some(from @ 14..) if from < SCHEMA_VERSION => {
+                tracing::info!(from, schema = SCHEMA_VERSION, "the database migrates at the start; its records are not checked");
+                return Ok(());
+            }
+            other => anyhow::bail!("this release cannot start on database schema {other:?}; it writes {SCHEMA_VERSION}"),
+        }
+        let store = Self { pool };
+        store.namespaces().await?;
+        store.tokens().await?;
+        store.allocations().await?;
+        store.apps().await?;
+        store.incomplete().await?;
+        Ok(())
+    }
+
     pub async fn acquire_leader_lock(&self) -> anyhow::Result<PgLeaderLock> {
         const LOCK_KEY: i64 = 0x5a4b_4d46_4c45_4554;
         let mut connection = self.pool.acquire().await?;

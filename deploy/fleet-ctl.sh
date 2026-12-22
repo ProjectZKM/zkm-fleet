@@ -198,6 +198,19 @@ gateway_config_refresh() { # BACKUP: holds the previous gateway.yaml.in
   mv "$live.new" "$live"
   compose up -d --no-deps --force-recreate gateway || die "the gateway did not restart with the new $live; run: fleet-ctl.sh scheduler rollback"
 }
+# Whether IMAGE's scheduler can start on this host's configuration and state, asked while the
+# running one still serves. It shares that one's network, and its mounts read-only.
+scheduler_check() { # IMAGE
+  local image=$1 id user
+  if [ "$DRY" = 1 ]; then echo "+ docker run --rm $image check   # on the running scheduler's configuration and state, read-only"; return; fi
+  id=$("${COMPOSE[@]}" ps -q --status running scheduler 2>/dev/null) || true
+  if [ -z "$id" ]; then echo "note: no scheduler runs, so $image was not checked first"; return; fi
+  if ! docker run --rm "$image" check --help >/dev/null 2>&1; then echo "note: $image has no check command"; return; fi
+  user=$(docker inspect -f '{{.Config.User}}' "$id")
+  docker run --rm --network "container:$id" --volumes-from "$id:ro" --user "$user" -e RUST_LOG=warn \
+    "$image" -c /etc/zkm-fleet/fleet.yaml check \
+    || die "$image cannot start on this host's configuration and state; nothing changed"
+}
 # The scheduler and MCP run from the image in Docker Compose; only fleetctl is a host binary.
 scheduler_upgrade() {
   local source=${1:-$RELEASE_VERSION} b; b=$PREFIX/backup/control-$(stamp)
@@ -207,6 +220,7 @@ scheduler_upgrade() {
   [ "$DRY" = 1 ] || [ -x "$RELEASE_ROOT/bin/fleetctl" ] || die "release package has no fleetctl"
   # Pull first so a missing image changes nothing.
   run docker pull "$image"
+  scheduler_check "$image"
   run mkdir -p "$b"
   record_schema "$b"
   run cp -a "$PREFIX/bin/fleetctl" "$PREFIX/deploy/docker-compose.yml" "$PREFIX/deploy/gateway.yaml.in" "$PREFIX/compose.env" "$b/"

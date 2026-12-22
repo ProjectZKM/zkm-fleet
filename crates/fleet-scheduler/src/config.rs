@@ -27,6 +27,10 @@ pub struct SchedulerConfig {
     /// leaves time to set a policy before creating the app it is for.
     #[serde(default = "default_router_policy_grace_secs")]
     pub router_policy_grace_secs: u64,
+    /// Days a finished batch job's record and logs are kept, with the commands about it;
+    /// none keeps them all. Proof jobs are the database's and stay.
+    #[serde(default)]
+    pub history_days: Option<u32>,
     /// Attempts per job, the first one included; a retry avoids the nodes that failed it.
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
@@ -231,6 +235,7 @@ impl SchedulerConfig {
             "control gRPC requires TLS whenever it is network-reachable or backed by production Postgres"
         );
         anyhow::ensure!(self.max_attempts >= 1, "max_attempts must be at least 1");
+        anyhow::ensure!(self.history_days != Some(0), "history_days must be at least 1");
         if let Some(policy) = &self.policy_gateway {
             anyhow::ensure!(policy.program_elf.is_absolute()
                 && policy.program_sha256.len() == 64

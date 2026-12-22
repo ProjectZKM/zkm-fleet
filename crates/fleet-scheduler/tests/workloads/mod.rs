@@ -411,6 +411,68 @@ async fn submit(control: &WorkloadController) -> Job {
         .unwrap()
 }
 #[tokio::test]
+async fn history_days() {
+    let (_dir, c, ns) = setup().await;
+    c.report("gpu", "session", inventory(&ns)).await.unwrap();
+    let days_ago = |d: f64| crate::fleet::now_ms() as f64 / 1000.0 - d * 86_400.0;
+    // Finished 31 days ago; the same with its logs still on its node, or with an open
+    // command; finished 29 days ago; and not finished.
+    let mut ids = vec![];
+    for (days, logs, done) in [(31.0, true, true), (31.0, false, true), (31.0, true, false), (29.0, true, true), (-1.0, true, true)] {
+        let mut job = submit(&c).await;
+        job.status = if days < 0.0 { json!({"state":"running"}) } else { json!({"state":"succeeded","finished_at":days_ago(days)}) }.into();
+        (job.quota_held, job.stop, job.logs_ready, job.worker) = (false, None, logs, Some("gpu".into()));
+        c.save("jobs", &job.id, &job).unwrap();
+        c.inner.lock().jobs.insert(job.id.clone(), job.clone());
+        let command = c.command("gpu", NodeOperation::LaunchJob, json!({"id":job.id,"lease":job.lease})).unwrap();
+        c.inner.lock().commands.update(&command, |r| r.done = done);
+        fs::create_dir_all(c.dir.join("artifacts").join(&job.id)).unwrap();
+        ids.push((job.id, command));
+    }
+    // An app's start is named by its deployment for as long as it runs: it stays.
+    let start = c.command("gpu", NodeOperation::SetApp, json!({"id":ids[0].0,"disabled":true})).unwrap();
+    c.inner.lock().commands.update(&start, |r| r.done = true);
+    c.forget_history(30).await.unwrap();
+    for (i, (job, command)) in ids.iter().enumerate() {
+        let kept = i != 0;
+        let inner = c.inner.lock();
+        assert_eq!((inner.jobs.get(job).is_some(), inner.commands.get(command).is_some()), (kept, kept), "{i}");
+        assert_eq!(c.dir.join("jobs").join(format!("{job}.json")).exists(), kept, "{i}");
+        assert_eq!(c.dir.join("commands").join(format!("{command}.json")).exists(), kept, "{i}");
+        assert_eq!(c.dir.join("artifacts").join(job).exists(), kept, "{i}");
+    }
+    assert!(c.inner.lock().commands.get(&start).is_some());
+}
+
+/// Every file under `dir` with its bytes.
+fn files(dir: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() { all.extend(files(&path)); } else { all.insert(path.clone(), fs::read(&path).unwrap()); }
+    }
+    all
+}
+
+#[tokio::test]
+async fn check_changes_nothing() {
+    let (dir, c, ns) = setup().await;
+    c.report("gpu", "session", inventory(&ns)).await.unwrap();
+    submit(&c).await;
+    // A start forgets a deleted batch that no node holds; a check only reads it.
+    c.save("apps", "old", &json!({"name":"old","namespace":ns,"spec":{},"persistent":false,"removed":true,"workers":[]})).unwrap();
+    let mut cfg = c.fleet.cfg.clone();
+    cfg.cluster_token_file = dir.path().join("cluster.token");
+    fs::write(&cfg.cluster_token_file, "c".repeat(40)).unwrap();
+    let before = files(dir.path());
+    crate::check::check(cfg.clone()).await.unwrap();
+    assert_eq!(files(dir.path()), before);
+    // A record this release cannot read fails it.
+    fs::write(c.dir.join("jobs/bad.json"), "{").unwrap();
+    assert!(crate::check::check(cfg).await.is_err());
+}
+
+#[tokio::test]
 async fn commands_survive_restart_and_completed_launch_is_not_replayed() {
     let (_dir, c, ns) = setup().await;
     c.report("gpu", "session", inventory(&ns)).await.unwrap();
