@@ -1,3 +1,4 @@
+pub mod check;
 pub mod config;
 pub mod control;
 pub mod explorer;
@@ -163,6 +164,17 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         std::future::pending::<()>().await;
     };
     let launch_loop = openshell::launch_loop(workloads.clone());
+    if let Some(days) = cfg.history_days {
+        let w = workloads.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = w.forget_history(days).await {
+                    tracing::error!(error = %e, "finished batch jobs are not forgotten");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(86_400)).await;
+            }
+        });
+    }
     let dispatch_loop = tokio::spawn(workloads.dispatch_loop());
     let f = fleet.clone();
     tokio::spawn(async move {

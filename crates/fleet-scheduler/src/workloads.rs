@@ -213,6 +213,13 @@ impl std::ops::Deref for WorkloadRead<'_> {
 
 impl WorkloadController {
     pub fn new(fleet: Arc<Scheduler>, cluster: String) -> anyhow::Result<Self> {
+        let controller = Self::load(fleet, cluster)?;
+        controller.forget_deleted()?;
+        Ok(controller)
+    }
+
+    /// Reads every record of the data directory, changing none.
+    pub(crate) fn load(fleet: Arc<Scheduler>, cluster: String) -> anyhow::Result<Self> {
         let dir = fleet.cfg.data_dir.join("workloads");
         for name in ["apps", "jobs", "commands", "artifacts", "deployments", "policy-preparations", "pods", "revisions"] {
             fs::create_dir_all(dir.join(name))?;
@@ -244,7 +251,7 @@ impl WorkloadController {
                 "duplicate durable policy preparation");
         }
         let policy = crate::policy_gateway::PolicyGateway::open(&fleet.cfg)?;
-        let controller = Self {
+        Ok(Self {
             deliveries: crate::runtime_delivery::DeliveryQueue::open(&dir.join("runtime-deliveries"))?,
             reported: Mutex::default(),
             inner: WorkloadLock { fleet: fleet.clone(), state: Mutex::new(inner) },
@@ -254,9 +261,7 @@ impl WorkloadController {
             ops: tokio::sync::Mutex::new(()),
             notify: tokio::sync::Notify::new(),
             policy,
-        };
-        controller.forget_deleted()?;
-        Ok(controller)
+        })
     }
     pub(crate) fn fleet(&self) -> &Arc<Scheduler> {
         &self.fleet
@@ -452,7 +457,41 @@ impl WorkloadController {
         Ok((json!({"name": name, "removed": true, "jobs_deleted": shown, "nodes": nodes}), (jobs, commands)))
     }
 
-    /// Removes the files of records `delete` dropped.
+    /// Forgets the batch jobs finished over `days` ago: their records and logs, and the
+    /// commands about them. A job's directory on its node stays. So does every command about
+    /// an app: its deployments, replicas and pods name the ones that started them.
+    pub(crate) async fn forget_history(&self, days: u32) -> anyhow::Result<()> {
+        use NodeOperation::{CancelJob, LaunchJob, PreemptJob, PurgeJob};
+        let before = crate::fleet::now_ms() as f64 / 1000.0 - f64::from(days) * 86_400.0;
+        let (jobs, commands) = {
+            let mut i = self.inner.lock();
+            // Its node reports a job until its logs are here, and would bring its record back.
+            let jobs: Vec<String> = i.jobs.values()
+                .filter(|r| !r.open() && (r.logs_ready || r.purged) && r.finished_at().is_some_and(|t| t < before)
+                    && i.commands.about(&r.id).all(|c| c.done))
+                .map(|r| r.id.clone())
+                .collect();
+            let ids: HashSet<&str> = jobs.iter().map(String::as_str).collect();
+            let commands: Vec<String> = i.commands.values()
+                .filter(|c| c.done && [LaunchJob, CancelJob, PreemptJob, PurgeJob].iter().any(|o| c.is(*o))
+                    && c.job_id().is_some_and(|id| ids.contains(id)))
+                .map(|c| c.id.clone())
+                .collect();
+            for id in &jobs {
+                i.jobs.remove(id);
+            }
+            for id in &commands {
+                i.commands.remove(id);
+            }
+            (jobs, commands)
+        };
+        if !jobs.is_empty() {
+            tracing::info!(days, jobs = jobs.len(), commands = commands.len(), "forgetting finished batch jobs");
+        }
+        self.remove_files((jobs, commands)).await
+    }
+
+    /// Removes the files of records `delete` or `forget_history` dropped.
     async fn remove_files(&self, (jobs, commands): RecordFiles) -> anyhow::Result<()> {
         let dir = self.dir.clone();
         tokio::task::spawn_blocking(move || remove_records(&dir, &jobs, &commands)).await?

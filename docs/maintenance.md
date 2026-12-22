@@ -19,7 +19,7 @@ to report the node READY with a heartbeat newer than the restart, and the matchi
 export FLEET_PREFIX=/path/to/control/install FLEET_NODE_SSH=gpu-1   # or ~/.config/zkm-fleet/ctl.env
 export FLEET_NODE_PREFIX=/path/to/node/install                      # default ~/app/fleet
 deploy/fleet-ctl.sh status                       # control services, health, nodes and apps
-deploy/fleet-ctl.sh -n scheduler upgrade v0.2.57  # -n prints every step and changes nothing
+deploy/fleet-ctl.sh -n scheduler upgrade v0.2.58  # -n prints every step and changes nothing
 ```
 
 ### Control host
@@ -40,11 +40,11 @@ The scheduler and MCP run in Docker Compose from the release's GHCR image
 (`ghcr.io/projectzkm/zkm-fleet-scheduler:VERSION`); only `fleetctl` is a host binary.
 
 ```bash
-deploy/fleet-ctl.sh scheduler upgrade v0.2.57
+deploy/fleet-ctl.sh scheduler upgrade v0.2.58
 ```
 
 It downloads the release package and checks its SHA-256, pulls the image (a missing
-image changes nothing), backs up `fleetctl`, the Compose files, `compose.env`,
+image changes nothing), runs that image's `fleet-scheduler check`, backs up `fleetctl`, the Compose files, `compose.env`,
 `$FLEET_ETC/gateway.yaml` and the database schema version, records the new image,
 recreates `scheduler` (and `mcp` when enabled) and waits for `/healthz`. It re-renders
 `gateway.yaml` from the new `gateway.yaml.in` and recreates the HTTPS gateway when that
@@ -68,6 +68,19 @@ older `fleet-ctl.sh`, needs `--force`. `scheduler rollback --force` skips that c
 existing Postgres volume, in
 `deploy/docker-compose.override.yml`: an upgrade replaces only `docker-compose.yml`,
 and every Compose call, the installer's included, applies the override after it.
+
+The check reads the running scheduler's configuration, database and data directory as a
+start does, read-only and while that scheduler serves. If the new release cannot start on
+them, the upgrade stops there with nothing changed. It does not start the embedded
+OpenShell gateway, so it does not check `gateway.toml`; and when the release migrates the
+database, it checks the schema version and the data directory but not the database's
+records.
+
+`history_days` in `fleet.yaml` bounds what the scheduler reads and keeps in memory: once a
+day, and at its start, it deletes the record and logs of each batch job that finished
+longer ago, with the commands about it. They cannot be brought back. Proof jobs, app
+commands and what jobs wrote on their nodes stay; deleting a batch no longer removes the
+directories of jobs it has forgotten. Without the setting everything is kept.
 
 The scheduler's memory limit is `FLEET_SCHEDULER_MEMORY` in `compose.env` (`4g` by
 default), and it uses no swap. It keeps its job and command records in memory: raise the
@@ -95,7 +108,7 @@ stop existing workloads automatically.
 ### Execution node
 
 ```bash
-deploy/fleet-ctl.sh node upgrade v0.2.57
+deploy/fleet-ctl.sh node upgrade v0.2.58
 # or from a local build of the same revision:
 deploy/fleet-ctl.sh node upgrade target/release/fleet-node bridge \
   target/release/fleet-proof-app deploy
@@ -273,7 +286,7 @@ Build from the release's revision and name the release, so the agent reports it 
 `fleetctl node`'s VERSION column (`-` otherwise):
 
 ```bash
-FLEET_VERSION=0.2.57 cargo build --locked --release \
+FLEET_VERSION=0.2.58 cargo build --locked --release \
   -p fleet-scheduler -p fleetctl -p fleet-mcp -p fleet-node -p fleet-proof-app
 ```
 

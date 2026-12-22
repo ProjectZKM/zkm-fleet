@@ -63,7 +63,7 @@ case "$*" in
   *" config --format json postgres") echo '{{"services":{{"postgres":{{"image":"postgres:16"}}}}}}' ;;
   # An external database: psql from the Postgres image, the URL only in the environment.
   "run --rm --network host -e DATABASE_URL "*) [ "$DATABASE_URL" = "$FAKE_DATABASE_URL" ] && cat {self.schema} ;;
-  *" ps -aq scheduler") echo abc123 ;;
+  *" ps -aq scheduler"|*" ps -q --status running scheduler") echo abc123 ;;
   "inspect -f "*) echo "running 0" ;;
 esac
 ''')
@@ -310,3 +310,25 @@ def test_upgrade_warns_when_it_cannot_record_the_schema(control):
 def test_rollback_rejects_unknown_arguments(control):
     result = control.run("scheduler", "rollback", "--forse")
     assert result.returncode != 0 and "usage: scheduler rollback [--force]" in result.stderr
+
+
+def test_upgrade_checks_first(control):
+    control.release("0.3.0", "old template @SCHEDULER_IP@\n")
+    before = control.compose_env.read_text()
+    failed = control.run("scheduler", "upgrade", "v0.3.0", FAKE_FAIL="fleet.yaml check")
+    assert failed.returncode != 0 and "nothing changed" in failed.stderr
+    assert control.compose_env.read_text() == before and not (control.prefix / "backup").exists()
+    assert not any(" up " in c for c in control.calls())
+    done = control.run("scheduler", "upgrade", "v0.3.0")
+    assert done.returncode == 0, done.stderr
+    calls = control.calls()
+    check = next(i for i, c in enumerate(calls) if c.endswith("fleet.yaml check"))
+    assert "--network container:abc123 --volumes-from abc123:ro" in calls[check]
+    assert any(" up -d --no-deps --force-recreate scheduler" in c for c in calls[check:])
+
+
+def test_upgrade_without_check(control):
+    # An image from before the command, as when going back to one.
+    control.release("0.3.0", "old template @SCHEDULER_IP@\n")
+    done = control.run("scheduler", "upgrade", "v0.3.0", FAKE_FAIL="check --help")
+    assert done.returncode == 0 and "has no check command" in done.stdout
