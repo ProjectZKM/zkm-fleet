@@ -2090,6 +2090,25 @@ async fn a_scale_waiting_to_start_says_why() {
 }
 
 #[tokio::test]
+async fn stopping_ends_waits() {
+    let (_dir,c,ns)=setup().await;
+    let report=scale_inventory(&ns,false,true);
+    let spec=report.apps[0].clone();
+    c.report("gpu","session",report).await.unwrap();
+    c.inner.lock().deployments.get_mut("gpu-model").unwrap().scale=Some(scaling::new_scale(json!(spec),false));
+    let (w,key)=(c.clone(),["gpu-model".to_owned()]);
+    let waiting=tokio::spawn(async move { w.wait_scales(&key).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiting.is_finished());
+    c.fleet.stop_dispatching();
+    let ended=tokio::time::timeout(Duration::from_secs(1),waiting).await.expect("it ends at once").unwrap();
+    let response=response_error(ended.unwrap_err());
+    assert_eq!(response.status(),StatusCode::SERVICE_UNAVAILABLE);
+    // What it waited for is kept for the next scheduler.
+    assert!(c.inner.lock().deployments["gpu-model"].scale.is_some());
+}
+
+#[tokio::test]
 async fn a_scale_waiting_for_capacity_to_start_can_be_resized() {
     let (_dir,c,ns)=setup().await;
     let mut report=scale_inventory(&ns,false,true);

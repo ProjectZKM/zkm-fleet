@@ -59,6 +59,38 @@ pub fn router(state: HttpState) -> Router {
         .merge(crate::workloads::internal_router(state.workloads))
 }
 
+/// Serves `app` on `listener` until `stop`, then finishes the calls in flight. Unlike
+/// `axum::serve`, it also answers the connections opened just before: it accepts those
+/// waiting, and lets each new one send its request before it closes any.
+pub async fn serve(listener: tokio::net::TcpListener, app: Router, stop: impl std::future::Future<Output = ()>) -> anyhow::Result<()> {
+    use hyper_util::{rt::{TokioExecutor, TokioIo}, server::{conn::auto::Builder, graceful::GracefulShutdown}, service::TowerToHyperService};
+    let server = Builder::new(TokioExecutor::new());
+    let connections = GracefulShutdown::new();
+    tokio::pin!(stop);
+    loop {
+        let stream = tokio::select! {
+            biased;
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    // The connection's own failure, or no file descriptor for it yet.
+                    tracing::debug!(error = %e, "connection not accepted");
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    continue;
+                }
+            },
+            _ = &mut stop => break,
+        };
+        let connection = server.serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(app.clone())).into_owned();
+        let connection = connections.watch(connection);
+        tokio::spawn(async move { let _ = connection.await; });
+    }
+    drop(listener);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    connections.shutdown().await;
+    Ok(())
+}
+
 /// The permission an API route needs. Reading apps, batches, their jobs and the caller's own
 /// namespace needs read; submitting a job (or cancelling a batch job) submit; changing an app
 /// or batch manage; everything else (namespaces and their quotas,
@@ -106,7 +138,10 @@ async fn authorize(
     let principal = (!token::allowed(Some(&c), Permission::Admin)).then_some(c);
     req.extensions_mut().insert(principal);
     let started = std::time::Instant::now();
-    let response = next.run(req).await;
+    let mut response = next.run(req).await;
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE && s.fleet.is_stopping() {
+        response.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static("1"));
+    }
     // Who changed what: one line per request that can change state. Reads are not logged;
     // the token travels in a header, so the line never holds it.
     if changes {
@@ -394,5 +429,30 @@ mod tests {
         assert!(token::allowed(Some(&reader), Permission::Submit));
         assert!(!token::allowed(Some(&reader), Permission::Manage));
         assert!(!token::allowed(Some(&token(&["manage"])), Permission::Admin));
+    }
+
+    #[tokio::test]
+    async fn stop_answers_open_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        // Open before the server runs, one with its request sent and one without.
+        let mut sent = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut silent = tokio::net::TcpStream::connect(address).await.unwrap();
+        const GET: &[u8] = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n";
+        sent.write_all(GET).await.unwrap();
+        stop.send(()).unwrap();
+        let app = Router::new().route("/healthz", get(|| async { "ok" }));
+        let server = tokio::spawn(serve(listener, app, async move { let _ = stopped.await; }));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        silent.write_all(GET).await.unwrap();
+        for stream in [&mut sent, &mut silent] {
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200") && answer.ends_with("ok"), "{answer}");
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), server).await.unwrap().unwrap().unwrap();
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
     }
 }

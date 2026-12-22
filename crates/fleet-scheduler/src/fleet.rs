@@ -2,7 +2,6 @@
 //! anchoring, and the dispatcher that assigns jobs on nodes.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -167,7 +166,7 @@ pub struct Scheduler {
     apps: Mutex<HashMap<(String, String), App>>,
     wake: Notify,
     started: Instant,
-    stopping: AtomicBool,
+    stopping: tokio::sync::watch::Sender<bool>,
     /// Submits hold it shared, an app's delete exclusively: no job of an app is accepted
     /// while the app (and its ELF) is being deleted.
     app_ops: tokio::sync::RwLock<()>,
@@ -228,7 +227,7 @@ impl Scheduler {
             apps: Mutex::new(HashMap::new()),
             wake: Notify::new(),
             started: Instant::now(),
-            stopping: AtomicBool::new(false),
+            stopping: tokio::sync::watch::Sender::new(false),
             app_ops: tokio::sync::RwLock::new(()),
         })
     }
@@ -1105,13 +1104,24 @@ impl Scheduler {
     }
 
     /// No new placements: the process is stopping. Jobs left queued are recovered on restart.
+    /// Calls waiting for a node end now, for their callers to make again.
     pub fn stop_dispatching(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
+        self.stopping.send_replace(true);
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        *self.stopping.borrow()
+    }
+
+    /// Resolves once the process is stopping.
+    pub(crate) async fn stopped(&self) {
+        let mut stopping = self.stopping.subscribe();
+        let _ = stopping.wait_for(|s| *s).await;
     }
 
     /// One placement pass: app priority, then oldest first.
     fn assign(&self) -> Vec<(String, String)> {
-        if self.stopping.load(Ordering::SeqCst) {
+        if self.is_stopping() {
             return Vec::new();
         }
         let policies: HashMap<(String, String), AppPolicy> = self.apps.lock().iter()
@@ -1280,7 +1290,7 @@ impl Scheduler {
                 Ok(()) => { self.inner.lock().deliverable.insert(job_id); return; }
                 Err(e) => tracing::error!(job = %job_id, "persisting assignment: {e:#}"),
             }
-            if self.stopping.load(Ordering::SeqCst) { return; }
+            if self.is_stopping() { return; }
             drop(_ops);
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -1306,10 +1316,14 @@ impl Scheduler {
             _ => return Err(tonic::Status::not_found("unknown proof output")),
         }.ok_or_else(|| tonic::Status::internal("output reference missing"))?;
         let output_root = job.inputs.as_ref().ok_or_else(|| tonic::Status::internal("output root missing"))?.output_root.clone();
-        self.proof_fetch.fetch(&outputs.machine, fleet_proto::fleet::v1::ProofFetch {
+        let fetch = self.proof_fetch.fetch(&outputs.machine, fleet_proto::fleet::v1::ProofFetch {
             job_id: job.id.clone(), lease: Self::assignment(job).lease, elf_id: job.elf_id.clone(),
             output_root, name: name.into(), reference: Some(reference), ..Default::default()
-        }).await
+        });
+        tokio::select! {
+            r = fetch => r,
+            _ = self.stopped() => Err(tonic::Status::unavailable("the scheduler is restarting")),
+        }
     }
 
     /// Fence input access and completion reports by session, worker and execution attempt.

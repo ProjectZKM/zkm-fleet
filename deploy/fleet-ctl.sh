@@ -111,7 +111,7 @@ scheduler_healthy() {
   [ "$DRY" = 1 ] && return 0
   local wait=${FLEET_CTL_HEALTH_WAIT:-300} start=$SECONDS first now said=
   first=$(scheduler_container)
-  until curl -fs -o /dev/null http://127.0.0.1:9191/healthz; do
+  until curl -fs -o /dev/null --max-time 2 http://127.0.0.1:9191/healthz; do
     now=$(scheduler_container)
     if [ -n "$first" ] && { [ "${now%% *}" != running ] || [ "${now#* }" != "${first#* }" ]; }; then
       echo "fleet-ctl: the scheduler container stopped (${now:-gone}); see docker logs zkm-fleet-scheduler-1" >&2
@@ -234,9 +234,11 @@ scheduler_upgrade() {
     run cp -a "$RELEASE_ROOT/deploy/trustee/." "$PREFIX/deploy/trustee/"
   fi
   set_scheduler_image "$image"
-  # The scheduler finishes in-flight calls before it exits, so recreating can take ~90s.
-  compose up -d --no-deps --force-recreate $(control_services)
+  # The scheduler alone first: callers wait for it. MCP only calls it.
+  compose up -d --no-deps --force-recreate scheduler
   scheduler_healthy || die "scheduler is not healthy; run: fleet-ctl.sh scheduler rollback"
+  local rest; rest=$(control_services | grep -v '^scheduler$' || true)
+  [ -z "$rest" ] || compose up -d --no-deps --force-recreate $rest
   # Envoy reads its config only at startup, and the new template may route new services.
   gateway_config_refresh "$b"
   echo "control plane upgraded to $RELEASE_TAG; previous fleetctl and compose files in $b"

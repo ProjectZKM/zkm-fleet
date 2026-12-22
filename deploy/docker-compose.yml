@@ -32,6 +32,8 @@ services:
       start_period: 300s
     restart: unless-stopped
     init: true   # PID 1 reaps the processes it inherits; the scheduler does not
+    # It gives calls in flight 10 s when it stops.
+    stop_grace_period: 15s
     # Equal limits keep it out of swap: it reads its records under one lock, and reading
     # them back from disk stalls every request and heartbeat. Past the limit it is killed.
     mem_limit: ${FLEET_SCHEDULER_MEMORY:-4g}

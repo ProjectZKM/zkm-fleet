@@ -26,6 +26,10 @@ use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 use fleet_proto::fleet::v1::control_service_server::ControlServiceServer;
 
+/// How long a stopping scheduler waits for the calls in flight. Nodes and callers wait for
+/// the next one meanwhile, so it stays well under a node's `node_stale_secs`.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Resolves on SIGTERM or Ctrl-C.
 async fn terminated() {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -37,10 +41,18 @@ async fn terminated() {
 }
 
 /// Starts every listener and the dispatcher; returns when one of them stops, or after a
-/// graceful stop on SIGTERM: listeners close, calls in flight (long polls included) finish.
+/// graceful stop on SIGTERM: listeners close, waits for nodes end, and other calls in flight
+/// have `DRAIN` to finish. The listeners open before the records load, so a call made
+/// meanwhile waits for its answer instead of being refused.
 pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     let cluster_token = fleet_proto::load_token(&cfg.cluster_token_file)?;
     let explorer_names = explorer::names_key(&cluster_token);
+    let control_listener = tokio::net::TcpListener::bind(&cfg.control_addr).await?;
+    let http_listener = tokio::net::TcpListener::bind(&cfg.http_addr).await?;
+    let explorer_listener = match &cfg.explorer {
+        Some(e) => Some(tokio::net::TcpListener::bind(&e.listen).await?),
+        None => None,
+    };
     let (store, _leader_lock): (Arc<dyn store::Store>, Option<store::PgLeaderLock>) =
         match &cfg.database_url {
             Some(url) => {
@@ -100,7 +112,6 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         }),
         token::ClusterTokenVerifier(Arc::new(cluster_token)),
     );
-    let control_addr = cfg.control_addr.parse()?;
     let mut control_server = Server::builder();
     if let Some(tls) = &cfg.control_tls {
         fleet_proto::initialize_tls();
@@ -115,27 +126,28 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     let control_task = control_server
         .add_service(control)
         .add_service(worker_service)
-        .serve_with_shutdown(control_addr, stopping());
+        .serve_with_incoming_shutdown(
+            tonic::transport::server::TcpIncoming::from_listener(control_listener, true, None).map_err(anyhow::Error::msg)?,
+            stopping(),
+        );
 
     let http_state = http::HttpState {
         fleet: fleet.clone(),
         workloads: workloads.clone(),
     };
     let http = http::router(http_state);
-    let listener = tokio::net::TcpListener::bind(&cfg.http_addr).await?;
-    let http_task = axum::serve(listener, http).with_graceful_shutdown(stopping());
+    let http_task = http::serve(http_listener, http, stopping());
     // The public explorer, when configured: a listener of its own, so that only it is exposed.
-    let explorer_task = match &cfg.explorer {
-        Some(e) => {
-            let listener = tokio::net::TcpListener::bind(&e.listen).await?;
+    let explorer_task = match cfg.explorer.as_ref().zip(explorer_listener) {
+        Some((e, listener)) => {
             tracing::info!(explorer = %e.listen, namespaces = e.namespaces.len(), "public explorer listening");
-            Some(axum::serve(listener, explorer::router(workloads.clone(), e.clone(), explorer_names)).with_graceful_shutdown(stopping()))
+            Some(http::serve(listener, explorer::router(workloads.clone(), e.clone(), explorer_names), stopping()))
         }
         None => None,
     };
     let explorer_task = async move {
         match explorer_task {
-            Some(t) => anyhow_of(t).await,
+            Some(t) => t.await,
             None => Ok(()),
         }
     };
@@ -183,10 +195,15 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         tracing::info!("stopping: finishing calls in flight");
         let _ = stop_tx.send(true);
     });
+    let drained = stopping();
+    let cut = async move {
+        drained.await;
+        tokio::time::sleep(DRAIN).await;
+    };
     let servers = async {
         tokio::try_join!(
             anyhow_of(control_task),
-            anyhow_of(http_task),
+            http_task,
             explorer_task
         )?;
         tracing::info!("stopped");
@@ -194,6 +211,7 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     };
     tokio::select! {
         r = servers => r?,
+        _ = cut => tracing::warn!("stopped with calls still in flight"),
         r = dispatcher => r?,
         r = dispatch_loop => r??,
         _ = receipt_loop => anyhow::bail!("policy receipt worker stopped"),

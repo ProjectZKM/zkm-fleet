@@ -19,7 +19,7 @@ to report the node READY with a heartbeat newer than the restart, and the matchi
 export FLEET_PREFIX=/path/to/control/install FLEET_NODE_SSH=gpu-1   # or ~/.config/zkm-fleet/ctl.env
 export FLEET_NODE_PREFIX=/path/to/node/install                      # default ~/app/fleet
 deploy/fleet-ctl.sh status                       # control services, health, nodes and apps
-deploy/fleet-ctl.sh -n scheduler upgrade v0.2.58  # -n prints every step and changes nothing
+deploy/fleet-ctl.sh -n scheduler upgrade v0.2.59  # -n prints every step and changes nothing
 ```
 
 ### Control host
@@ -40,7 +40,7 @@ The scheduler and MCP run in Docker Compose from the release's GHCR image
 (`ghcr.io/projectzkm/zkm-fleet-scheduler:VERSION`); only `fleetctl` is a host binary.
 
 ```bash
-deploy/fleet-ctl.sh scheduler upgrade v0.2.58
+deploy/fleet-ctl.sh scheduler upgrade v0.2.59
 ```
 
 It downloads the release package and checks its SHA-256, pulls the image (a missing
@@ -51,10 +51,23 @@ recreates `scheduler` (and `mcp` when enabled) and waits for `/healthz`. It re-r
 changes it. It replaces `gateway.yaml` only while it still matches what the previous
 template rendered: an edited one is left alone and the gateway is not restarted, with the
 new render beside it as `gateway.yaml.release` to merge by hand. A site without that file (it runs
-its own gateway) gets a note instead. It leaves the OpenShell gateway alone. The old
-scheduler can take about 90 seconds to finish in-flight calls, and the new one reads
-every job and command record it keeps before it listens, a minute or more on a busy
-host. The script waits up to five minutes (`FLEET_CTL_HEALTH_WAIT`
+its own gateway) gets a note instead. It leaves the OpenShell gateway alone.
+
+**During the switch** nothing that runs on a node stops, and callers wait instead of
+failing. The new scheduler opens its ports before it loads its records, so an early call
+waits for its answer. The old one ends each wait for a node (an app being enabled, logs)
+with a 503 and `Retry-After`, goes on with the operation itself, and gives other calls in
+flight 10 seconds. The packaged HTTPS gateway tries a call that never reached the scheduler
+again for up to about 20 seconds, and so does `fleetctl` for 15; `fleetctl` also repeats a
+call answered with `Retry-After`, but for a POST. A call still in flight after the 10
+seconds is cut, such as a large upload, and connections through the embedded OpenShell
+gateway are made again. A POST, PUT or DELETE sent at the very moment the old scheduler
+closes its port can still get a 503: nothing tells whether it ran, so the gateway does not
+repeat it. A site whose own HTTPS server cannot retry, such as nginx, holds calls by passing
+them to the packaged gateway instead of the scheduler.
+
+The new scheduler reads every job and command record it keeps before it answers, a minute
+or more on a busy host with no `history_days`. The script waits up to five minutes (`FLEET_CTL_HEALTH_WAIT`
 seconds), and gives up at once if the scheduler's container exits or restarts.
 `scheduler rollback` restores the backup, except that in `compose.env` it restores only
 the scheduler image, so settings added since (such as the OpenShell image pin and
@@ -108,7 +121,7 @@ stop existing workloads automatically.
 ### Execution node
 
 ```bash
-deploy/fleet-ctl.sh node upgrade v0.2.58
+deploy/fleet-ctl.sh node upgrade v0.2.59
 # or from a local build of the same revision:
 deploy/fleet-ctl.sh node upgrade target/release/fleet-node bridge \
   target/release/fleet-proof-app deploy
@@ -286,7 +299,7 @@ Build from the release's revision and name the release, so the agent reports it 
 `fleetctl node`'s VERSION column (`-` otherwise):
 
 ```bash
-FLEET_VERSION=0.2.58 cargo build --locked --release \
+FLEET_VERSION=0.2.59 cargo build --locked --release \
   -p fleet-scheduler -p fleetctl -p fleet-mcp -p fleet-node -p fleet-proof-app
 ```
 

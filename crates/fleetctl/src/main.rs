@@ -810,6 +810,9 @@ impl Cmd {
     }
 }
 
+/// How long a command waits for a scheduler that is not there: a restart takes a few seconds.
+const RESTART_WAIT: Duration = Duration::from_secs(15);
+
 struct FleetClient {
     /// The control plane's API, with the command's token and its namespace and tag selectors.
     base: String,
@@ -848,8 +851,25 @@ impl FleetClient {
     }
 
     /// The answer as JSON (Null for an empty one); a failure status is an error with its body.
-    fn send(&self, rb: reqwest::blocking::RequestBuilder) -> anyhow::Result<Value> {
-        let r = rb.send()?;
+    /// While the scheduler restarts, a request that never reached it is sent again, and so is
+    /// one it says to repeat, but for a POST, which it may have carried out.
+    fn send(&self, mut rb: reqwest::blocking::RequestBuilder) -> anyhow::Result<Value> {
+        let until = std::time::Instant::now() + RESTART_WAIT;
+        let r = loop {
+            let again = rb.try_clone().filter(|_| std::time::Instant::now() < until);
+            let sent = rb.send();
+            let restarting = match &sent {
+                Err(e) => e.is_connect(),
+                Ok(r) => r.headers().contains_key(reqwest::header::RETRY_AFTER)
+                    && r.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    && again.as_ref().and_then(|a| a.try_clone()?.build().ok()).is_some_and(|a| a.method() != reqwest::Method::POST),
+            };
+            match again {
+                Some(again) if restarting => rb = again,
+                _ => break sent?,
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        };
         let status = r.status();
         let body = r.text()?;
         if !status.is_success() {
