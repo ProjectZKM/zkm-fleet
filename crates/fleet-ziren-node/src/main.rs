@@ -376,7 +376,6 @@ mod tests {
             Ok(Response::new(RegisterResponse {
                 node_id: "n".into(),
                 heartbeat_secs: PERIOD,
-                ..Default::default()
             }))
         }
 

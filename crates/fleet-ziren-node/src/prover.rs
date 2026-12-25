@@ -420,17 +420,19 @@ mod tests {
         let proof: ZKMProof = serde_json::from_slice(&plain.proof_json).unwrap();
         assert!(matches!(proof, ZKMProof::Compressed(_)));
 
-        let shrunk = prover
-            .prove(request("shrunk", ProofKind::Compressed, Some("keccak256-v1")))
-            .await
-            .unwrap();
-        match serde_json::from_slice(&shrunk.proof_json).unwrap() {
-            ZKMProof::Shrink(proof) => assert_eq!(proof.strategy(), "keccak256-v1"),
-            _ => panic!("not a shrink proof"),
+        for id in fleet_proto::sdk::SHRINK_STRATEGIES {
+            let shrunk = prover
+                .prove(request(&format!("shrunk-{id}"), ProofKind::Compressed, Some(id)))
+                .await
+                .expect(id);
+            match serde_json::from_slice(&shrunk.proof_json).unwrap() {
+                ZKMProof::Shrink(proof) => assert_eq!(proof.strategy(), id),
+                _ => panic!("{id}: not a shrink proof"),
+            }
+            assert_eq!(shrunk.public_values, plain.public_values, "{id}");
+            assert_eq!(shrunk.zkm_version, plain.zkm_version, "{id}");
+            assert_eq!(shrunk.cycles, plain.cycles, "{id}");
         }
-        assert_eq!(shrunk.public_values, plain.public_values);
-        assert_eq!(shrunk.zkm_version, plain.zkm_version);
-        assert_eq!(shrunk.cycles, plain.cycles);
 
         for (job, kind, strategy) in [
             ("unknown", ProofKind::Compressed, "md5-v1"),

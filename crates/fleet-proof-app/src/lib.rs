@@ -777,6 +777,75 @@ mod tests {
         }
     }
 
+    /// Over gRPC: every strategy is submitted, and a bad one is INVALID_ARGUMENT before
+    /// anything is submitted.
+    #[tokio::test]
+    async fn generate_proof_takes_each_shrink_strategy_and_refuses_others() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let namespace = "a".repeat(32);
+        let access = serde_json::json!({ "namespace": namespace });
+        let apps = serde_json::json!([{
+            "name": "prover",
+            "namespace": namespace,
+            "proof": { "elf_id": fleet_proto::ANY_ELF_ID },
+        }]);
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let counter = submitted.clone();
+        let submit = move || {
+            counter.fetch_add(1, SeqCst);
+            async { axum::Json(serde_json::json!({ "status": 1 })) }
+        };
+        let scheduler = axum::Router::new()
+            .route("/access", get(move || async move { axum::Json(access) }))
+            .route("/apps", get(move || async move { axum::Json(apps) }))
+            .route("/apps/prover/jobs", axum::routing::post(submit));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, scheduler).await.unwrap() });
+
+        let storage = tempfile::tempdir().unwrap();
+        let app = ProofAppServer::new(
+            storage.path().into(),
+            namespace,
+            vec![fleet_proto::ANY_ELF_ID.into()],
+            format!("http://{address}/"),
+            "http://127.0.0.1:51011".into(),
+        )
+        .unwrap();
+        let service = ProofAppStageService(Arc::new(app));
+        let generate = |proof_id: &str, strategy: &str, target: stage::Step| {
+            let mut request = Request::new(stage::GenerateProofRequest {
+                proof_id: proof_id.into(),
+                elf_data: b"program".to_vec(),
+                target_step: Some(target as i32),
+                shrink_strategy: Some(strategy.into()),
+                ..Default::default()
+            });
+            let bearer = "Bearer user".parse().unwrap();
+            request.metadata_mut().insert("authorization", bearer);
+            service.generate_proof(request)
+        };
+
+        for id in fleet_proto::sdk::SHRINK_STRATEGIES {
+            let job = format!("job-{id}");
+            let response = generate(&job, id, stage::Step::InAgg).await.expect(id);
+            assert_eq!(response.get_ref().proof_id, job);
+        }
+        let accepted = submitted.load(SeqCst);
+        assert_eq!(accepted, fleet_proto::sdk::SHRINK_STRATEGIES.len());
+
+        for (id, target) in [
+            ("md5-v1", stage::Step::InAgg),
+            ("", stage::Step::InAgg),
+            ("keccak256-v1", stage::Step::InSnark),
+        ] {
+            let error = generate("refused", id, target).await.unwrap_err();
+            let code = error.code();
+            assert_eq!(code, tonic::Code::InvalidArgument, "{id:?}: {error}");
+        }
+        assert_eq!(submitted.load(SeqCst), accepted, "refused yet submitted");
+    }
+
     #[test]
     fn any_program_is_not_mixed_with_programs() {
         // Mixed, it would accept every program yet look each up by its own id.
