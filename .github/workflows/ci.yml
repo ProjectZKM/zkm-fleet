@@ -96,6 +96,8 @@ jobs:
         run: cargo test --locked --no-default-features --lib -p fleet-ziren-node
       - name: Compile the pinned Ziren SDK and CUDA client without starting a prover
         run: cargo check --locked -p fleet-ziren-node --all-targets
+      - name: Test the prover with the mock backend
+        run: cargo test --locked -p fleet-ziren-node --bin fleet-ziren-node
 
   bridge-tests:
     name: Python bridge (${{ matrix.python }})

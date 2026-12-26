@@ -9,7 +9,7 @@ use clap::Parser;
 use fleet_proto::sdk::SubmitProofRequest;
 use fleet_proto::{
     artifacts,
-    fleet::v1::{ProofInputs, ProveRequest},
+    fleet::v1::{ProofInputs, ProofKind, ProveRequest},
     stage::v1::{
         self as stage,
         stage_service_server::{StageService, StageServiceServer},
@@ -350,6 +350,19 @@ impl ProofAppServer {
         let elf_id = self.select_elf(request)?;
         let kind = fleet_proto::sdk::kind_for(request.from_step, request.target_step)
             .map_err(anyhow::Error::msg)?;
+        if let Some(id) = &request.shrink_strategy {
+            let known = fleet_proto::sdk::SHRINK_STRATEGIES;
+            anyhow::ensure!(
+                kind == ProofKind::Compressed,
+                "shrink_strategy needs a compressed proof (target_step InAgg); valid ids: {}",
+                known.join(", ")
+            );
+            anyhow::ensure!(
+                known.contains(&id.as_str()),
+                "unknown shrink_strategy {id:?}; valid ids: {}",
+                known.join(", ")
+            );
+        }
         let elf = if request.elf_data.is_empty() {
             let path = self.storage_root.join("elf").join(&elf_id);
             let bytes = std::fs::read(&path)?;
@@ -383,6 +396,7 @@ impl ProofAppServer {
                 request.receipts.clone()
             },
             kind: kind as i32,
+            shrink_strategy: request.shrink_strategy.clone(),
         };
         let reference = self.store("inputs", &input.encode_to_vec())?;
         Ok(SubmitProofRequest {
@@ -725,6 +739,111 @@ mod tests {
         }
         assert!(app.accepts(&artifacts::hash(b"anything")));
         assert!(!app.accepts(fleet_proto::ANY_ELF_ID));
+    }
+
+    #[test]
+    fn a_shrink_strategy_is_stored_only_for_compressed_proofs() {
+        let storage = tempfile::tempdir().unwrap();
+        let app = any_app(storage.path());
+        let prepare = |strategy: Option<&str>, target: stage::Step| {
+            app.prepare(&stage::GenerateProofRequest {
+                proof_id: "job".into(),
+                elf_data: b"program".to_vec(),
+                target_step: Some(target as i32),
+                shrink_strategy: strategy.map(Into::into),
+                ..Default::default()
+            })
+        };
+        let stored = |strategy| {
+            let metadata = prepare(strategy, stage::Step::InAgg).unwrap();
+            let input = metadata.inputs.input.as_ref().unwrap();
+            let bytes = artifacts::read(input, storage.path(), artifacts::MAX_INPUT).unwrap();
+            ProveRequest::decode(bytes.as_slice()).unwrap()
+        };
+        for id in fleet_proto::sdk::SHRINK_STRATEGIES {
+            let input = stored(Some(id));
+            assert_eq!(input.shrink_strategy.as_deref(), Some(id));
+            assert_eq!(input.kind, ProofKind::Compressed as i32);
+        }
+        assert_eq!(stored(None).shrink_strategy, None);
+
+        for (id, target) in [
+            ("md5-v1", stage::Step::InAgg),
+            ("", stage::Step::InAgg),
+            ("keccak256-v1", stage::Step::InSnark),
+        ] {
+            let error = prepare(Some(id), target).unwrap_err().to_string();
+            assert!(error.contains("keccak256-v1, sha256-v1, blake3-v1"), "{id}: {error}");
+        }
+    }
+
+    /// Over gRPC: every strategy is submitted, and a bad one is INVALID_ARGUMENT before
+    /// anything is submitted.
+    #[tokio::test]
+    async fn generate_proof_takes_each_shrink_strategy_and_refuses_others() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let namespace = "a".repeat(32);
+        let access = serde_json::json!({ "namespace": namespace });
+        let apps = serde_json::json!([{
+            "name": "prover",
+            "namespace": namespace,
+            "proof": { "elf_id": fleet_proto::ANY_ELF_ID },
+        }]);
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let counter = submitted.clone();
+        let submit = move || {
+            counter.fetch_add(1, SeqCst);
+            async { axum::Json(serde_json::json!({ "status": 1 })) }
+        };
+        let scheduler = axum::Router::new()
+            .route("/access", get(move || async move { axum::Json(access) }))
+            .route("/apps", get(move || async move { axum::Json(apps) }))
+            .route("/apps/prover/jobs", axum::routing::post(submit));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, scheduler).await.unwrap() });
+
+        let storage = tempfile::tempdir().unwrap();
+        let app = ProofAppServer::new(
+            storage.path().into(),
+            namespace,
+            vec![fleet_proto::ANY_ELF_ID.into()],
+            format!("http://{address}/"),
+            "http://127.0.0.1:51011".into(),
+        )
+        .unwrap();
+        let service = ProofAppStageService(Arc::new(app));
+        let generate = |proof_id: &str, strategy: &str, target: stage::Step| {
+            let mut request = Request::new(stage::GenerateProofRequest {
+                proof_id: proof_id.into(),
+                elf_data: b"program".to_vec(),
+                target_step: Some(target as i32),
+                shrink_strategy: Some(strategy.into()),
+                ..Default::default()
+            });
+            let bearer = "Bearer user".parse().unwrap();
+            request.metadata_mut().insert("authorization", bearer);
+            service.generate_proof(request)
+        };
+
+        for id in fleet_proto::sdk::SHRINK_STRATEGIES {
+            let job = format!("job-{id}");
+            let response = generate(&job, id, stage::Step::InAgg).await.expect(id);
+            assert_eq!(response.get_ref().proof_id, job);
+        }
+        let accepted = submitted.load(SeqCst);
+        assert_eq!(accepted, fleet_proto::sdk::SHRINK_STRATEGIES.len());
+
+        for (id, target) in [
+            ("md5-v1", stage::Step::InAgg),
+            ("", stage::Step::InAgg),
+            ("keccak256-v1", stage::Step::InSnark),
+        ] {
+            let error = generate("refused", id, target).await.unwrap_err();
+            let code = error.code();
+            assert_eq!(code, tonic::Code::InvalidArgument, "{id:?}: {error}");
+        }
+        assert_eq!(submitted.load(SeqCst), accepted, "refused yet submitted");
     }
 
     #[test]

@@ -139,6 +139,14 @@ type Control =
 
 type Outcome = Result<(u64, u64, Option<ProofOutputs>), tonic::Status>;
 
+/// Waits before asking for the next job once a result is acknowledged: the scheduler places it
+/// just after. Then the usual heartbeat period.
+const NEXT_JOB_WAITS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+];
+
 /// All scheduler connections originate here. Proof work runs separately so it cannot block
 /// health and ownership heartbeats.
 async fn control_loop(args: ProverArgs, token: String, node: Arc<prover::ZirenProver>) -> anyhow::Result<()> {
@@ -181,6 +189,7 @@ async fn control_loop(args: ProverArgs, token: String, node: Arc<prover::ZirenPr
     let mut period = Duration::from_secs(5);
     let mut working: Option<(Assignment, tokio::task::JoinHandle<Outcome>)> = None;
     let mut pending: Option<(Assignment, Outcome)> = None;
+    let mut next_job_waits = [].iter();
     loop {
         if node_id.is_none() {
             let mut request = tonic::Request::new(RegisterRequest {
@@ -249,12 +258,14 @@ async fn control_loop(args: ProverArgs, token: String, node: Arc<prover::ZirenPr
                         .is_some_and(|(a, _)| a.lease == r.completed_lease)
                     {
                         pending = None;
+                        next_job_waits = NEXT_JOB_WAITS.iter();
                     }
                     if working.is_none() && pending.is_none() {
                         if let Some(assignment) = r.assignment {
                             tracing::info!(job = %assignment.job_id, lease = %assignment.lease, "accepted assignment");
                             let task = tokio::spawn(execute(assignment.clone(), args.app_storage_root.clone(), node.clone()));
                             working = Some((assignment, task));
+                            next_job_waits = [].iter();
                         }
                     }
                 }
@@ -263,6 +274,7 @@ async fn control_loop(args: ProverArgs, token: String, node: Arc<prover::ZirenPr
                 }
             }
         }
+        let wait = next_job_waits.next().copied().unwrap_or(period);
         tokio::select! {
             result = async {
                 match working.as_mut() {
@@ -273,7 +285,7 @@ async fn control_loop(args: ProverArgs, token: String, node: Arc<prover::ZirenPr
                 let (assignment, _) = working.take().unwrap();
                 pending = Some((assignment, result.unwrap_or_else(|e| Err(tonic::Status::internal(e.to_string())))));
             },
-            _ = tokio::time::sleep(period) => {},
+            _ = tokio::time::sleep(wait) => {},
             _ = tokio::signal::ctrl_c() => {
                 if let Some(id) = node_id { let _ = client.deregister(DeregisterRequest { node_id: id }).await; }
                 return Ok(());
@@ -334,5 +346,98 @@ async fn execute(execution: Assignment, storage_root: Option<std::path::PathBuf>
             other => tracing::error!(job = %execution.job_id, error = ?other, "proof output write failed; retaining proof and reservation"),
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleet_proto::fleet::v1::{
+        control_service_server::{ControlService, ControlServiceServer},
+        DeregisterResponse, HeartbeatResponse, RegisterResponse,
+    };
+    use parking_lot::Mutex;
+    use std::time::Instant;
+    use tonic::{Request, Response, Status};
+
+    /// Long enough that only the waits after a proof can bring a heartbeat within the test.
+    const PERIOD: u32 = 60;
+
+    /// Gives job `1`, then job `2` on the second request after `1` is acknowledged, then none.
+    #[derive(Clone, Default)]
+    struct FakeScheduler {
+        /// When each heartbeat came, and the job it completed.
+        beats: Arc<Mutex<Vec<(Instant, String)>>>,
+    }
+
+    #[tonic::async_trait]
+    impl ControlService for FakeScheduler {
+        async fn register(&self, _: Request<RegisterRequest>) -> Result<Response<RegisterResponse>, Status> {
+            Ok(Response::new(RegisterResponse {
+                node_id: "n".into(),
+                heartbeat_secs: PERIOD,
+            }))
+        }
+
+        async fn heartbeat(&self, r: Request<HeartbeatRequest>) -> Result<Response<HeartbeatResponse>, Status> {
+            let done = r.into_inner().completion.and_then(|c| c.assignment).unwrap_or_default();
+            let mut beats = self.beats.lock();
+            beats.push((Instant::now(), done.job_id));
+            let since_first = beats.iter().position(|(_, job)| job == "1").map(|at| beats.len() - 1 - at);
+            let next = match (beats.len(), since_first) {
+                (1, _) => Some("1"),
+                (_, Some(2)) => Some("2"),
+                _ => None,
+            };
+            Ok(Response::new(HeartbeatResponse {
+                known: true,
+                // Without inputs it fails at once, which ends a job as a proof does.
+                assignment: next.map(|job| Assignment {
+                    job_id: job.into(),
+                    lease: job.into(),
+                    ..Default::default()
+                }),
+                completed_lease: done.lease,
+            }))
+        }
+
+        async fn deregister(&self, _: Request<DeregisterRequest>) -> Result<Response<DeregisterResponse>, Status> {
+            Ok(Response::new(DeregisterResponse {}))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_job_is_followed_by_the_next_without_waiting_a_heartbeat() {
+        let scheduler = FakeScheduler::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ControlServiceServer::new(scheduler.clone()))
+                .serve(address),
+        );
+        while tokio::net::TcpStream::connect(address).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Without this the SDK's mock takes minutes to start (see `prover::tests`).
+        std::env::set_var("ZIREN_PREWARM_BANDS", "");
+        let args = ProverArgs::parse_from([
+            "node", "--name", "n", "--backend", "mock", "--cluster-token-file", "unused",
+            "--scheduler", &format!("http://{address}"),
+        ]);
+        let node = Arc::new(prover::ZirenProver::start(&args).await.unwrap());
+        let control = tokio::spawn(control_loop(args, "token".into(), node));
+
+        // Every wait after job 2, and time for one more heartbeat were there one.
+        tokio::time::sleep(NEXT_JOB_WAITS.iter().sum::<Duration>() * 2 + Duration::from_secs(2)).await;
+        control.abort();
+        let beats = scheduler.beats.lock();
+        let jobs: Vec<&str> = beats.iter().map(|(_, job)| job.as_str()).collect();
+        // Job 1 given; done; asked twice; job 2 done; asked three times, then the usual period.
+        assert_eq!(jobs, ["", "1", "", "", "2", "", "", ""]);
+        for (asked, wait) in beats[4..].windows(2).zip(NEXT_JOB_WAITS) {
+            assert!(asked[1].0 - asked[0].0 >= wait, "asked again too soon");
+        }
     }
 }
