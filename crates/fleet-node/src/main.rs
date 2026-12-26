@@ -415,6 +415,13 @@ async fn serve_log(
     }
 }
 
+/// The storage handler stops at the first root that does not exist, so those go last: one
+/// app's missing root must not hide the others' proofs.
+fn existing_first(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    roots.sort_by_key(|root| !root.is_dir());
+    roots
+}
+
 async fn fetch_proof(
     http: reqwest::Client,
     scheduler: &str,
@@ -431,7 +438,7 @@ async fn fetch_proof(
     );
     let mut command = tokio::process::Command::new(binary);
     command.arg("fetch-artifact");
-    for root in roots {
+    for root in existing_first(roots) {
         command.arg("--storage-root").arg(root);
     }
     command
@@ -581,6 +588,15 @@ async fn sync_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_storage_roots_go_last() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (a.path().to_path_buf(), b.path().to_path_buf());
+        let gone = a.join("gone");
+        let roots = vec![gone.clone(), a.clone(), b.clone()];
+        assert_eq!(existing_first(roots), [a, b, gone]);
+    }
 
     #[test]
     fn a_replicas_or_pods_reported_node_log_is_found_by_its_name() {
