@@ -21,7 +21,7 @@ mod openshell;
 use std::future::IntoFuture;
 use std::sync::Arc;
 
-use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 use fleet_proto::fleet::v1::control_service_server::ControlServiceServer;
@@ -42,8 +42,8 @@ async fn terminated() {
 
 /// Starts every listener and the dispatcher; returns when one of them stops, or after a
 /// graceful stop on SIGTERM: listeners close, waits for nodes end, and other calls in flight
-/// have `DRAIN` to finish. The listeners open before the records load, so a call made
-/// meanwhile waits for its answer instead of being refused.
+/// and the embedded OpenShell gateway have `DRAIN` to finish. The listeners open before the
+/// records load, so a call made meanwhile waits for its answer instead of being refused.
 pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     let cluster_token = fleet_proto::load_token(&cfg.cluster_token_file)?;
     let explorer_names = explorer::names_key(&cluster_token);
@@ -87,13 +87,8 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         "scheduler state loaded"
     );
 
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let stopping = move || {
-        let mut rx = stop_rx.clone();
-        async move {
-            let _ = rx.wait_for(|stop| *stop).await;
-        }
-    };
+    let stop = CancellationToken::new();
+    let stopping = || stop.clone().cancelled_owned();
     let workloads = Arc::new(workloads::WorkloadController::new(
         fleet.clone(),
         cluster_token.clone(),
@@ -164,12 +159,13 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         std::future::pending::<()>().await;
     };
     let openshell_cfg = cfg.policy_gateway.as_ref().and_then(|p| p.openshell.as_ref()).cloned();
-    let compute_loop = async move {
-        match openshell_cfg {
-            // The gateway lives as long as the scheduler: the select below drops it on exit.
-            Some(o) => openshell::run_gateway(compute_controller, o).await,
-            None => std::future::pending().await,
+    let gateway_stop = stop.clone();
+    // It ends only once the scheduler stops, so it is waited for with the servers.
+    let gateway_task = async move {
+        if let Some(o) = openshell_cfg {
+            openshell::run_gateway(compute_controller, o, gateway_stop).await;
         }
+        anyhow::Ok(())
     };
     let receipt_loop = async move {
         if let Some(policy) = policy { policy.receipt_loop().await; }
@@ -189,11 +185,12 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
     }
     let dispatch_loop = tokio::spawn(workloads.dispatch_loop());
     let f = fleet.clone();
+    let stop_all = stop.clone();
     tokio::spawn(async move {
         terminated().await;
         f.stop_dispatching();
         tracing::info!("stopping: finishing calls in flight");
-        let _ = stop_tx.send(true);
+        stop_all.cancel();
     });
     let drained = stopping();
     let cut = async move {
@@ -204,7 +201,8 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         tokio::try_join!(
             anyhow_of(control_task),
             http_task,
-            explorer_task
+            explorer_task,
+            gateway_task
         )?;
         tracing::info!("stopped");
         anyhow::Ok(())
@@ -217,7 +215,6 @@ pub async fn serve(cfg: config::SchedulerConfig) -> anyhow::Result<()> {
         _ = receipt_loop => anyhow::bail!("policy receipt worker stopped"),
         _ = launch_loop => anyhow::bail!("OpenShell launch worker stopped"),
         _ = readiness_loop => anyhow::bail!("OpenShell readiness observer stopped"),
-        _ = compute_loop => anyhow::bail!("OpenShell compute extension stopped"),
     }
     Ok(())
 }

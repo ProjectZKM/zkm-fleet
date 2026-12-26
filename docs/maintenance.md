@@ -19,7 +19,7 @@ to report the node READY with a heartbeat newer than the restart, and the matchi
 export FLEET_PREFIX=/path/to/control/install FLEET_NODE_SSH=gpu-1   # or ~/.config/zkm-fleet/ctl.env
 export FLEET_NODE_PREFIX=/path/to/node/install                      # default ~/app/fleet
 deploy/fleet-ctl.sh status                       # control services, health, nodes and apps
-deploy/fleet-ctl.sh -n scheduler upgrade v0.2.61  # -n prints every step and changes nothing
+deploy/fleet-ctl.sh -n scheduler upgrade v0.2.62  # -n prints every step and changes nothing
 ```
 
 ### Control host
@@ -40,7 +40,7 @@ The scheduler and MCP run in Docker Compose from the release's GHCR image
 (`ghcr.io/projectzkm/zkm-fleet-scheduler:VERSION`); only `fleetctl` is a host binary.
 
 ```bash
-deploy/fleet-ctl.sh scheduler upgrade v0.2.61
+deploy/fleet-ctl.sh scheduler upgrade v0.2.62
 ```
 
 It downloads the release package and checks its SHA-256, pulls the image (a missing
@@ -61,7 +61,8 @@ flight 10 seconds. The packaged HTTPS gateway tries a call that never reached th
 again for up to about 20 seconds, and so does `fleetctl` for 15; `fleetctl` also repeats a
 call answered with `Retry-After`, but for a POST. A call still in flight after the 10
 seconds is cut, such as a large upload, and connections through the embedded OpenShell
-gateway are made again. A POST, PUT or DELETE sent at the very moment the old scheduler
+gateway are made again: it ends its sessions first, so a sandbox shows as provisioning
+until its supervisor is back. A POST, PUT or DELETE sent at the very moment the old scheduler
 closes its port can still get a 503: nothing tells whether it ran, so the gateway does not
 repeat it. A site whose own HTTPS server cannot retry, such as nginx, holds calls by passing
 them to the packaged gateway instead of the scheduler.
@@ -121,7 +122,7 @@ stop existing workloads automatically.
 ### Execution node
 
 ```bash
-deploy/fleet-ctl.sh node upgrade v0.2.61
+deploy/fleet-ctl.sh node upgrade v0.2.62
 # or from a local build of the same revision:
 deploy/fleet-ctl.sh node upgrade target/release/fleet-node bridge \
   target/release/fleet-proof-app deploy
@@ -299,7 +300,7 @@ Build from the release's revision and name the release, so the agent reports it 
 `fleetctl node`'s VERSION column (`-` otherwise):
 
 ```bash
-FLEET_VERSION=0.2.61 cargo build --locked --release \
+FLEET_VERSION=0.2.62 cargo build --locked --release \
   -p fleet-scheduler -p fleetctl -p fleet-mcp -p fleet-node -p fleet-proof-app
 ```
 

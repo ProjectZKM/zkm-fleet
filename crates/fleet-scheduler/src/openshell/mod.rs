@@ -953,11 +953,16 @@ impl openshell_server::ComputeDriverFactory for EmbeddedDriver {
 /// gateway forwards only the block named after its active driver.
 pub(crate) const EMBEDDED_DRIVER: &str = "docker";
 
-/// Runs the OpenShell gateway in this process for as long as the scheduler, with what its
+/// Runs the OpenShell gateway in this process until `stopping`, with what its
 /// runtime extensions need on this host beside it. A gateway that stops or cannot start (it
 /// fails to start when it cannot describe a middleware it registers) is started again after
-/// a pause; the rest of the scheduler keeps running meanwhile.
-pub(crate) async fn run_gateway(c: Arc<WorkloadController>, cfg: crate::config::OpenShellConfig) {
+/// a pause; the rest of the scheduler keeps running meanwhile. On `stopping` it ends its
+/// supervisors' sessions and records that before this returns.
+pub(crate) async fn run_gateway(
+    c: Arc<WorkloadController>,
+    cfg: crate::config::OpenShellConfig,
+    stopping: tokio_util::sync::CancellationToken,
+) {
     // The shim serves the extensions with tonic's TLS server, which takes rustls's
     // process-wide provider; this process links more than one, so none is chosen for it.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -976,16 +981,25 @@ pub(crate) async fn run_gateway(c: Arc<WorkloadController>, cfg: crate::config::
                     .await
                     .map_err(|e| anyhow::anyhow!("OpenShell gateway extensions: {e}"))?;
             }
-            serve_embedded(c.clone(), cfg.embedded_args.clone(), Box::pin(std::future::pending())).await
+            serve_embedded(c.clone(), cfg.embedded_args.clone(), Box::pin(stopping.clone().cancelled_owned())).await
         }
         .await;
+        if stopping.is_cancelled() {
+            if let Err(e) = ended {
+                tracing::warn!("stopping the embedded OpenShell gateway: {e:#}");
+            }
+            return;
+        }
         match ended {
             Ok(()) => tracing::error!("embedded OpenShell gateway stopped"),
             Err(e) => tracing::error!("embedded OpenShell gateway: {e:#}"),
         }
         let pause = pauses.after(began.elapsed());
         tracing::warn!(?pause, "starting the embedded OpenShell gateway again");
-        tokio::time::sleep(pause).await;
+        tokio::select! {
+            _ = tokio::time::sleep(pause) => {}
+            _ = stopping.cancelled() => return,
+        }
     }
 }
 
