@@ -31,4 +31,5 @@ jobs:
           REGISTRY_TOKEN: ${{ github.token }}
         run: |
           echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE"
+          # The registry sometimes ends a push with "unknown blob"; the next one completes it.
+          docker push "$IMAGE" || { sleep 15; docker push "$IMAGE"; } || { sleep 60; docker push "$IMAGE"; }
