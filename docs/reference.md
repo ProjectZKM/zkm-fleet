@@ -699,7 +699,7 @@ replicas on different machines. Fleet keeps admission, quotas, placement, retrie
 execution leases, and stores no proof inputs or outputs.
 
 The workspace builds with one Ziren commit: the workspace `Cargo.toml` follows Ziren's
-`main` branch, and `Cargo.lock` fixes the commit, `525df923` (Ziren `v2.2.0`, with
+`main` branch, and `Cargo.lock` fixes the commit, `3080fe1e` (Ziren `v2.2.0`, with
 the network prover's compact shrink, Ziren #639); `trusted-shim`'s receipt verifier is at the same
 commit, since one Ziren links into a build. Moving to another commit is
 `cargo update -p zkm-sdk --precise COMMIT` with a GPU image of that commit. `deploy/build-proof-image.sh`
