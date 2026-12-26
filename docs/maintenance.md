@@ -61,7 +61,8 @@ flight 10 seconds. The packaged HTTPS gateway tries a call that never reached th
 again for up to about 20 seconds, and so does `fleetctl` for 15; `fleetctl` also repeats a
 call answered with `Retry-After`, but for a POST. A call still in flight after the 10
 seconds is cut, such as a large upload, and connections through the embedded OpenShell
-gateway are made again. A POST, PUT or DELETE sent at the very moment the old scheduler
+gateway are made again: it ends its sessions first, so a sandbox shows as provisioning
+until its supervisor is back. A POST, PUT or DELETE sent at the very moment the old scheduler
 closes its port can still get a 503: nothing tells whether it ran, so the gateway does not
 repeat it. A site whose own HTTPS server cannot retry, such as nginx, holds calls by passing
 them to the packaged gateway instead of the scheduler.

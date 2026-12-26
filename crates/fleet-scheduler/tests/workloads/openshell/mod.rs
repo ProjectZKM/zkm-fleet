@@ -826,7 +826,8 @@ fn a_gateway_that_keeps_failing_is_started_again_less_and_less_often() {
 /// address, so each supervisor reaches its own node's. The gateway, which reaches no node,
 /// describes it when it starts from the shim's manifest server beside it, which
 /// `run_gateway` starts from the scheduler's `extensions`. Without that server the gateway
-/// cannot start, and the scheduler keeps starting it again instead of stopping.
+/// cannot start, and the scheduler keeps starting it again instead of stopping. Told to
+/// stop, `run_gateway` ends, whether the gateway runs or waits to start again.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_gateway_describes_a_node_local_middleware_from_beside_it() {
     let (dir, c, _report, _policy, _request) = policy_setup_with_inventory("openshell", |_| {}).await;
@@ -878,12 +879,13 @@ async fn the_gateway_describes_a_node_local_middleware_from_beside_it() {
     let url = format!("http://127.0.0.1:{health}/healthz");
     let healthy = || async { http.get(&url).send().await.is_ok_and(|r| r.status() == 200) };
 
-    let without = tokio::spawn(crate::openshell::run_gateway(c.clone(), cfg(BTreeMap::new())));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let without = tokio::spawn(crate::openshell::run_gateway(c.clone(), cfg(BTreeMap::new()), stop.clone()));
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert!(!without.is_finished(), "the scheduler would stop with its gateway");
     assert!(!healthy().await, "a gateway that cannot describe its middleware started");
-    without.abort();
-    let _ = without.await;
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), without).await.expect("it stops between starts").unwrap();
 
     let manifest = json!({
         "listen": format!("127.0.0.1:{middleware}"),
@@ -893,8 +895,9 @@ async fn the_gateway_describes_a_node_local_middleware_from_beside_it() {
         "tls_cert_file": path("middleware.pem"),
         "tls_key_file": path("middleware.key"),
     });
+    let stop = tokio_util::sync::CancellationToken::new();
     let with = tokio::spawn(crate::openshell::run_gateway(c.clone(),
-        cfg(BTreeMap::from([("mandate-v2".to_string(), manifest)]))));
+        cfg(BTreeMap::from([("mandate-v2".to_string(), manifest)])), stop.clone()));
     let mut up = false;
     for _ in 0..300 {
         if healthy().await { up = true; break; }
@@ -902,8 +905,8 @@ async fn the_gateway_describes_a_node_local_middleware_from_beside_it() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(up, "the gateway never started with the middleware's manifest beside it");
-    with.abort();
-    let _ = with.await;
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), with).await.expect("a running gateway stops").unwrap();
 }
 
 /// The OpenShell gateway runs inside the scheduler, with Fleet's driver in-process:
