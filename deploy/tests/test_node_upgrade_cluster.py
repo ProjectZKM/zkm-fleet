@@ -79,9 +79,10 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
             log=open(root/(name+'.log'),'w');logs.append(log)
             process=subprocess.Popen([str(x) for x in command],stdout=log,stderr=log,env=env)
             processes.append(process);return process
-        def unit(name, command, env):
+        def unit(name, command, env, kill='control-group'):
             text='[Unit]\nDescription=Isolated Fleet upgrade acceptance\n[Service]\nType=simple\n'
-            text+=f'User={os.getuid()}\nKillMode=control-group\nTimeoutStopSec=30\n'
+            text+=f'User={os.getuid()}\nKillMode={kill}\nTimeoutStopSec=30\n'
+            text+='Restart=on-failure\nRestartSec=1\n' if kill=='process' else ''
             text+='ExecStart='+ ' '.join(json.dumps(str(x)) for x in command)+'\n'
             for key,value in env.items():text+='Environment='+json.dumps(key+'='+value)+'\n'
             path=write(name,text)
@@ -138,7 +139,7 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
                 'shim_daemon':True,'shim_network':{'gateway_url':gateway,'relay_url':relay.replace('http:','ws:'),
                 'token_file':str(node_file),'public_key_file':str(public),'issuer':'upgrade-test'},'apps':[]}))
             batches=write('batches.yaml','batches: {}\n')
-            unit(shim_unit,[shim_bin,'--serve','--state-dir',state,'--node-id',socket.gethostname()],{})
+            unit(shim_unit,[shim_bin,'--serve','--state-dir',state,'--node-id',socket.gethostname()],{},'process')
             wait(lambda:Path(state,'control.sock').exists())
             shim_pid=pid(shim_unit)
             node_args=[prefix/'bin/fleet-node','--scheduler',f'http://127.0.0.1:{control}',
@@ -223,6 +224,21 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
             assert (after['Id'],after['State']['Pid'],after['State']['StartedAt'])==(before['Id'],before['State']['Pid'],before['State']['StartedAt'])
             assert http(path,admin)['runtime_instances'][0]['execution']==execution
             assert claims()==reservations
+            assert http(base+'/jobs','business-key',headers=headers)==[1]
+            # The shim itself restarts with the agent running: its connections are in
+            # processes that the next shim takes over.
+            for action in ['restart','kill --signal=KILL --kill-whom=main']:
+                shim_pid=pid(shim_unit);seen=len(events)
+                subprocess.run(['sudo','-n','systemctl',*action.split(),shim_unit],check=True)
+                deadline=time.monotonic()+8
+                while time.monotonic()<deadline:
+                    assert not errors,errors
+                    echo_ws();time.sleep(.2)
+                assert pid(shim_unit) not in (0,shim_pid) and len(events)>seen+20
+                assert shim.daemon_call(state,socket.gethostname(),{'operation':'inspect','execution':execution})['state']=='ready'
+            after=inspect(status['runtime_id'])
+            assert after['State']['StartedAt']==before['State']['StartedAt']
+            assert http(path,admin)['runtime_instances'][0]['execution']==execution
             assert http(base+'/jobs','business-key',headers=headers)==[1]
             # An incompatible candidate cannot stop the node or affect traffic.
             incompatible=root/'incompatible';(incompatible/'fleet_bridge').mkdir(parents=True)
