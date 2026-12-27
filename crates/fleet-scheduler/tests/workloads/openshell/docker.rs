@@ -232,6 +232,7 @@ async fn startup(mode: Mode) {
                         ),
                     }),
                     disks: None,
+                    connector: None,
                 },
                 shutdown,
             )

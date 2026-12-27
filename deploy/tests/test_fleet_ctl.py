@@ -318,6 +318,73 @@ def test_upgrade_stages_the_release_runtime_without_selecting_or_restarting_it(t
     assert (prefix / "deploy/install-node-services.sh").read_text() == (ROOT / "deploy/install-node-services.sh").read_text()
 
 
+@pytest.fixture
+def shim_node(tmp_path):
+    """A node with three staged shims, the newest broken, whose stand-in systemctl runs the
+    one apps.yaml selects."""
+    import hashlib
+    prefix, commands = node_fixture(tmp_path)
+    unit, program, pid = f"test-shim-{os.getpid()}.service", Path("/bin/sleep").read_bytes(), tmp_path / "pid"
+    staged = []
+    for age, name in enumerate(["old", "new", "broken"]):
+        content = program + name.encode()
+        path = prefix / "libexec/trusted-shim" / hashlib.sha256(content).hexdigest() / "trusted-shim-runtime"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(content)
+        path.chmod(0o755)
+        os.utime(path, (1000 + age, 1000 + age))
+        staged.append(path)
+    apps = prefix / "etc/apps.yaml"
+    apps.write_text(f'# mine\nshim_binary: "{staged[0]}"\nshim_daemon: true\napps: []\n')
+    apps.chmod(0o640)
+    services = prefix / "libexec/node-services" / unit
+    services.parent.mkdir()
+    services.write_text("[Service]\nKillMode=control-group\n")
+    executable(commands / "systemctl", f'''case "$*" in
+  "show --property=KillMode --value {unit}") sed -n s/^KillMode=//p {services} ;;
+  "show --property=MainPID --value {unit}") cat {pid} ;;
+  "restart {unit}") [ ! -f {pid} ] || kill "$(cat {pid})"
+    "$(sed -n 's/^shim_binary: "\\(.*\\)"$/\\1/p' {apps})" 60 > /dev/null 2>&1 & echo $! > {pid}; sleep .2 ;;
+esac
+''')
+    executable(prefix / "venv/bin/python", f"! grep -q {staged[2].parent.name} {apps}\n")
+    env = {**os.environ, "PATH": f"{commands}:{os.environ['PATH']}", "FLEET_PREFIX": str(prefix), "FLEET_NODE_SSH": "",
+           "FLEET_CTL_ENV": str(tmp_path / "none.env"), "FLEET_ETC": str(prefix / "etc"), "FLEET_SHIM_UNIT": unit}
+    yield staged, apps, services, pid, env
+    if pid.exists():
+        subprocess.run(["kill", pid.read_text().strip()])
+
+
+def test_node_shim_switches_and_goes_back(shim_node):
+    (old, new, _), apps, services, pid, env = shim_node
+    before = apps.read_text()
+    dry = ctl(env, "-n", "node", "shim", new.parent.name)
+    assert dry.returncode == 0 and apps.read_text() == before and not pid.exists(), dry.stderr
+    result = ctl(env, "node", "shim", new.parent.name)
+    assert result.returncode == 0, result.stderr
+    assert apps.read_text() == before.replace(str(old), str(new)) and apps.stat().st_mode & 0o777 == 0o640
+    assert os.readlink(f"/proc/{pid.read_text().strip()}/exe") == str(new)
+    assert "KillMode=process\n" in services.read_text()
+    assert f"node shim {old.parent.name}" in result.stdout
+    assert ctl(env, "node", "shim", old.parent.name).returncode == 0 and apps.read_text() == before
+
+
+def test_a_shim_that_fails_its_check_is_switched_back(shim_node):
+    (old, _, broken), apps, _, pid, env = shim_node
+    before = apps.read_text()
+    result = ctl(env, "node", "shim")  # the newest staged one
+    assert result.returncode != 0 and broken.parent.name in result.stderr and "previous shim again" in result.stderr
+    assert apps.read_text() == before and os.readlink(f"/proc/{pid.read_text().strip()}/exe") == str(old)
+
+
+def test_a_shim_with_another_checksum_is_refused(shim_node):
+    (_, new, _), apps, _, pid, env = shim_node
+    new.write_bytes(b"changed")
+    result = ctl(env, "node", "shim", new.parent.name)
+    assert result.returncode != 0 and "checksum" in result.stderr and not pid.exists()
+    assert ctl(env, "node", "shim", "0" * 64).returncode != 0
+
+
 def test_a_runtime_that_cannot_be_staged_stops_the_upgrade_before_the_agent(tmp_path):
     prefix, commands, candidate, newbin, calls, env = checked_node(tmp_path)
     scripts = release_scripts(tmp_path)

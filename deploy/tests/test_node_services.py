@@ -55,7 +55,8 @@ def test_runtime_install_is_idempotent_and_never_restarts_services(services):
     assert len(list(capture.glob('*.service')))==2
     for unit in capture.glob('*.service'):
         text=unit.read_text()
-        assert 'KillMode=control-group' in text and 'StartLimitIntervalSec=0' in text
+        kill='process' if 'shim' in unit.name else 'control-group'
+        assert f'KillMode={kill}\n' in text and 'StartLimitIntervalSec=0' in text
         assert 'PartOf=' not in text and 'BindsTo=' not in text
     assert 'shim-start.sh' in (capture/'zkm-fleet-shim.service').read_text()
     assert 'Wants=zkm-fleet-shim.service\nAfter=zkm-fleet-shim.service' in (capture/'zkm-fleet-node.service').read_text()

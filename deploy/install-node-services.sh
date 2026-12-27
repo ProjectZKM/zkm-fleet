@@ -38,6 +38,7 @@ finally: os.close(fd)
 PY
     TEMP=
   fi
+  touch "$dest" # the last one staged is the newest: fleet-ctl node shim selects it
   PINNED=$dest
 }
 # Stage the shim and the bundled Chisel helper only, setting DEST to the shim's copy. Selecting
@@ -162,12 +163,15 @@ for name,description,script in [
     ('node','Fleet node control agent','node-start.sh'),
 ]:
     ordering='Wants=zkm-fleet-shim.service\nAfter=zkm-fleet-shim.service\n' if name=='node' else ''
+    # The shim leaves its applications' connections to the next one, so systemd must not end them.
+    kill='process' if name=='shim' else 'control-group'
     text=(f'[Unit]\nDescription={description}\nAfter=network-online.target\nStartLimitIntervalSec=0\n{ordering}'
         f'\n[Service]\nType=simple\nUser={user}\nEnvironment={q("FLEET_ENV="+etc+"/watchdog.env")}\n'
-        f'ExecStart=/bin/bash {q(prefix+"/deploy/"+script)}\nKillMode=control-group\n'
+        f'ExecStart=/bin/bash {q(prefix+"/deploy/"+script)}\nKillMode={kill}\n'
         'TimeoutStopSec=180\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n')
-    Path(stage,f'zkm-fleet-{name}.service.legacy').write_text(text)
-    Path(stage,f'zkm-fleet-{name}.service.initial').write_text(text.replace('StartLimitIntervalSec=0\n',''))
+    old=text.replace('KillMode=process','KillMode=control-group')
+    Path(stage,f'zkm-fleet-{name}.service.legacy').write_text(old)
+    Path(stage,f'zkm-fleet-{name}.service.initial').write_text(old.replace('StartLimitIntervalSec=0\n',''))
     Path(stage,f'zkm-fleet-{name}.service').write_text('# Managed by zkm-fleet install-node-services\n'+text)
 PY
 for unit in "$STAGE/"*.service; do
