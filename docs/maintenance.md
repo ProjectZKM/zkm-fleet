@@ -178,7 +178,8 @@ there, so the ssh user needs passwordless sudo.
 These commands do not change the configured shim executable, restart its service,
 release the ledger's claims, or change allocation/lease/generation identities.
 Do not add `PartOf=zkm-fleet-node.service` or `BindsTo` from the shim to the node;
-keep separate cgroups with normal `KillMode=control-group` cleanup.
+keep separate cgroups. The shim's unit has `KillMode=process`: each Docker application's
+connections run in a process of their own that the next shim takes over.
 
 During the brief agent restart, scheduling/control operations can be unavailable.
 Existing runtime streams continue through shim and the relay. Registration leases
@@ -191,16 +192,30 @@ operations and must not be bundled into this restart.
 ClawUp's Fleet adapter requires shim's authenticated `GET /logs?tail=N`
 management endpoint. The release bundle includes that implementation. `node upgrade`
 and a re-install only stage a new shim binary under `libexec/trusted-shim/<sha256>/`
-and print its path; neither switches an already running shim. Switching to it, with
-the tunnel helper staged beside it, keeps running workloads up: stop
-`zkm-fleet-node.service` and `zkm-fleet-shim.service`, set `shim_binary` and
-`shim_network.tunnel_binary` in the existing `apps.yaml` to the staged executables,
-start the shim service, run the shim check, then start the agent. The new shim takes
-over the executions in the same `shim_state_dir` and `shim_daemon` mode, the agent
-moves each allocation record to it, and routes return once the shim reconnects. Another
-`shim_state_dir` or `shim_daemon` mode is another shim's executions: drain the node
-and confirm cleanup before changing either. Run the check from the bridge directory
-so the current bridge code runs:
+and print its path; neither switches an already running shim. Switch to the last one
+staged with:
+
+```bash
+deploy/fleet-ctl.sh -n node shim   # prints what it would change
+deploy/fleet-ctl.sh node shim
+```
+
+It selects the shim in `apps.yaml`, restarts only `zkm-fleet-shim.service` and checks it.
+A shim that does not start or pass the check is switched back. The agent and the
+containers keep running, and so do the streams of Docker applications. `node shim SHA256`
+selects another staged shim, and going back is the same command with the previous one's
+hash, which it prints.
+
+These streams are interrupted, and connect again within about 30 seconds: every
+application's the first time a node leaves a shim older than trusted-shim#69, and
+policy-bound and TEE applications' at every switch. A connection keeps the program it was
+started with until its application restarts.
+
+The new shim takes over the executions in the same `shim_state_dir` and `shim_daemon`
+mode, and the agent moves each allocation record to it. Another `shim_state_dir` or
+`shim_daemon` mode is another shim's executions: drain the node and confirm cleanup before
+changing either. To run the check alone, use the bridge directory so the current bridge
+code runs:
 
 ```bash
 (. ~/app/fleet/etc/watchdog.env && cd "$FLEET_HOME/bridge" &&

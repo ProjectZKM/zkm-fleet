@@ -135,11 +135,15 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
                 'version':1,'sha256':'ab'*32,'enabled':True},'PUT')
             wait(lambda:http(api+'/routers/upgrade',admin).get('applied_authorization_revision')==1)
             apps=prefix/'etc/apps.yaml';state=str(root/'shim')
+            def stage(content):
+                path=prefix/'libexec/trusted-shim'/hashlib.sha256(content).hexdigest()/'trusted-shim-runtime'
+                path.parent.mkdir(parents=True);path.write_bytes(content);path.chmod(0o755);return path
+            shim_bin=stage(shim_bin.read_bytes());next_shim=stage(shim_bin.read_bytes()+b'next')
             apps.write_text(yaml.safe_dump({'log_dir':str(root/'logs'),'shim_binary':str(shim_bin),'shim_state_dir':state,
                 'shim_daemon':True,'shim_network':{'gateway_url':gateway,'relay_url':relay.replace('http:','ws:'),
                 'token_file':str(node_file),'public_key_file':str(public),'issuer':'upgrade-test'},'apps':[]}))
             batches=write('batches.yaml','batches: {}\n')
-            unit(shim_unit,[shim_bin,'--serve','--state-dir',state,'--node-id',socket.gethostname()],{},'process')
+            unit(shim_unit,[os.sys.executable,'-m','fleet_bridge.shim','serve','--apps',apps],{'PYTHONPATH':str(prefix/'bridge')},'process')
             wait(lambda:Path(state,'control.sock').exists())
             shim_pid=pid(shim_unit)
             node_args=[prefix/'bin/fleet-node','--scheduler',f'http://127.0.0.1:{control}',
@@ -225,16 +229,18 @@ def test_upgrade_and_rollback_preserve_runtime_sse_websocket_and_job():
             assert http(path,admin)['runtime_instances'][0]['execution']==execution
             assert claims()==reservations
             assert http(base+'/jobs','business-key',headers=headers)==[1]
-            # The shim itself restarts with the agent running: its connections are in
-            # processes that the next shim takes over.
-            for action in ['restart','kill --signal=KILL --kill-whom=main']:
+            # The shim itself is replaced, and later crashes, with the agent running: its
+            # connections are in processes that the next shim takes over.
+            for action in [[*ctl,'shim',next_shim.parent.name],['sudo','-n','systemctl','kill','--signal=KILL','--kill-whom=main',shim_unit]]:
                 shim_pid=pid(shim_unit);seen=len(events)
-                subprocess.run(['sudo','-n','systemctl',*action.split(),shim_unit],check=True)
+                result=subprocess.run(action,env={**ctl_env,'FLEET_SHIM_UNIT':shim_unit},capture_output=True,text=True,timeout=120)
+                assert result.returncode==0,result.stderr
                 deadline=time.monotonic()+8
                 while time.monotonic()<deadline:
                     assert not errors,errors
                     echo_ws();time.sleep(.2)
                 assert pid(shim_unit) not in (0,shim_pid) and len(events)>seen+20
+                assert os.readlink(f'/proc/{pid(shim_unit)}/exe')==str(next_shim)
                 assert shim.daemon_call(state,socket.gethostname(),{'operation':'inspect','execution':execution})['state']=='ready'
             after=inspect(status['runtime_id'])
             assert after['State']['StartedAt']==before['State']['StartedAt']

@@ -11,12 +11,14 @@
 #   node upgrade [TAG]            install a release's fleet-node, bridge, fleet-proof-app and launch scripts
 #   node upgrade FLEET_NODE BRIDGE_DIR [FLEET_PROOF_APP] [DEPLOY_DIR]   the same from local files
 #   node rollback                 restore what the last node upgrade replaced
+#   node shim [SHA256]            switch the node to a shim that an upgrade staged (default: the newest)
+#                                 and restart only its service; applications keep their connections
 #
 # -n prints what would change and changes nothing. Settings come from the environment or
 # ${FLEET_CTL_ENV:-~/.config/zkm-fleet/ctl.env}: FLEET_PREFIX (install dir), FLEET_NODE_SSH
 # (ssh host of the node; node commands then run there), FLEET_NODE_PREFIX (its install
 # dir, default ~/app/fleet) and FLEET_RELEASE_REPO (default ProjectZKM/zkm-fleet).
-# FLEET_NODE_UNIT names the node's systemd unit; FLEET_CTL_HEALTH_WAIT how many seconds to wait for
+# FLEET_NODE_UNIT and FLEET_SHIM_UNIT name the node's systemd units; FLEET_CTL_HEALTH_WAIT how many seconds to wait for
 # the scheduler to start listening (default 300). Every upgrade backs up what it replaces first.
 # Node upgrades and rollbacks require systemd; see docs/maintenance.md for cron nodes.
 set -euo pipefail
@@ -26,6 +28,7 @@ ENV_FILE=${FLEET_CTL_ENV:-$HOME/.config/zkm-fleet/ctl.env}
 PREFIX=${FLEET_PREFIX:-$(dirname "$(dirname "$SELF")")}
 NODE_SSH=${FLEET_NODE_SSH:-}; NODE_PREFIX=${FLEET_NODE_PREFIX:-\$HOME/app/fleet}
 NODE_UNIT=${FLEET_NODE_UNIT:-zkm-fleet-node.service}
+SHIM_UNIT=${FLEET_SHIM_UNIT:-zkm-fleet-shim.service}
 NODE_SCRIPTS=(node-start.sh fleet-watchdog.sh shim-start.sh install-node-services.sh)
 [ -n "${FLEET_TOKEN_FILE:-}" ] || [ ! -f "$PREFIX/etc/admin.token" ] || export FLEET_TOKEN_FILE=$PREFIX/etc/admin.token
 DRY=0; [ "${1:-}" != -n ] || { DRY=1; shift; }
@@ -88,7 +91,7 @@ latest_backup() { # the newest backup this script made: KIND-YYYYmmddTHHMMSSZ
 remote() { [ -n "$NODE_SSH" ] && [ "${FLEET_CTL_ON_NODE:-0}" != 1 ]; }
 on_node() { # this script, run on the node over ssh, with the node settings given here
   local flag= vars="FLEET_CTL_ON_NODE=1 FLEET_PREFIX=$NODE_PREFIX" v; [ "$DRY" != 1 ] || flag=-n
-  for v in FLEET_ETC FLEET_ENV FLEET_NODE_UNIT; do
+  for v in FLEET_ETC FLEET_ENV FLEET_NODE_UNIT FLEET_SHIM_UNIT; do
     [ -z "${!v:-}" ] || vars+=" $v=$(printf '%q' "${!v}")"
   done
   ssh "$NODE_SSH" "$vars bash -s -- $flag $(printf '%q ' "$@")" < "$SELF"
@@ -516,6 +519,47 @@ node_rollback() {
   echo "restored $b"
 }
 
+shim_select() { # BINARY: apps.yaml names it, and the shim's service runs it and answers
+  local apps=$NODE_ETC/apps.yaml next
+  next=$(mktemp "$apps.XXXXXX")
+  awk -v line="shim_binary: \"$1\"" '/^shim_binary:/ {print line; next} {print}' "$apps" > "$next" \
+    && chmod --reference="$apps" "$next" && mv "$next" "$apps" || { rm -f "$next"; return 1; }
+  sudo systemctl restart "$SHIM_UNIT" || return 1
+  (cd "$PREFIX/bridge" && "$PREFIX/venv/bin/python" -m fleet_bridge.shim check --apps "$apps" --wait-seconds 40) || return 1
+  [ "$(readlink "/proc/$(systemctl show --property=MainPID --value "$SHIM_UNIT")/exe")" = "$1" ]
+}
+node_shim() { # [SHA256]
+  if remote; then on_node node shim "$@"; return; fi
+  local dir=$PREFIX/libexec/trusted-shim hash=${1:-} old new unit
+  node_locate
+  [ "$(grep -c '^shim_binary:' "$NODE_ETC/apps.yaml" 2>/dev/null)" = 1 ] || die "$NODE_ETC/apps.yaml does not select one shim_binary; nothing changed"
+  old=$(sed -n 's/^shim_binary: *//p' "$NODE_ETC/apps.yaml" | tr -d "\"'")
+  # Staging publishes each shim once, so the newest file is the last one staged.
+  [ -n "$hash" ] || hash=$(find "$dir" -mindepth 2 -maxdepth 2 -name trusted-shim-runtime -printf '%T@ %h\n' 2>/dev/null | sort -n | tail -1 | sed 's#.*/##')
+  new=$dir/$hash/trusted-shim-runtime
+  [[ "$hash" =~ ^[0-9a-f]{64}$ ]] && [ -f "$new" ] || die "no staged shim ${hash:-in $dir}; run node upgrade first"
+  [ "$(sha256sum "$new" | cut -d ' ' -f 1)" = "$hash" ] || die "$new does not match its checksum; nothing changed"
+  [ "$old" != "$new" ] || { echo "the node already runs shim $hash"; return; }
+  # systemd must leave the applications' connections alone when it stops the shim.
+  if [ "$(systemctl show --property=KillMode --value "$SHIM_UNIT")" != process ]; then
+    unit=/etc/systemd/system/$SHIM_UNIT
+    for unit in "$unit" "$PREFIX/libexec/node-services/$SHIM_UNIT"; do
+      [ ! -f "$unit" ] || run sudo sed -i 's/^KillMode=control-group$/KillMode=process/' "$unit"
+    done
+    run sudo systemctl daemon-reload
+    [ "$DRY" = 1 ] || [ "$(systemctl show --property=KillMode --value "$SHIM_UNIT")" = process ] || die "$SHIM_UNIT needs KillMode=process; nothing else changed"
+  fi
+  if [ "$DRY" = 1 ]; then echo "+ select $new in $NODE_ETC/apps.yaml, restart $SHIM_UNIT and check it"; return; fi
+  if shim_select "$new"; then
+    echo "the node runs shim $hash"
+    [ "$(dirname "$(dirname "$old")")" != "$dir" ] || echo "to go back: fleet-ctl.sh node shim $(basename "$(dirname "$old")")"
+    return
+  fi
+  echo "shim $hash did not start; going back" >&2
+  shim_select "$old" || die "the previous shim did not start either; see: journalctl -u $SHIM_UNIT"
+  die "the node runs its previous shim again; see: journalctl -u $SHIM_UNIT"
+}
+
 node_locate() { # NODE_ENV and NODE_ETC: the watchdog.env and configuration directory the agent reads
   local etc=${FLEET_ETC:-$PREFIX/etc} node_env=${FLEET_ENV:-}
   if [ -z "$node_env" ] && [ -z "${FLEET_ETC:-}" ]; then
@@ -558,7 +602,7 @@ node_stage_runtime() { # FLEET_NODE DEPLOY_DIR
   [ -f "$shim" ] || { [ "$DRY" = 1 ] && [ -n "${RELEASE_ROOT:-}" ]; } || return 0
   run bash "$2/install-node-services.sh" "$PREFIX" "" "" "$shim" --stage-only \
     || die "staging the runtime binaries failed; node was not stopped"
-  [ "$DRY" = 1 ] || echo "staged the runtime binaries above; apps.yaml still selects the running shim"
+  [ "$DRY" = 1 ] || echo "staged the runtime binaries above; apps.yaml still selects the running shim; switch with: fleet-ctl.sh node shim"
 }
 node_runtime_check() {
   # Use the candidate adapter against the live daemon before stopping the node.
@@ -599,6 +643,7 @@ case "${1:-}/${2:-}" in
   scheduler/rollback) scheduler_rollback "${3:-}";;
   node/upgrade) node_upgrade "${3:-}" "${4:-}" "${5:-}" "${6:-}";;
   node/rollback) node_rollback;;
+  node/shim) shift 2; node_shim "$@";;
   node/name) if remote; then on_node node name; else node_name; fi;;
   *) sed -n '2,/^set -euo/p' "$SELF" | sed '$d;s/^# \{0,1\}//'; exit 2;;
 esac

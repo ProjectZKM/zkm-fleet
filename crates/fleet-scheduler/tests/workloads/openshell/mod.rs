@@ -373,6 +373,7 @@ async fn startup(forged: bool, through_gateway: bool, driver: &str) {
                     supervisor_image: None,
                 }),
                 disks: None,
+                connector: None,
             },
             stop2,
         )
