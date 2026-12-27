@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-mcp"
-version = "0.2.63"
+version = "0.2.64"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3001,7 +3001,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-node"
-version = "0.2.63"
+version = "0.2.64"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3022,7 +3022,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proof-app"
-version = "0.2.63"
+version = "0.2.64"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-proto"
-version = "0.2.63"
+version = "0.2.64"
 dependencies = [
  "anyhow",
  "prost 0.13.5",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-scheduler"
-version = "0.2.63"
+version = "0.2.64"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -3107,7 +3107,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-stage-client"
-version = "0.2.63"
+version = "0.2.64"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "fleet-ziren-node"
-version = "0.2.63"
+version = "0.2.64"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "fleetctl"
-version = "0.2.63"
+version = "0.2.64"
 dependencies = [
  "alloy-primitives",
  "anyhow",
@@ -10422,7 +10422,7 @@ dependencies = [
 [[package]]
 name = "trusted-attestation-types"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#1c86cc6f98ab5ac09bf8b0e7406d2aa59e07bfb9"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#d3af8df4043abf35dffcfd47f3cb8e0c509170f7"
 dependencies = [
  "anyhow",
  "hex",
@@ -10454,7 +10454,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail"
 version = "0.1.0"
-source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#8c0f03e3fe7d091fb2200d235fec6f3f4785b981"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#240d93ff19280be189b7eb8274edf4c09d47bd92"
 dependencies = [
  "async-trait",
  "hex",
@@ -10469,7 +10469,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-enforce"
 version = "0.1.0"
-source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#8c0f03e3fe7d091fb2200d235fec6f3f4785b981"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#240d93ff19280be189b7eb8274edf4c09d47bd92"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -10488,9 +10488,10 @@ dependencies = [
 [[package]]
 name = "trusted-rail-execution"
 version = "0.1.0"
-source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#8c0f03e3fe7d091fb2200d235fec6f3f4785b981"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#240d93ff19280be189b7eb8274edf4c09d47bd92"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
  "hex",
@@ -10538,7 +10539,7 @@ dependencies = [
 [[package]]
 name = "trusted-shim"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-shim?branch=main#1c86cc6f98ab5ac09bf8b0e7406d2aa59e07bfb9"
+source = "git+https://github.com/attestx/trusted-shim?branch=main#d3af8df4043abf35dffcfd47f3cb8e0c509170f7"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -10584,6 +10585,8 @@ dependencies = [
  "trusted-rail-enforce",
  "trusted-rail-execution",
  "trusted-router-transport",
+ "zkm-core-executor",
+ "zkm-pcs",
  "zkm-verifier",
 ]
 
