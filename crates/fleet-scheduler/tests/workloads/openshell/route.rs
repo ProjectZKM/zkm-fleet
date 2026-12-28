@@ -195,6 +195,7 @@ impl Route {
             public_key_file: public,
             issuer: "native-test".into(),
             tunnel_binary: None,
+            relays: vec![],
         };
         let access = grants::sign(
             &key,
