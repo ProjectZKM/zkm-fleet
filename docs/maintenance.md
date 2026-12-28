@@ -255,9 +255,11 @@ shim_network:
   relays: [a, b]
 ```
 
-It needs a shim that reports `relay-members-v1`; the check above covers it. Containers
-keep running, and each service's streams end once when its tunnels are opened again.
-Remove the key before rolling the shim back to one without that feature.
+It needs a shim that reports `relay-members-v1`; the check above covers it. The node
+applies it when it is restarted, to running apps and pods too: containers keep running,
+and each service's streams end once when its tunnels are opened again. Before rolling the
+node or its shim back to a release without the feature, remove the key and restart the
+node, so that no record names relays.
 
 Run the real systemd acceptance against local, isolated services (no local prover):
 
