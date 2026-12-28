@@ -909,6 +909,50 @@ def test_relays_reach_running_replicas(executor):
     assert [relays(executor,"proof-0",*named) for named in (("a","b"),(),("a",))]==[["a","b"],[],["a"]]
 
 
+def test_the_first_report_after_a_restart_has_what_runs(executor):
+    app=enable(executor,replicas=1)
+    executor.set_app({"app":app,"disabled":False},"start")
+    restarted=new_executor(executor.apps_file.parent)
+    restarted.adopt()
+    assert restarted.report()["apps"][0]["ready"] is False
+    restarted.supervisor.settle(5)
+    assert restarted.report()["apps"][0]["ready"] is True
+
+
+def test_a_hanging_probe_does_not_keep_the_report_back(executor):
+    import threading
+    release=threading.Event()
+    enable(executor)
+    supervise(executor,specs(executor)["proof-0"])
+    executor.supervisor.running("proof-0").step=lambda:release.wait(30)
+    start=node.time.monotonic()
+    executor.supervisor.settle(0.2)
+    assert node.time.monotonic()-start<5
+    release.set()
+
+
+def test_finished_and_reported_jobs_are_not_read_again_after_a_restart(executor,monkeypatch):
+    def job(name,state,*,reported=True,lease="l1"):
+        directory=executor.jobs_dir/name
+        (directory/"out").mkdir(parents=True)
+        JobSpec(id=name,batch="training",policy=Batch(image="training:latest"),command=["true"],gpus=0,cpus=1,
+                out=str(directory/"out")).write(str(directory/"spec.json"))
+        JobStatus(id=name,state=state,submitted_at=1,gpus_requested=0,cpus=1).write(str(directory/"status.json"))
+        node.write_json(directory/".fleet-lease.json",{"lease":lease})
+        if reported:(directory/f".fleet-reported-{lease}").touch()
+    job("job-done",JobState.SUCCEEDED);job("job-unsent",JobState.FAILED,reported=False);job("job-lost",JobState.LOST)
+    (executor.jobs_dir/"job-broken").mkdir()
+    read=[];status=jobs.JobDirectory.status
+    monkeypatch.setattr(jobs.JobDirectory,"status",lambda self:read.append(self.id) or status(self))
+    restarted=new_executor(executor.apps_file.parent)
+    restarted.adopt()
+    assert [j["id"] for j in restarted.report()["jobs"]]==["job-unsent"]
+    assert "job-done" not in read and {"job-unsent","job-lost"}<=set(read)
+    # A job that runs again is another attempt: its directory has changed.
+    (executor.jobs_dir/"job-done"/".fleet-reported-l1").unlink()
+    assert {j["id"] for j in restarted.report()["jobs"]}=={"job-unsent","job-done"}
+
+
 def test_adoption_releases_the_claims_nothing_holds(executor):
     app=enable(executor,replicas=1)
     executor.set_app({"app":app,"disabled":False},"start")
