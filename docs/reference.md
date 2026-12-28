@@ -1623,7 +1623,7 @@ never carry application streams. Shared JSON records come from `RouterControl`,
 | Endpoint | Authorization and effect |
 |---|---|
 | `PUT /routers/ID` | Administrator enrolls `{"issuer":"gateway-issuer","token_id":"..."}`. Token must hold only `router_sync`. Re-enrollment rotates credentials within the same issuer/namespace, preserving epoch and revocations. |
-| `GET /routers/ID` | Administrator reads desired revocations, last delivered revision and reported `applied_revision`/`applied_ms`. |
+| `GET /routers/ID` | Administrator reads desired revocations, last delivered revision and reported `applied_revision`/`applied_ms`, and the same for each of several relays in `members`. |
 | `DELETE /routers/ID/routes/ROUTE_ID` | Administrator permanently revokes one exact execution/service route. Idempotent; does not stop or migrate its workload. |
 | `POST /routers/ID/sync` | Only that enrolled token ID, holding `router_sync`, may fetch and acknowledge this stream. Administrator and other router/app credentials are rejected. |
 
@@ -1644,6 +1644,24 @@ The Router requires fresh synchronization after restart. Production requires
 Fleet's durable PostgreSQL store; memory-only Fleet remains for local tests.
 Schema 17 adds only the router table and permission; existing apps, allocations,
 node heartbeats and running tasks retain their behavior.
+
+Up to four relays can serve one router beside each other, under its one ID and token
+(trusted-data-router's `deploy/pair`). Each names itself in `x-fleet-router-member` on
+every sync, and the response repeats the name in `member`. Fleet keeps what each was
+given and has applied in the record's `members`:
+
+- `applied_revision` and `applied_authorization_revision` say what every member that may
+  still serve has applied. A member that stops syncing holds a revocation back until its
+  30-second lease has ended; by then it has closed its streams, and it applies what it
+  missed before it serves again.
+- `capabilities` lists what all members support, so an upgrade adds one once the last
+  relay has it. A policy is retired only once every member has applied the current
+  authorization revision, one that is away included.
+- A sync without a name comes from a router's only relay. It gets 409 while a member's
+  lease runs; afterwards it takes over, and `members` is empty again. Stop a single
+  relay before starting members.
+- A scheduler that doesn't know members can't read a record that has some. Before
+  rolling Fleet back to one, return to a single relay and let it sync once.
 
 This initial bounded stream supports 4096 permanent route tombstones per router;
 further new revocations return 507 without dropping old entries. Provision another

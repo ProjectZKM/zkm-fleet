@@ -594,6 +594,80 @@ async fn policies_of_workloads_that_no_longer_exist_are_retired_under_a_version_
     }
 }
 
+/// Two relays of one router: each acknowledges for itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn router_members() {
+    use serde_json::{json, Value};
+    let h = start_with("router_policy_grace_secs: 0").await;
+    let ns: Value = h.client.get(format!("{}/namespaces/{PROOFS}", h.http)).bearer_auth(&h.admin).send().await.unwrap().json().await.unwrap();
+    let sync_token = "ac".repeat(48);
+    h.client.post(format!("{}/tokens", h.http)).bearer_auth(&h.admin)
+        .json(&json!({"id":"ac".repeat(16),"address":"ac".repeat(20),"namespace":PROOFS,
+            "permissions":["router_sync"],"token_hash":hex::encode(sha2::Sha256::digest(sync_token.as_bytes()))}))
+        .send().await.unwrap().error_for_status().unwrap();
+    let base = format!("{}/routers/pair", h.http);
+    h.client.put(&base).bearer_auth(&h.admin).json(&json!({"issuer":"gateway","token_id":"ac".repeat(16)}))
+        .send().await.unwrap().error_for_status().unwrap();
+    let old = "scoped-revocations-v1,revocation-expiry-v1";
+    let new = "scoped-revocations-v1,revocation-expiry-v1,policy-retirement-v1";
+    let poll = |member: Option<&str>, capabilities: &str, epoch: &Value, routes: Option<u64>, policies: Option<u64>| {
+        let request = h.client.post(format!("{base}/sync")).bearer_auth(&sync_token)
+            .header("x-fleet-router-capabilities", capabilities)
+            .json(&json!({"epoch":epoch,"after_revision":routes.unwrap_or(0),"applied_revision":routes,"applied_authorization_revision":policies}));
+        let request = match member { Some(m) => request.header("x-fleet-router-member", m), None => request };
+        async move {
+            let response = request.send().await.unwrap();
+            (response.status().as_u16(), response.json::<Value>().await.unwrap_or_default())
+        }
+    };
+    let state = || async { h.client.get(&base).bearer_auth(&h.admin).send().await.unwrap().json::<Value>().await.unwrap() };
+    let put = |workload: &str| h.client.put(format!("{base}/access-policy")).bearer_auth(&h.admin)
+        .json(&json!({"namespace":ns["id"],"workload":workload,"service":"http","version":1,"sha256":"ab".repeat(32),"enabled":true}));
+    put("gone").send().await.unwrap().error_for_status().unwrap();
+
+    // The relay that was alone, then one of two under a name.
+    let (_, first) = poll(None, new, &Value::Null, None, None).await;
+    assert!(first.get("member").is_none());
+    let epoch = &first["epoch"];
+    let (status, answer) = poll(Some("a"), new, epoch, Some(0), Some(1)).await;
+    assert_eq!((status, &answer["member"]), (200, &json!("a")));
+    // The other lags: it supports less, and has applied nothing.
+    let (status, answer) = poll(Some("b"), "scoped-revocations-v1", &Value::Null, None, None).await;
+    assert_eq!((status, &answer["member"]), (409, &Value::Null), "a stored floor needs its capability");
+    let retired = state().await;
+    assert_eq!(retired["authorization"]["retired_policy_version"], 1);
+
+    let (status, _) = poll(Some("b"), new, &Value::Null, None, None).await;
+    assert_eq!(status, 200);
+    let revision = state().await["authorization"]["revision"].as_u64().unwrap();
+    h.client.delete(format!("{base}/routes/{}", "cd".repeat(32))).bearer_auth(&h.admin).send().await.unwrap().error_for_status().unwrap();
+    for (member, acknowledged) in [("a", None), ("b", None), ("a", Some(1)), ("b", Some(1))] {
+        let (status, answer) = poll(Some(member), new, epoch, acknowledged, acknowledged.map(|_| revision)).await;
+        assert_eq!((status, &answer["revision"]), (200, &json!(1)), "{member} {answer}");
+        let done = (member, acknowledged) == ("b", Some(1));
+        assert_eq!(state().await["applied_revision"], if done { json!(1) } else { json!(0) }, "{member} {acknowledged:?}");
+    }
+    // A policy is retired once both have applied the revision that still has it.
+    put("also-gone").send().await.unwrap().error_for_status().unwrap();
+    let policies = || async { state().await["authorization"]["policies"].as_array().unwrap().len() };
+    for (member, applied, left) in [("a", revision, 1), ("b", revision, 1), ("a", revision + 1, 1), ("b", revision + 1, 0)] {
+        assert_eq!(poll(Some(member), new, epoch, Some(1), Some(applied)).await.0, 200);
+        assert_eq!(policies().await, left, "{member} {applied}");
+    }
+    let both = state().await;
+    assert_eq!(both["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect::<Vec<_>>(), ["a", "b"]);
+    assert!(both["capabilities"].as_array().unwrap().contains(&json!("policy-retirement-v1")));
+    // Neither acknowledges for the other, or more than it was given.
+    assert_eq!(poll(Some("b"), new, epoch, Some(1), Some(revision + 3)).await.0, 409);
+    assert_eq!(poll(Some("b"), old, epoch, Some(1), None).await.0, 409);
+    // One without a name would be the only relay, which it is not.
+    assert_eq!(poll(None, new, epoch, Some(1), None).await.0, 409);
+    assert_eq!(poll(Some("../a"), new, epoch, Some(1), None).await.0, 400);
+    for (member, status) in [("c", 200), ("d", 200), ("e", 409)] {
+        assert_eq!(poll(Some(member), new, &Value::Null, None, None).await.0, status, "{member}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn router_control_scopes_snapshots_deltas_acknowledgment_and_rotation() {
     use serde_json::json;

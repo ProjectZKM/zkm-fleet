@@ -80,8 +80,22 @@ message RouterControl {
   optional RouterAuthorization authorization = 10;
   optional uint64 delivered_authorization_revision = 11;
   optional uint64 applied_authorization_revision = 12;
-  // Advertised by the authenticated relay on its latest successful sync.
+  // Advertised by the authenticated relay on its latest successful sync; with
+  // members, what all of them advertise.
   repeated string capabilities = 13;
+  // The relays that serve this router beside each other, by name. The fields above
+  // then say what every member that may still serve has. Empty for a single relay.
+  repeated RouterMember members = 14;
+}
+message RouterMember {
+  required string name = 1;
+  required uint64 delivered_revision = 2;
+  optional uint64 applied_revision = 3;
+  optional uint64 delivered_authorization_revision = 4;
+  optional uint64 applied_authorization_revision = 5;
+  repeated string capabilities = 6;
+  // Its last successful sync: it serves no longer than its lease after it.
+  required uint64 seen_ms = 7;
 }
 message RouterSyncRequest {
   optional string epoch = 1;
@@ -98,6 +112,8 @@ message RouterSyncResponse {
   repeated string revoked_routes = 6;
   required uint32 lease_seconds = 7;
   optional RouterAuthorization authorization = 8;
+  // The member that asked, by the name it gave.
+  optional string member = 9;
 }
 
 // Application access policy is independent of runtime registration/generation.
