@@ -71,14 +71,18 @@ BATCH_FEATURES = ("runtime-run-to-completion-v1", "runtime-exit-status-v1", "run
                   "runtime-network-v1", "runtime-long-stop-v1")
 
 
+# A shim that keeps a tunnel to each of several relays (`shim_network.relays`).
+RELAYS_FEATURE = "relay-members-v1"
+
+
 def binding_hash(spec: AppReplicaSpec) -> str:
     """The full digest of the replica's own mapping from the apps file, which persisted
     allocations compare against: a bridge upgrade never replaces a running app by
-    itself. Priority is scheduling metadata, and the node's shim and tunnel programs
-    serve a generation without being part of it: none of them restarts a container."""
+    itself. Priority is scheduling metadata, and the node's shim, tunnel program and
+    relays serve a generation without being part of it: none of them restarts a container."""
     config = {k: v for k, v in spec.config.items() if k not in ("priority", "shim_binary")}
     if isinstance(network := config.get("shim_network"), dict):
-        config["shim_network"] = {k: v for k, v in network.items() if k != "tunnel_binary"}
+        config["shim_network"] = {k: v for k, v in network.items() if k not in ("tunnel_binary", "relays")}
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
@@ -212,6 +216,7 @@ def capabilities(config: ControlPlaneConfig) -> list[str]:
         # without services never use it.
         upstream = not config.shim_network or config.shim_network.tunnel_binary is None or (
             "chisel-network-v1" in features and _helper_problem(config.shim_network.tunnel_binary) is None)
+        upstream = upstream and (not config.shim_network or not config.shim_network.relays or RELAYS_FEATURE in features)
         modern = "data-plane-v1" in features
         management = "runtime-management-v1" in features
         network = bool(config.shim_network) and modern and upstream
@@ -1341,10 +1346,15 @@ def check(path: Path, wait_seconds: float = 0, *, network: bool = False) -> list
                         "through the scheduler")
     value = check_daemon(config, wait_seconds)
     helper = config.shim_network.tunnel_binary if config.shim_network else None
-    if helper is None:
+    needed = {}
+    if helper is not None:
+        needed["chisel-network-v1"] = "tunnel_binary"
+    if config.shim_network and config.shim_network.relays:
+        needed[RELAYS_FEATURE] = "relays"
+    if not needed:
         return warnings
     problems = []
-    reason = _helper_problem(helper) if os.path.isabs(helper) else "not an absolute path"
+    reason = None if helper is None else _helper_problem(helper) if os.path.isabs(helper) else "not an absolute path"
     if reason:
         problems.append(f"shim_network.tunnel_binary {helper}: {reason}; it must be an absolute path "
             "to a regular executable that group and others cannot write")
@@ -1358,10 +1368,12 @@ def check(path: Path, wait_seconds: float = 0, *, network: bool = False) -> list
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         # Say why: a shim that cannot answer is not one that lacks the feature.
         problems.append(f"could not ask {config.shim_binary} for its capabilities ({error}), so "
-                        "chisel-network-v1, which tunnel_binary needs, is unconfirmed")
+                        + " and ".join(f"{feature}, which {setting} needs," for feature, setting in needed.items())
+                        + " is unconfirmed")
     else:
-        if not isinstance(features, list) or "chisel-network-v1" not in features:
-            problems.append("the running shim does not report chisel-network-v1, which tunnel_binary needs")
+        for feature, setting in needed.items():
+            if not isinstance(features, list) or feature not in features:
+                problems.append(f"the running shim does not report {feature}, which {setting} needs")
     if not problems:
         return warnings
     message = "; ".join(problems) + "; the node withdraws its network capabilities until this is fixed"
@@ -1381,7 +1393,7 @@ def main() -> None:
     parser.add_argument("--wait-seconds", type=float, default=0)
     parser.add_argument("--network", action="store_true", help="check only: fail instead of warning when "
         "shim_network.tunnel_binary is not an absolute regular executable that group and others cannot write, "
-        "or the running shim does not report chisel-network-v1")
+        "or the running shim does not report what tunnel_binary or relays need")
     args = parser.parse_args()
     if args.operation == "check":
         try:

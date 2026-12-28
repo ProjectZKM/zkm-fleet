@@ -597,8 +597,13 @@ class ShimNetworkConfig(Record):
     public_key_file: str
     issuer: str
     tunnel_binary: str | None = field(default=None, metadata={"omit_none": True})
+    # Relays that serve beside each other behind relay_url, by name; none for a single one.
+    relays: list[str] = field(default_factory=list, metadata={"omit_empty": True})
 
     def __post_init__(self) -> None:
+        if (not isinstance(self.relays, list) or len(self.relays) > 4 or len(set(map(str, self.relays))) != len(self.relays)
+                or any(not isinstance(r, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,63}", r) for r in self.relays)):
+            raise ModelError("shim network relays are up to four distinct names")
         for value, secure, local in [(self.gateway_url,"https","http"),(self.relay_url,"wss","ws")]:
             url=urlsplit(value)
             if (url.scheme != secure and not (url.scheme == local and url.hostname in ("127.0.0.1","::1"))

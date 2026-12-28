@@ -19,7 +19,7 @@ to report the node READY with a heartbeat newer than the restart, and the matchi
 export FLEET_PREFIX=/path/to/control/install FLEET_NODE_SSH=gpu-1   # or ~/.config/zkm-fleet/ctl.env
 export FLEET_NODE_PREFIX=/path/to/node/install                      # default ~/app/fleet
 deploy/fleet-ctl.sh status                       # control services, health, nodes and apps
-deploy/fleet-ctl.sh -n scheduler upgrade v0.2.64  # -n prints every step and changes nothing
+deploy/fleet-ctl.sh -n scheduler upgrade v0.2.65  # -n prints every step and changes nothing
 ```
 
 ### Control host
@@ -40,7 +40,7 @@ The scheduler and MCP run in Docker Compose from the release's GHCR image
 (`ghcr.io/projectzkm/zkm-fleet-scheduler:VERSION`); only `fleetctl` is a host binary.
 
 ```bash
-deploy/fleet-ctl.sh scheduler upgrade v0.2.64
+deploy/fleet-ctl.sh scheduler upgrade v0.2.65
 ```
 
 It downloads the release package and checks its SHA-256, pulls the image (a missing
@@ -122,7 +122,7 @@ stop existing workloads automatically.
 ### Execution node
 
 ```bash
-deploy/fleet-ctl.sh node upgrade v0.2.64
+deploy/fleet-ctl.sh node upgrade v0.2.65
 # or from a local build of the same revision:
 deploy/fleet-ctl.sh node upgrade target/release/fleet-node bridge \
   target/release/fleet-proof-app deploy
@@ -246,6 +246,19 @@ provers and apps without services keep running and stay scheduled. Rollback is t
 the key to return to the existing transport. Staged hashes are never replaced or
 removed by reinstalling, so the previous helper stays available.
 
+When two relays serve beside each other behind `relay_url` (trusted-data-router's
+`deploy/pair`), name them in the node's `apps.yaml`, so that each service keeps a tunnel
+to both and stays reachable while one is replaced:
+
+```yaml
+shim_network:
+  relays: [a, b]
+```
+
+It needs a shim that reports `relay-members-v1`; the check above covers it. Containers
+keep running, and each service's streams end once when its tunnels are opened again.
+Remove the key before rolling the shim back to one without that feature.
+
 Run the real systemd acceptance against local, isolated services (no local prover):
 
 ```sh
@@ -315,7 +328,7 @@ Build from the release's revision and name the release, so the agent reports it 
 `fleetctl node`'s VERSION column (`-` otherwise):
 
 ```bash
-FLEET_VERSION=0.2.64 cargo build --locked --release \
+FLEET_VERSION=0.2.65 cargo build --locked --release \
   -p fleet-scheduler -p fleetctl -p fleet-mcp -p fleet-node -p fleet-proof-app
 ```
 

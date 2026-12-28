@@ -1426,6 +1426,41 @@ def test_the_binding_digest_leaves_out_the_node_programs_and_shares_the_spec_has
                                    image="web:2")) != shim.binding_hash(old)
 
 
+def test_naming_relays_keeps_a_running_allocation(tmp_path):
+    raw = config(tmp_path)
+    raw["apps"][0].update(services=["http"], port_base=0, container_port=8080)
+    raw.update(shim_network=dict(NETWORK))
+    one = reconcile.replica_specs(reconcile.load_apps(raw))["web-0"]
+    assert "relays" not in one.config["shim_network"]
+    raw["shim_network"]["relays"] = ["a", "b"]
+    two = reconcile.replica_specs(reconcile.load_apps(raw))["web-0"]
+    assert two.cluster.shim_network.relays == ["a", "b"] and shim.binding_hash(one) == shim.binding_hash(two)
+    for bad in (["a", "a"], ["../a"], [""], ["a", "b", "c", "d", "e"], "ab", [1]):
+        raw["shim_network"]["relays"] = bad
+        with pytest.raises(ValueError, match="relays"):
+            reconcile.load_apps(raw)
+
+
+def test_relays_need_a_shim_that_knows_them(tmp_path):
+    path, raw, _ = checked_node(tmp_path, ["data-plane-v1", "chisel-network-v1"])
+    raw["shim_network"]["relays"] = ["a", "b"]
+    path.write_text(yaml.safe_dump(raw))
+    [warning] = shim.check(path)
+    assert "does not report relay-members-v1, which relays needs" in warning
+    with pytest.raises(RuntimeError, match="relay-members-v1"):
+        shim.check(path, network=True)
+    assert "shim-network-v1" not in shim.capabilities(reconcile.load_apps(raw).cluster)
+    path, raw, _ = checked_node(tmp_path, ["data-plane-v1", "chisel-network-v1", "relay-members-v1"])
+    raw["shim_network"]["relays"] = ["a", "b"]
+    path.write_text(yaml.safe_dump(raw))
+    assert shim.check(path, network=True) == []
+    assert "shim-chisel-network-v1" in shim.capabilities(reconcile.load_apps(raw).cluster)
+    # Without a tunnel program too.
+    del raw["shim_network"]["tunnel_binary"]
+    path.write_text(yaml.safe_dump(raw))
+    assert shim.check(path, network=True) == []
+
+
 def test_a_new_shim_and_tunnel_take_over_a_running_allocation(tmp_path):
     old = served(tmp_path, "/opt/shim-1/trusted-shim-runtime", "/opt/tunnel-1/trusted-router-tunnel")
     book = shim.RuntimeBook(tmp_path / "book")
