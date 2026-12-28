@@ -69,11 +69,26 @@ def write_json(path: Path, value: Any) -> None:
     os.replace(temporary, path)
 
 
+# How long a restarted node's first report waits for the first probe of what it adopted.
+FIRST_STEP_S = 8
+
+
 def read_json(path: Path, default: Any = None) -> Any:
     try:
         return json.loads(path.read_text())
     except FileNotFoundError:
         return default
+
+
+def job_settled(directory: Path) -> bool:
+    """Whether a job has ended for good and the scheduler has its last report. It reads as
+    little as that takes: a node keeps every job's directory."""
+    try:
+        lease = read_json(directory / ".fleet-lease.json", {"lease": "imported"})["lease"]
+        return ((directory / f".fleet-reported-{lease}").exists()
+                and JobState(read_json(directory / "status.json", {})["state"]).terminal)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def job_gone(jobs_dir: Path, ident: str) -> bool:
@@ -918,6 +933,10 @@ class NodeExecutor:
         """Takes up what runs on this node from the records: every replica and pod
         allocation that is not cleaned, and every job attempt in flight, each with the
         resources the ledger holds for it. Claims nothing holds any more are released."""
+        directories = self._job_directories()
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            done = pool.map(job_settled, [directory for directory, _ in directories])
+            self.settled = {directory.name: modified for (directory, modified), yes in zip(directories, done) if yes}
         cfg = self.config()
         capabilities = shim.capabilities(cfg.cluster)
         configured = reconcile.replica_specs(cfg)
@@ -935,7 +954,9 @@ class NodeExecutor:
                 self._adopt_replica(name, configured.get(name), capabilities, cfg.cluster)
             except Exception:
                 log.exception("adopting %s failed", name)
-        for directory, _ in self._job_directories():
+        for directory, _ in directories:
+            if directory.name in self.settled:
+                continue
             try:
                 self._adopt_job(directory)
             except Exception:
@@ -1217,6 +1238,9 @@ def main() -> None:
     executor = NodeExecutor(args.apps, args.batches, args.jobs_dir)
     # What runs already is taken up before any command, so none starts it twice.
     executor.adopt()
+    # A report without what runs would take it for gone, and its services' registrations
+    # last 30 seconds at most.
+    executor.supervisor.settle(FIRST_STEP_S)
     threading.Thread(target=executor.supervisor.run, args=(threading.Event(),), daemon=True).start()
     for path in executor.journal.glob("*.json"):
         entry = read_json(path)

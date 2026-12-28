@@ -145,6 +145,12 @@ class Supervisor:
         for name, replica in due:
             self.pool.submit(self._step, name, replica)
 
+    def settle(self, wait: float) -> None:
+        """Steps every replica once now, and waits for that up to `wait` seconds."""
+        self.tick()
+        with self.changed:
+            self.changed.wait_for(lambda: not self.busy, wait)
+
     def run(self, stop: threading.Event) -> None:
         while not stop.wait(self.interval):
             try:
