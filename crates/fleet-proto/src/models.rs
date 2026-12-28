@@ -6,6 +6,9 @@ use serde_json::Value;
 
 pub const MAX_ROUTER_REVOCATIONS: usize = 4096;
 pub const ROUTER_CAPABILITIES_HEADER: &str = "x-fleet-router-capabilities";
+/// The name of a relay that serves its router beside another.
+pub const ROUTER_MEMBER_HEADER: &str = "x-fleet-router-member";
+pub const MAX_ROUTER_MEMBERS: usize = 4;
 pub const ROUTER_WORKLOAD_DEFAULTS: &str = "workload-defaults-v1";
 pub const ROUTER_SCOPED_REVOCATIONS: &str = "scoped-revocations-v1";
 pub const ROUTER_REVOCATION_COMPACTION: &str = "revocation-compaction-v1";
@@ -34,6 +37,13 @@ impl RouterControl {
             && self.delivered_revision <= self.revoked_routes.len() as u64
             && self.applied_revision.is_none_or(|r| r <= self.delivered_revision)
             && self.applied_revision.is_some() == self.applied_ms.is_some(), "invalid router control state");
+        anyhow::ensure!(self.members.len() <= MAX_ROUTER_MEMBERS
+            && self.members.iter().map(|m| &m.name).collect::<std::collections::HashSet<_>>().len() == self.members.len()
+            && self.members.iter().all(|m| valid_router_id(&m.name)
+                && m.delivered_revision <= self.revoked_routes.len() as u64
+                && m.applied_revision.is_none_or(|r| r <= m.delivered_revision)
+                && m.applied_authorization_revision.is_none_or(|r| m.delivered_authorization_revision.is_some_and(|d| r <= d))),
+            "invalid router member");
         Ok(())
     }
 }

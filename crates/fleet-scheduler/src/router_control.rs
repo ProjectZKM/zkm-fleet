@@ -12,14 +12,14 @@ use axum::{
 use fleet_proto::{
     model::v1::{
         RouterAccessBinding, RouterAccessPolicy, RouterAuthorization, RouterAuthorizeRequest,
-        RouterControl, RouterEnrollment, RouterSubjectRevocation, RouterSyncRequest,
+        RouterControl, RouterEnrollment, RouterMember, RouterSubjectRevocation, RouterSyncRequest,
         RouterSyncResponse,
     },
     models::{
         valid_route_id, valid_router_id, MAX_ROUTER_REVOCATIONS, ROUTER_CAPABILITIES_HEADER,
         ROUTER_WORKLOAD_DEFAULTS, ROUTER_SCOPED_REVOCATIONS,
         ROUTER_REVOCATION_COMPACTION, ROUTER_REVOCATION_EXPIRY, DELEGATE_REVOCATION_RETENTION_SECS,
-        ROUTER_POLICY_RETIREMENT,
+        ROUTER_POLICY_RETIREMENT, ROUTER_MEMBER_HEADER, MAX_ROUTER_MEMBERS,
     },
 };
 use std::time::{Duration, Instant};
@@ -138,6 +138,7 @@ async fn enroll(
         }
         if next.token_id != request.token_id {
             next.capabilities.clear();
+            next.members.iter_mut().for_each(|m| m.capabilities.clear());
         }
         next.token_id = request.token_id.clone();
         next.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -182,6 +183,63 @@ async fn revoke(
     Ok(Json(next))
 }
 
+const LEASE_SECONDS: u32 = 30;
+/// A member that hasn't synced for this long isn't expected back.
+const MEMBER_KEPT_MS: u64 = 24 * 3600 * 1000;
+
+/// Whether a member's lease can still run. It began before the sync at `seen_ms`.
+fn serving(member: &RouterMember, now: u64) -> bool {
+    member.seen_ms.saturating_add(u64::from(LEASE_SECONDS) * 1000) > now
+}
+
+/// What the asking relay was given and has applied, as far as Fleet knows. One that takes
+/// over from others, or beside them, has said nothing yet: its database may be older.
+fn acknowledged(router: &RouterControl, member: Option<&str>, fresh: bool) -> RouterMember {
+    let mut relay = match member {
+        Some(name) => router.members.iter().find(|m| m.name == name).cloned(),
+        None if router.members.is_empty() => Some(RouterMember {
+            applied_revision: router.applied_revision,
+            applied_authorization_revision: router.applied_authorization_revision,
+            ..Default::default()
+        }),
+        None => None,
+    }
+    .unwrap_or_default();
+    relay.name = member.unwrap_or_default().into();
+    if member.is_none() || relay.seen_ms == 0 {
+        relay.delivered_revision = router.delivered_revision;
+        relay.delivered_authorization_revision = router.delivered_authorization_revision;
+    }
+    if member.is_some() && fresh {
+        relay.applied_revision = None;
+        relay.applied_authorization_revision = None;
+    }
+    relay
+}
+
+/// Records a member's sync. The router's own fields then say what every member applied that
+/// may still serve, and the most that one was given. One that is away holds nothing back: it dropped its streams when its lease
+/// ended, and gets everything before it serves again.
+fn record_member(router: &mut RouterControl, relay: RouterMember) {
+    let now = relay.seen_ms;
+    router.delivered_revision = router.delivered_revision.max(relay.delivered_revision);
+    router.delivered_authorization_revision = router.delivered_authorization_revision.max(relay.delivered_authorization_revision);
+    router.members.retain(|m| m.name != relay.name && m.seen_ms.saturating_add(MEMBER_KEPT_MS) > now);
+    router.members.push(relay);
+    router.members.sort_by(|a, b| a.name.cmp(&b.name));
+    let members = &router.members;
+    router.capabilities = members[0].capabilities.iter()
+        .filter(|c| members.iter().all(|m| m.capabilities.contains(c))).cloned().collect();
+    // None is the least: a member that acknowledged nothing yet holds it back.
+    let least = |of: fn(&RouterMember) -> Option<u64>| members.iter().filter(|m| serving(m, now)).map(of).min().flatten();
+    router.applied_authorization_revision = router.applied_authorization_revision.max(least(|m| m.applied_authorization_revision));
+    let applied = least(|m| m.applied_revision);
+    if applied.is_some() {
+        router.applied_revision = router.applied_revision.max(applied);
+        router.applied_ms = Some(now);
+    }
+}
+
 async fn sync(
     State(s): State<HttpState>,
     Path(id): Path<String>,
@@ -200,6 +258,10 @@ async fn sync(
     }
     capabilities.sort();
     capabilities.dedup();
+    let member = headers.get(ROUTER_MEMBER_HEADER).map(|v| v.to_str()).transpose().map_err(|_| StatusCode::BAD_REQUEST)?;
+    if member.is_some_and(|m| !valid_router_id(m)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     for _ in 0..16 {
         let mut _creation = None;
         let previous = load_router(&s, &id).await?;
@@ -213,6 +275,11 @@ async fn sync(
         {
             return Err(StatusCode::FORBIDDEN);
         }
+        // A relay without a name is the router's only one.
+        if member.is_none() && previous.members.iter().any(|m| serving(m, now_ms())) {
+            return Err(StatusCode::CONFLICT);
+        }
+        let mut relay = acknowledged(&previous, member, request.epoch.is_none());
         let revision = previous.revoked_routes.len() as u64;
         if request.epoch.as_ref().is_some_and(|e| e != &previous.epoch)
             || request.epoch.is_none()
@@ -222,7 +289,7 @@ async fn sync(
             || request.after_revision > revision
             || request
                 .applied_revision
-                .is_some_and(|a| a > request.after_revision || a > previous.delivered_revision)
+                .is_some_and(|a| a > request.after_revision || a > relay.delivered_revision)
         {
             return Err(StatusCode::CONFLICT);
         }
@@ -281,8 +348,13 @@ async fn sync(
                 auth.revision = auth.revision.checked_add(1).ok_or(StatusCode::INSUFFICIENT_STORAGE)?;
             }
             // A relay receives only the latest snapshot and accepts the removal of a policy
-            // it last saw enabled. One that applied this very revision saw each as it is.
-            if retiring_relay && request.applied_authorization_revision == Some(auth.revision) {
+            // it last saw enabled. One that applied this very revision saw each as it is. So
+            // must every member have, one that is away included: it still gets the removal.
+            let others = previous.members.iter().filter(|m| Some(m.name.as_str()) != member).all(|m| {
+                m.applied_authorization_revision == Some(auth.revision)
+                    && m.capabilities.iter().any(|c| c == ROUTER_POLICY_RETIREMENT)
+            });
+            if retiring_relay && others && request.applied_authorization_revision == Some(auth.revision) {
                 let gone = orphaned(&s, &id, auth);
                 if !gone.is_empty() {
                     // Until the removal is stored, no app or batch can take one of the names.
@@ -297,26 +369,37 @@ async fn sync(
                 }
             }
         }
-        next.delivered_revision = revision;
+        relay.delivered_revision = revision;
         if let Some(applied) = request.applied_authorization_revision {
-            if previous
-                .delivered_authorization_revision
-                .is_none_or(|d| applied > d)
-                || previous
-                    .applied_authorization_revision
-                    .is_some_and(|r| applied < r)
+            if relay.delivered_authorization_revision.is_none_or(|d| applied > d)
+                || relay.applied_authorization_revision.is_some_and(|r| applied < r)
             {
                 return Err(StatusCode::CONFLICT);
             }
-            next.applied_authorization_revision = Some(applied);
+            relay.applied_authorization_revision = Some(applied);
         }
-        next.delivered_authorization_revision = next.authorization.as_ref().map(|a| a.revision);
+        relay.delivered_authorization_revision = next.authorization.as_ref().map(|a| a.revision);
         if let Some(applied) = request.applied_revision {
-            if previous.applied_revision.is_some_and(|r| applied < r) {
+            if relay.applied_revision.is_some_and(|r| applied < r) {
                 return Err(StatusCode::CONFLICT);
             }
-            next.applied_revision = Some(applied);
-            next.applied_ms = Some(now_ms());
+            relay.applied_revision = Some(applied);
+        }
+        relay.seen_ms = now_ms();
+        if member.is_some() {
+            relay.capabilities = capabilities.clone();
+            record_member(&mut next, relay);
+            if next.members.len() > MAX_ROUTER_MEMBERS {
+                return Err(StatusCode::CONFLICT);
+            }
+        } else {
+            next.members.clear();
+            next.delivered_revision = relay.delivered_revision;
+            next.delivered_authorization_revision = relay.delivered_authorization_revision;
+            next.applied_authorization_revision = relay.applied_authorization_revision;
+            next.applied_revision = relay.applied_revision;
+            next.applied_ms = if request.applied_revision.is_some() { Some(relay.seen_ms) }
+                else { previous.applied_ms.filter(|_| relay.applied_revision.is_some()) };
         }
         if s.fleet
             .store
@@ -331,8 +414,9 @@ async fn sync(
                 from_revision: request.after_revision,
                 revision,
                 revoked_routes: next.revoked_routes[request.after_revision as usize..].to_vec(),
-                lease_seconds: 30,
+                lease_seconds: LEASE_SECONDS,
                 authorization: next.authorization,
+                member: member.map(str::to_owned),
             }));
         }
     }
@@ -560,4 +644,76 @@ fn scoped_authorization(
             .retain(|r| Some(&r.namespace) == caller.namespace.as_ref());
     }
     auth
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(name: &str, applied: Option<u64>, seen_ms: u64) -> RouterMember {
+        RouterMember {
+            name: name.into(), delivered_revision: 3, applied_revision: applied,
+            delivered_authorization_revision: Some(7), applied_authorization_revision: applied.map(|a| a + 4),
+            capabilities: vec![], seen_ms,
+        }
+    }
+    fn applied(router: &RouterControl) -> (Option<u64>, Option<u64>) {
+        (router.applied_revision, router.applied_authorization_revision)
+    }
+
+    // A revocation counts once every relay that may still serve has it.
+    #[test]
+    fn slowest_member() {
+        let mut router = RouterControl::default();
+        record_member(&mut router, member("a", Some(1), 1_000));
+        assert_eq!(applied(&router), (Some(1), Some(5)));
+        record_member(&mut router, member("b", None, 2_000));
+        record_member(&mut router, member("a", Some(3), 3_000));
+        assert_eq!(applied(&router), (Some(1), Some(5)));
+        record_member(&mut router, member("b", Some(2), 4_000));
+        assert_eq!(applied(&router), (Some(2), Some(6)));
+        // Its lease runs until 34 s; after that it serves nothing.
+        record_member(&mut router, member("a", Some(3), 33_999));
+        assert_eq!(applied(&router), (Some(2), Some(6)));
+        record_member(&mut router, member("a", Some(3), 34_000));
+        assert_eq!(applied(&router), (Some(3), Some(7)));
+        // Back with less, it takes nothing back: it applies the rest before it serves.
+        record_member(&mut router, member("b", Some(2), 40_000));
+        assert_eq!((applied(&router), router.members.len()), ((Some(3), Some(7)), 2));
+    }
+
+    // Whoever takes over may hold an older database than the relays before it.
+    #[test]
+    fn takeover() {
+        let mut router = RouterControl { delivered_revision: 3, applied_revision: Some(3), ..Default::default() };
+        assert_eq!(acknowledged(&router, None, false).applied_revision, Some(3));
+        let new = acknowledged(&router, Some("a"), false);
+        assert_eq!((new.delivered_revision, new.applied_revision), (3, None));
+        router.members = vec![member("a", Some(2), 1)];
+        assert_eq!(acknowledged(&router, None, false).applied_revision, None);
+        assert_eq!(acknowledged(&router, Some("a"), false).applied_revision, Some(2));
+        assert_eq!(acknowledged(&router, Some("a"), true).applied_revision, None);
+    }
+
+    // The one that takes over may be the one that was given the most.
+    #[test]
+    fn takeover_by_the_newest() {
+        let mut router = RouterControl::default();
+        record_member(&mut router, member("a", Some(3), 1_000));
+        record_member(&mut router, RouterMember { delivered_revision: 5, delivered_authorization_revision: Some(9), ..member("b", Some(3), 2_000) });
+        let single = acknowledged(&router, None, false);
+        assert_eq!((single.delivered_revision, single.delivered_authorization_revision), (5, Some(9)));
+    }
+
+    // A relay that doesn't come back stops counting for capabilities and retirement too.
+    #[test]
+    fn gone_member() {
+        let able = |name: &str, seen_ms| RouterMember { capabilities: vec!["new-v1".into()], ..member(name, Some(3), seen_ms) };
+        let mut router = RouterControl::default();
+        record_member(&mut router, member("old", Some(1), 1_000));
+        record_member(&mut router, able("a", 60_000));
+        assert_eq!((router.members.len(), router.capabilities.len()), (2, 0));
+        record_member(&mut router, able("a", 1_000 + 24 * 3600 * 1000));
+        assert_eq!((router.members.len(), router.capabilities.len()), (1, 1));
+    }
 }
