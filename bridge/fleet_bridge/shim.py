@@ -93,6 +93,14 @@ def same_generation(record: "Allocation", spec: AppReplicaSpec) -> bool:
             and record.state_dir == spec.cluster.shim_state_dir and record.daemon == spec.cluster.shim_daemon)
 
 
+def outdated(record: "Allocation", spec: AppReplicaSpec) -> bool:
+    """Whether `record`'s allocation, of the generation `spec` describes, is still served by
+    the shim program or the network settings the node had before."""
+    bound = record.bound()
+    return bound is not None and same_generation(record, spec) and (
+        record.binary != spec.cluster.shim_binary or bound.cluster.shim_network != spec.cluster.shim_network)
+
+
 def spec_hash(spec: AppReplicaSpec) -> str:
     return binding_hash(spec)[:16]
 
@@ -453,7 +461,7 @@ class RuntimeBook:
         if previous and not previous.cleaned:
             if not same_generation(previous, spec):
                 raise ValueError("active shim allocation differs; drain and clean it before changing settings")
-            if previous.binary != spec.cluster.shim_binary:
+            if outdated(previous, spec):
                 previous = self.follow(spec.name, previous, spec)
             bound = previous.bound()
             assert bound is not None  # same_generation holds only a bound record
@@ -482,7 +490,7 @@ class RuntimeBook:
 
     def follow(self, name: str, record: Allocation, spec: AppReplicaSpec) -> Allocation:
         """`record`, of the generation `spec` describes, served from now on by `spec`'s shim
-        binary: the replica it binds names the node's current programs."""
+        binary: the replica it binds names the node's current programs and relays."""
         bound = record.bound()
         assert bound is not None
         moved = replace(record, binary=spec.cluster.shim_binary,

@@ -27,8 +27,8 @@ import yaml
 from . import reconcile, jobs, shim
 from .ledger import Capacity, Claim, Ledger, Need, NoRoom
 from .pods import FULL_LISTING_EVERY, Pod, Pods, changed, launch_spec
-from .model import (AppReplicaSpec, AppSpec, AppsConfig, Batch, JobSpec, JobState, JobStatus, PodShape, Mount,
-                    RuntimeInstance)
+from .model import (AppReplicaSpec, AppSpec, AppsConfig, Batch, ControlPlaneConfig, JobSpec, JobState, JobStatus,
+                    PodShape, Mount, RuntimeInstance)
 
 log = logging.getLogger(__name__)
 
@@ -932,7 +932,7 @@ class NodeExecutor:
                 names.add(record.replica["name"])
         for name in sorted(names):
             try:
-                self._adopt_replica(name, configured.get(name), capabilities, cfg.cluster.memory_overcommit)
+                self._adopt_replica(name, configured.get(name), capabilities, cfg.cluster)
             except Exception:
                 log.exception("adopting %s failed", name)
         for directory, _ in self._job_directories():
@@ -943,18 +943,20 @@ class NodeExecutor:
         self._release_stale_claims()
 
     def _adopt_replica(self, name: str, configured: AppReplicaSpec | None, capabilities: list[str],
-                       overcommit: bool) -> None:
+                       cluster: ControlPlaneConfig) -> None:
         record = self.runtimes.read(name)
         if record is None or record.cleaned:
             return
-        if (configured is not None and record.binary != configured.cluster.shim_binary
-                and shim.same_generation(record, configured)):
+        if configured is None and (bound := record.bound()) is not None and bound.pod is not None:
+            # A pod has no entry in the apps file, only the node's settings around its own.
+            configured = replace(bound, cluster=cluster, config={**bound.config, "shim_binary": cluster.shim_binary})
+        if configured is not None and shim.outdated(record, configured):
             record = self.runtimes.follow(name, record, configured)
         spec = record.bound()
         if spec is None:
             log.warning("%s runs an allocation without a bound replica; it waits for cleanup", name)
             return
-        need = reconcile.need(spec, overcommit=overcommit and spec.pod is not None)
+        need = reconcile.need(spec, overcommit=cluster.memory_overcommit and spec.pod is not None)
         self.ledger.adopt(Claim(holder=app_holder(name), cpus=need.cpus, gpus=list(spec.gpus),
                                 memory_bytes=need.memory_bytes))
         self.supervisor.watch(shim.replica(record, spec, capabilities))

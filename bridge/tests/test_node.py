@@ -885,6 +885,30 @@ def test_a_new_shim_binary_takes_over_running_replicas(executor):
         elsewhere.runtimes.bind(specs(elsewhere)["proof-1"],"start-3")
 
 
+NETWORK={"gateway_url":"https://control.example","relay_url":"wss://data.example","token_file":"/private/node.jwt",
+    "public_key_file":"/private/gateway.pem","issuer":"control"}
+
+
+def relays(executor, name, *named):
+    """What `name`'s record says after `named` relays are set and the bridge restarted."""
+    switch_shim(executor,shim_network={**NETWORK,**({"relays":list(named)} if named else {})})
+    before=executor.runtimes.read(name)
+    restarted=new_executor(executor.apps_file.parent)
+    restarted.adopt()
+    record=restarted.runtimes.read(name)
+    assert (record.execution,record.spec)==(before.execution,before.spec)
+    # The supervised replica connects with the same settings as its record.
+    assert restarted.supervisor.running(name).spec.cluster.shim_network==record.bound().cluster.shim_network
+    return record.bound().cluster.shim_network.relays
+
+
+def test_relays_reach_running_replicas(executor):
+    switch_shim(executor,shim_network=NETWORK)
+    app=enable(executor)
+    executor.set_app({"app":app,"disabled":False},"start")
+    assert [relays(executor,"proof-0",*named) for named in (("a","b"),(),("a",))]==[["a","b"],[],["a"]]
+
+
 def test_adoption_releases_the_claims_nothing_holds(executor):
     app=enable(executor,replicas=1)
     executor.set_app({"app":app,"disabled":False},"start")
@@ -1210,6 +1234,21 @@ def test_a_restarted_bridge_adopts_its_running_pods(agents):
     restarted.adopt()
     assert restarted.supervisor.names() == {"agents@m1"}
     assert sorted(c.holder for c in restarted.ledger.claims()) == ["disk:agents@m1", "disk:agents@m2", "pod:agents@m1"]
+
+
+def test_relays_and_a_new_shim_reach_running_pods(agents):
+    switch_shim(agents, shim_network=NETWORK)
+    set_pod(agents, "s1")
+    assert [relays(agents, "agents@m1", *named) for named in (("a", "b"), ())] == [["a", "b"], []]
+    switch_shim(agents, shim_binary="/opt/shim-2/trusted-shim-runtime")
+    relays(agents, "agents@m1")
+    record = agents.runtimes.read("agents@m1")
+    assert record.binary == record.bound().cluster.shim_binary == "/opt/shim-2/trusted-shim-runtime"
+    # A start sent again changes nothing: it is still the same pod.
+    restarted = new_executor(agents.apps_file.parent)
+    restarted.adopt()
+    set_pod(restarted, "s2")
+    assert restarted.runtimes.read("agents@m1").execution == record.execution
 
 
 def test_reported_proofs(executor, tmp_path):
