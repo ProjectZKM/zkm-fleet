@@ -1657,6 +1657,10 @@ given and has applied in the record's `members`:
 - `capabilities` lists what all members support, so an upgrade adds one once the last
   relay has it. A policy is retired only once every member has applied the current
   authorization revision, one that is away included.
+- A member that hasn't synced for a day is forgotten at another member's next sync. Until
+  then it counts as one of the four, for `capabilities` and for retirement. If it comes
+  back later and refuses Fleet's policies, start it with an empty state directory: it gets
+  everything again before it serves.
 - A sync without a name comes from a router's only relay. It gets 409 while a member's
   lease runs; afterwards it takes over, and `members` is empty again. Stop a single
   relay before starting members.

@@ -84,7 +84,8 @@ message RouterControl {
   // members, what all of them advertise.
   repeated string capabilities = 13;
   // The relays that serve this router beside each other, by name. The fields above
-  // then say what every member that may still serve has. Empty for a single relay.
+  // then say what every member that may still serve has applied, and the most that one
+  // was given. Empty for a single relay.
   repeated RouterMember members = 14;
 }
 message RouterMember {

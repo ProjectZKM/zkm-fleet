@@ -184,6 +184,8 @@ async fn revoke(
 }
 
 const LEASE_SECONDS: u32 = 30;
+/// A member that hasn't synced for this long isn't expected back.
+const MEMBER_KEPT_MS: u64 = 24 * 3600 * 1000;
 
 /// Whether a member's lease can still run. It began before the sync at `seen_ms`.
 fn serving(member: &RouterMember, now: u64) -> bool {
@@ -215,12 +217,14 @@ fn acknowledged(router: &RouterControl, member: Option<&str>, fresh: bool) -> Ro
     relay
 }
 
-/// Records a member's sync. The router's own fields then say what every member has that may
-/// still serve. One that is away holds nothing back: it dropped its streams when its lease
+/// Records a member's sync. The router's own fields then say what every member applied that
+/// may still serve, and the most that one was given. One that is away holds nothing back: it dropped its streams when its lease
 /// ended, and gets everything before it serves again.
 fn record_member(router: &mut RouterControl, relay: RouterMember) {
     let now = relay.seen_ms;
-    router.members.retain(|m| m.name != relay.name);
+    router.delivered_revision = router.delivered_revision.max(relay.delivered_revision);
+    router.delivered_authorization_revision = router.delivered_authorization_revision.max(relay.delivered_authorization_revision);
+    router.members.retain(|m| m.name != relay.name && m.seen_ms.saturating_add(MEMBER_KEPT_MS) > now);
     router.members.push(relay);
     router.members.sort_by(|a, b| a.name.cmp(&b.name));
     let members = &router.members;
@@ -228,11 +232,8 @@ fn record_member(router: &mut RouterControl, relay: RouterMember) {
         .filter(|c| members.iter().all(|m| m.capabilities.contains(c))).cloned().collect();
     // None is the least: a member that acknowledged nothing yet holds it back.
     let least = |of: fn(&RouterMember) -> Option<u64>| members.iter().filter(|m| serving(m, now)).map(of).min().flatten();
-    let (delivered, applied) = (least(|m| Some(m.delivered_revision)), least(|m| m.applied_revision));
-    let authorization = (least(|m| m.delivered_authorization_revision), least(|m| m.applied_authorization_revision));
-    router.delivered_revision = router.delivered_revision.max(delivered.unwrap_or(0));
-    router.delivered_authorization_revision = router.delivered_authorization_revision.max(authorization.0);
-    router.applied_authorization_revision = router.applied_authorization_revision.max(authorization.1);
+    router.applied_authorization_revision = router.applied_authorization_revision.max(least(|m| m.applied_authorization_revision));
+    let applied = least(|m| m.applied_revision);
     if applied.is_some() {
         router.applied_revision = router.applied_revision.max(applied);
         router.applied_ms = Some(now);
@@ -692,5 +693,27 @@ mod tests {
         assert_eq!(acknowledged(&router, None, false).applied_revision, None);
         assert_eq!(acknowledged(&router, Some("a"), false).applied_revision, Some(2));
         assert_eq!(acknowledged(&router, Some("a"), true).applied_revision, None);
+    }
+
+    // The one that takes over may be the one that was given the most.
+    #[test]
+    fn takeover_by_the_newest() {
+        let mut router = RouterControl::default();
+        record_member(&mut router, member("a", Some(3), 1_000));
+        record_member(&mut router, RouterMember { delivered_revision: 5, delivered_authorization_revision: Some(9), ..member("b", Some(3), 2_000) });
+        let single = acknowledged(&router, None, false);
+        assert_eq!((single.delivered_revision, single.delivered_authorization_revision), (5, Some(9)));
+    }
+
+    // A relay that doesn't come back stops counting for capabilities and retirement too.
+    #[test]
+    fn gone_member() {
+        let able = |name: &str, seen_ms| RouterMember { capabilities: vec!["new-v1".into()], ..member(name, Some(3), seen_ms) };
+        let mut router = RouterControl::default();
+        record_member(&mut router, member("old", Some(1), 1_000));
+        record_member(&mut router, able("a", 60_000));
+        assert_eq!((router.members.len(), router.capabilities.len()), (2, 0));
+        record_member(&mut router, able("a", 1_000 + 24 * 3600 * 1000));
+        assert_eq!((router.members.len(), router.capabilities.len()), (1, 1));
     }
 }
