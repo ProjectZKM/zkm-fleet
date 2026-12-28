@@ -97,6 +97,7 @@ def test_the_worker_starts_after_the_server_is_ready_with_its_own_environment(bo
     assert not healthy(env)
     (tmp_path / 'ready').touch()
     until(lambda: healthy(env), 'health answers')
+    until(lambda: len(events(tmp_path)) > 1, 'the worker starts')  # its first line can come after the health port opens
     assert events(tmp_path)[1] == 'worker-started --block-interval 1'
     worker_env = dict(line.split('=', 1) for line in (tmp_path / 'worker-env').read_text().splitlines())
     for name in ('PWD', 'SHLVL', '_'):  # the stand-in worker's own shell
