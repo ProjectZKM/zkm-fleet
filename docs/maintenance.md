@@ -246,6 +246,19 @@ provers and apps without services keep running and stay scheduled. Rollback is t
 the key to return to the existing transport. Staged hashes are never replaced or
 removed by reinstalling, so the previous helper stays available.
 
+When two relays serve beside each other behind `relay_url` (trusted-data-router's
+`deploy/pair`), name them in the node's `apps.yaml`, so that each service keeps a tunnel
+to both and stays reachable while one is replaced:
+
+```yaml
+shim_network:
+  relays: [a, b]
+```
+
+It needs a shim that reports `relay-members-v1`; the check above covers it. Containers
+keep running, and each service's streams end once when its tunnels are opened again.
+Remove the key before rolling the shim back to one without that feature.
+
 Run the real systemd acceptance against local, isolated services (no local prover):
 
 ```sh
